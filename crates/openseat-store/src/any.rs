@@ -29,7 +29,7 @@ use crate::model::{
 };
 use crate::model::{
     BelowMinimum, Claimed, Dropped, Entry, PlaceClaim, PlacementRow, Restamped, RunningPlaces,
-    SpacesTakenBack, Unseen,
+    Unseen,
 };
 use crate::model::{
     CacheClaim, ClaimEnd, DashboardBinding, DashboardCode, DashboardIssue, EnvironmentClaim,
@@ -1309,7 +1309,7 @@ forward! {
         fn own_nodes_of(space: SpaceId) -> StoreResult<Option<openseat_types::settings::Nodes>>;
         fn spaces_held_by(node: &NodeId) -> StoreResult<Vec<SpaceId>>;
         fn free_ended_holder(space: SpaceId, node: &NodeId, lease: &LeaseHeld) -> StoreResult<bool>;
-        fn take_back_spaces(from: &NodeId, to: &NodeId, wait: std::time::Duration) -> StoreResult<SpacesTakenBack>;
+        fn take_back_spaces(from: &NodeId, to: &NodeId, within: std::time::Duration) -> StoreResult<Vec<SpaceId>>;
         fn free_drained_holder(space: SpaceId, node: &NodeId) -> StoreResult<bool>;
     }
 }

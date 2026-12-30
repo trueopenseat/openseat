@@ -35,7 +35,7 @@ use crate::model::{
 };
 use crate::model::{
     BelowMinimum, Claimed, Dropped, Entry, PlaceClaim, PlacementRow, Restamped, RunningPlaces,
-    SpacesTakenBack, Unseen,
+    Unseen,
 };
 use crate::model::{CacheClaim, ClaimEnd, EnvironmentClaim, EnvironmentClaimed, OldTree};
 use crate::model::{
@@ -2169,11 +2169,14 @@ pub trait PlacementRepo: Send + Sync {
     /// Makes the member `to` the holder of the spaces that `from` holds: a
     /// later process of the same node takes back what the janitor has not
     /// freed (C92, C100). In one transaction, and only while `from` is
-    /// `gone` as `silent` and its last heartbeat is less than `wait` old
-    /// by the database's clock: the janitor frees them once it is `wait`
-    /// old. The same row lock as [`Self::free_ended_holder`]'s decides
-    /// between the two, and the later one finds nothing. Each row's
-    /// number rises.
+    /// `gone` as `silent` and its last heartbeat is less than `within` old
+    /// by the database's clock; `within` is at most the wait of §4, after
+    /// which the janitor frees them. The spaces, in the order of their
+    /// ids.
+    ///
+    /// The lock of the placement row decides between this and
+    /// [`Self::free_ended_holder`], and the later one finds nothing. Each
+    /// row's number rises.
     ///
     /// The caller has the proof that the earlier process of the node has
     /// ended (C93). A space that another member holds, or that nobody
@@ -2184,8 +2187,8 @@ pub trait PlacementRepo: Send + Sync {
         &self,
         from: &NodeId,
         to: &NodeId,
-        wait: std::time::Duration,
-    ) -> impl Future<Output = StoreResult<SpacesTakenBack>> + Send;
+        within: std::time::Duration,
+    ) -> impl Future<Output = StoreResult<Vec<SpaceId>>> + Send;
 
     /// The member that has the user's own instance of the space, counted
     /// or not.

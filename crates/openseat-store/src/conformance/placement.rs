@@ -12,7 +12,7 @@ use super::{T0, alias, bundle, space, user, version};
 use crate::model::{
     Beaten, BelowMinimum, ClaimReason, Claimed, Dropped, Entry, Integration, JoinRule, Joined,
     LeaseHeld, Leased, Member, MemberActivated, NodeId, PlaceClaim, PlaceLimits, RemoteInstance,
-    Restamped, RunningPlaces, SecretChange, Space, SpaceKind, SpacesTakenBack, User, Version,
+    Restamped, RunningPlaces, SecretChange, Space, SpaceKind, User, Version,
 };
 use crate::repo::{Store, StoreError};
 use openseat_types::api::hub_socket::AttachedAs;
@@ -1857,7 +1857,7 @@ pub async fn held_spaces_are_taken_back_within_the_wait_only<S: Store>(store: &S
         held.push(space);
     }
     held.sort_unstable();
-    let nothing = SpacesTakenBack::default();
+    let nothing: Vec<SpaceId> = Vec::new();
     // Not gone: its spaces are its own.
     let taken = store.take_back_spaces(&beta.id, &alpha.id, LONG).await;
     assert_eq!(taken.unwrap(), nothing);
@@ -1886,8 +1886,7 @@ pub async fn held_spaces_are_taken_back_within_the_wait_only<S: Store>(store: &S
         .take_back_spaces(&beta.id, &again.id, LONG)
         .await
         .unwrap();
-    assert_eq!(taken.spaces, held);
-    assert!(taken.silent_for < LONG, "{taken:?}");
+    assert_eq!(taken, held);
     assert_eq!(store.spaces_held_by(&again.id).await.unwrap(), held);
     assert_eq!(store.holder_of(freed).await.unwrap(), None);
     for (space, before) in held.iter().zip(before) {
@@ -1909,7 +1908,7 @@ pub async fn held_spaces_are_taken_back_within_the_wait_only<S: Store>(store: &S
         .take_back_spaces(&beta.id, &again.id, LONG)
         .await
         .unwrap();
-    assert_eq!(taken.spaces, Vec::new());
+    assert_eq!(taken, Vec::new());
 }
 
 /// [C100, C111] What another member holds, and what nobody holds, stays as
@@ -1949,17 +1948,17 @@ pub async fn what_is_not_the_gone_member_s_is_not_taken_back<S: Store>(store: &S
     let again = further(store, "beta", &alpha).await;
     // An ended member takes nothing.
     let taken = store.take_back_spaces(&beta.id, &gamma.id, LONG).await;
-    assert!(!taken.is_ok_and(|taken| !taken.spaces.is_empty()));
+    assert!(!taken.is_ok_and(|taken| !taken.is_empty()));
     let taken = store
         .take_back_spaces(&gamma.id, &again.id, LONG)
         .await
         .unwrap();
-    assert_eq!(taken.spaces, Vec::new(), "a member that left");
+    assert_eq!(taken, Vec::new(), "a member that left");
     let taken = store
         .take_back_spaces(&beta.id, &again.id, LONG)
         .await
         .unwrap();
-    assert_eq!(taken.spaces, vec![of_beta]);
+    assert_eq!(taken, vec![of_beta]);
     for (space, holder) in [
         (of_alpha, Some(&alpha)),
         (of_nobody, None),

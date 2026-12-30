@@ -1564,6 +1564,7 @@ async fn build_app(
             // membership keeps the steps, so the steps do not keep it.
             let rows = Arc::downgrade(member);
             let holding_store = store.clone();
+            let run_grace = config.cluster.run_grace.as_std();
             member.set_rejoin_steps(crate::membership::RejoinSteps {
                 hold_claims: Box::new(move || {
                     let dispatcher = holding_claims.clone();
@@ -1631,6 +1632,28 @@ async fn build_app(
                         // And what still older rows of this node run, which
                         // the join gave to this member (C100, C124(7)).
                         take_back_runs(&deployer, rows.iter().filter(|row| **row != earlier)).await;
+                        // The spaces they hold and that are not freed yet
+                        // are this member's: their instances are kept. Not
+                        // so while the store does not answer: they stop.
+                        let me = openseat_store::model::NodeId(now.as_str().to_owned());
+                        let mut earlier_rows = rows;
+                        if !earlier_rows.contains(&earlier) {
+                            earlier_rows.push(earlier);
+                        }
+                        let take_back = async |within| {
+                            let taken = crate::placement::take_back_spaces(
+                                &holders,
+                                &earlier_rows,
+                                &me,
+                                within,
+                            );
+                            if let Err(e) = taken.await {
+                                tracing::warn!(
+                                    "the spaces this node held could not be taken back: {e}"
+                                );
+                            }
+                        };
+                        take_back(run_grace).await;
                         // A space another member holds, or that nobody
                         // does, is not run here: its instances stop before
                         // this member is active (C75, C95), and the step
@@ -1638,18 +1661,18 @@ async fn build_app(
                         // until then: a claim for a space that nobody holds
                         // would make this member the holder, and the
                         // instance from before the wait would run on.
-                        crate::placement::stop_held_elsewhere(
-                            &dispatcher,
-                            &holders,
-                            &openseat_store::model::NodeId(now.as_str().to_owned()),
-                        )
-                        .await
-                        .map_err(|left| {
-                            format!(
-                                "{left} instances of spaces another member may hold are not \
+                        crate::placement::stop_held_elsewhere(&dispatcher, &holders, &me)
+                            .await
+                            .map_err(|left| {
+                                format!(
+                                    "{left} instances of spaces another member may hold are not \
                                  stopped yet"
-                            )
-                        })
+                                )
+                            })?;
+                        take_back(openseat_deploy::janitor::wait_of(run_grace)).await;
+                        // What is kept has the deadline of this member.
+                        deployer.renew_deadlines().await;
+                        Ok(())
                     })
                 }),
                 // The places of the instances this node still runs are
@@ -1912,8 +1935,16 @@ pub async fn recover(app: &App) -> Result<(), String> {
     // again in the directories the runs see. Those of runs whose backend
     // is not configured are kept by every sweep.
     let unplaced = bind_running_runs(app).await;
-    // What the succession gave this member, before a run it takes or an
-    // instance it starts can add to it (C75, C95).
+    // A start that found earlier rows of its node gone, and not freed yet,
+    // takes back the spaces they hold (C100): their instances are kept.
+    let run_grace = app.config.cluster.run_grace.as_std();
+    if let (Some((store, _)), Some(member)) = (&app.placing, app.holding.member()) {
+        crate::placement::take_back_spaces(store, &member.takes_back(), &member.id(), run_grace)
+            .await
+            .map_err(|e| format!("taking back the spaces of this node failed: {e}"))?;
+    }
+    // What the succession and the taking back gave this member, before a
+    // run it takes or an instance it starts can add to it (C75, C95).
     let had = match (&app.placing, app.holding.member()) {
         (Some((store, _)), Some(member)) => Some(Arc::new(
             crate::placement::HadPlaces::read(store, member.id())
@@ -1963,7 +1994,6 @@ pub async fn recover(app: &App) -> Result<(), String> {
         .load_outputs()
         .await
         .map_err(|e| format!("reading what the spaces serve failed: {}", e.message))?;
-    app.deployer.start_runner();
     app.deployer.start_scheduler();
     app.deployer.start_outbox();
     app.deployer.start_notifier();
@@ -2005,7 +2035,29 @@ pub async fn recover(app: &App) -> Result<(), String> {
         .await
         .map_err(|e| format!("adopting the running instances failed: {}", e.message))?;
     stop_not_had(app, had.as_deref(), &adopted).await?;
+    // What the earlier rows hold still, whose instances' deadline has
+    // passed, is this member's now that none of them runs. While a backend
+    // does not list, what it runs is not known: the spaces wait for their
+    // freeing then.
+    if let (Some((store, _)), Some(member), true) =
+        (&app.placing, app.holding.member(), held.is_empty())
+    {
+        let wait = openseat_deploy::janitor::wait_of(run_grace);
+        if let Err(e) =
+            crate::placement::take_back_spaces(store, &member.takes_back(), &member.id(), wait)
+                .await
+        {
+            tracing::warn!("the spaces this node held could not all be taken back: {e}");
+        }
+    }
     drop(claims);
+    // What was kept has the deadline of this member.
+    app.deployer.renew_deadlines().await;
+    // Waiting runs are started only now. A run of a space on one node
+    // makes this member its holder: before the stop above it would do so
+    // beside an instance of before, which a Hub that ended there and was
+    // started again would then take for its own (C75).
+    app.deployer.start_runner();
     // Said once: each start of such a space is refused with the cause.
     match app.deployer.spaces_without_environment().await {
         Ok(without) if without.is_empty() => {}
@@ -2147,7 +2199,6 @@ async fn start_janitor(app: &App) {
         let beat = Arc::downgrade(member);
         openseat_deploy::deadlines::start(
             &app.deployer,
-            member.id().as_str().to_owned(),
             Arc::new(move || {
                 beat.upgrade()
                     .map_or(std::time::Duration::ZERO, |member| member.beat_sent_at())

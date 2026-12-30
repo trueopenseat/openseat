@@ -123,6 +123,14 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   and takes no place for what it runs until it has. A Hub that is started
   again after its node was declared gone does the same with the instances it
   finds. An ordinary restart or upgrade keeps them, as before.
+- A node that was declared gone and comes back before the others have given up
+  its spaces, frozen or with its Hub started again, takes those spaces back
+  and keeps their instances, if its last heartbeat is less than
+  `cluster.run_grace` old. Before, it stopped them, and the spaces did not
+  answer until the wait was over.
+- Fixed: after a node had been declared gone and had rejoined, the deadlines of
+  its runs were no longer moved on, so that a run that took longer than
+  `cluster.run_grace` from then was stopped.
 
 ### Host tests
 

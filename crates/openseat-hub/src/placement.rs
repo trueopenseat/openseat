@@ -332,15 +332,60 @@ pub async fn stop_held_elsewhere_within(
     .await
 }
 
+/// How often [`take_back_spaces`] asks, and how long it waits in between.
+const TAKE_BACK_TRIES: u32 = 6;
+const TAKE_BACK_AGAIN: Duration = Duration::from_secs(2);
+
+/// Makes `me` the holder of the spaces that `rows`, earlier members of
+/// this node which are gone, still hold (C92, C100): those whose last
+/// heartbeat is less than `within` old. How many were taken back.
+///
+/// It is asked twice at a start and at a rejoin. First with the run grace,
+/// before it is judged what the node may keep: an instance's deadline is
+/// the earlier member's last heartbeat plus the grace (C75), so what is
+/// taken back then can be kept. Then with the whole wait, once everything
+/// else is over: the deadline of those spaces' instances has passed, none
+/// of them is kept, and the space need not wait for its freeing.
+pub async fn take_back_spaces(
+    store: &HubStore,
+    rows: &[openseat_store::model::NodeId],
+    me: &openseat_store::model::NodeId,
+    within: Duration,
+) -> openseat_store::StoreResult<usize> {
+    let mut taken = 0;
+    for from in rows.iter().filter(|row| *row != me) {
+        let mut tries = 0;
+        let spaces = loop {
+            match store.take_back_spaces(from, me, within).await {
+                Ok(spaces) => break spaces,
+                Err(e) if tries + 1 >= TAKE_BACK_TRIES => return Err(e),
+                Err(_) => tokio::time::sleep(TAKE_BACK_AGAIN).await,
+            }
+            tries += 1;
+        };
+        if !spaces.is_empty() {
+            tracing::info!(
+                spaces = spaces.len(),
+                "the spaces that the earlier member `{from}` of this node held were taken back"
+            );
+        }
+        taken += spaces.len();
+    }
+    Ok(taken)
+}
+
 /// The spaces in which a member had a place, or that it held, when it
-/// began to work: those its succession gave it. Read at a start before
+/// began to work: those its succession gave it, or that it took back from
+/// a member that is gone ([`take_back_spaces`]). Read at a start before
 /// anything of it can claim a place or take a run.
 ///
 /// This tells an ordinary restart from a start after the spaces were
 /// freed. The janitor frees a space only of a member that is cleaned, a
 /// member that is cleaned has no entry left and is never succeeded, and a
 /// succession moves the entries and the held spaces in its own
-/// transaction. So a space that is not here was not this node's any more.
+/// transaction. Taking back finds only what is not freed. So a space that
+/// is not here was not this node's any more, or its instances' deadline
+/// has passed.
 pub struct HadPlaces {
     member: openseat_store::model::NodeId,
     spaces: std::collections::HashSet<SpaceId>,

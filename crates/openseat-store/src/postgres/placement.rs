@@ -23,7 +23,7 @@ use super::tx::{COUNTER_GONE, End, Tx, TxError, TxResult};
 use super::{PgStore, get, parsed, sql, word};
 use crate::model::{
     BelowMinimum, Claimed, Dropped, Entry, LeaseHeld, MemberState, NodeId, PlaceClaim,
-    PlacementRow, Restamped, RunningPlaces, SpacesTakenBack, Unseen,
+    PlacementRow, Restamped, RunningPlaces, Unseen,
 };
 use crate::placement::{self as rules, Facts, Held, HolderWrite, Row, Shrunk, Stamped};
 use crate::repo::{PlacementRepo, StoreError, StoreResult};
@@ -1184,8 +1184,8 @@ impl PlacementRepo for PgStore {
         &self,
         from: &NodeId,
         to: &NodeId,
-        wait: std::time::Duration,
-    ) -> StoreResult<SpacesTakenBack> {
+        within: std::time::Duration,
+    ) -> StoreResult<Vec<SpaceId>> {
         self.writes_for(to)?;
         with_retry!(self, "take_back_spaces", |tx| {
             // The rows in the order of their ids, as every writer of
@@ -1198,7 +1198,7 @@ impl PlacementRepo for PgStore {
                 .optional(sql(STATE_OF).bind(to.as_str()), state_from)
                 .await?;
             if standing.is_none_or(MemberState::is_ended) {
-                return Ok(End::Rollback(SpacesTakenBack::default()));
+                return Ok(End::Rollback(Vec::new()));
             }
             // Read under the locks: the time they were waited for counts.
             let silent = tx
@@ -1206,9 +1206,9 @@ impl PlacementRepo for PgStore {
                     get::<i64, _>(row, "silent")
                 })
                 .await?;
-            let Some(silent_for) = rules::within_the_wait(silent, wait) else {
-                return Ok(End::Rollback(SpacesTakenBack::default()));
-            };
+            if !rules::silent_within(silent, within) {
+                return Ok(End::Rollback(Vec::new()));
+            }
             let mut spaces: Vec<SpaceId> = tx
                 .all(
                     sql(TAKE_BACK_HELD).bind(from.as_str()).bind(to.as_str()),
@@ -1216,7 +1216,7 @@ impl PlacementRepo for PgStore {
                 )
                 .await?;
             spaces.sort_unstable();
-            Ok(End::Commit(SpacesTakenBack { spaces, silent_for }))
+            Ok(End::Commit(spaces))
         })
     }
 

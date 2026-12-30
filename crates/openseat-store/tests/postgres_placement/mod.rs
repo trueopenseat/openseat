@@ -387,7 +387,6 @@ async fn a_freeing_and_a_taking_back(janitor_first: bool) {
                 .take_back_spaces(&from, &to, Duration::from_secs(600))
                 .await
                 .unwrap()
-                .spaces
         }
     };
     let (freed, taken) = if janitor_first {

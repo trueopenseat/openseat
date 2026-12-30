@@ -16,7 +16,7 @@
 use super::{Query, SqliteStore, execute, fetch_list, fetch_opt, get, map_error, parsed, word};
 use crate::model::{
     BelowMinimum, Claimed, Dropped, Entry, LeaseHeld, MemberState, NodeId, PlaceClaim,
-    PlacementRow, Restamped, RunningPlaces, SpacesTakenBack, Unseen,
+    PlacementRow, Restamped, RunningPlaces, Unseen,
 };
 use crate::placement::{self as rules, Facts, Held, HolderWrite, Row, Shrunk, Stamped};
 use crate::repo::{PlacementRepo, StoreError, StoreResult};
@@ -1087,15 +1087,15 @@ impl PlacementRepo for SqliteStore {
         &self,
         from: &NodeId,
         to: &NodeId,
-        wait: std::time::Duration,
-    ) -> StoreResult<SpacesTakenBack> {
+        within: std::time::Duration,
+    ) -> StoreResult<Vec<SpaceId>> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let standing = fetch_opt(q(STATE_OF).bind(to.as_str().to_owned()), &mut *tx, |row| {
             word(row, "state", MemberState::parse)
         })
         .await?;
         if standing.is_none_or(MemberState::is_ended) {
-            return Ok(SpacesTakenBack::default());
+            return Ok(Vec::new());
         }
         let silent = fetch_opt(
             q(SILENT_FOR)
@@ -1105,9 +1105,9 @@ impl PlacementRepo for SqliteStore {
             |row| get::<i64>(row, "silent"),
         )
         .await?;
-        let Some(silent_for) = rules::within_the_wait(silent, wait) else {
-            return Ok(SpacesTakenBack::default());
-        };
+        if !rules::silent_within(silent, within) {
+            return Ok(Vec::new());
+        }
         let mut spaces: Vec<SpaceId> = fetch_list(
             q(TAKE_BACK_HELD)
                 .bind(from.as_str().to_owned())
@@ -1118,7 +1118,7 @@ impl PlacementRepo for SqliteStore {
         .await?;
         tx.commit().await.map_err(map_error)?;
         spaces.sort_unstable();
-        Ok(SpacesTakenBack { spaces, silent_for })
+        Ok(spaces)
     }
 
     async fn free_ended_holder(

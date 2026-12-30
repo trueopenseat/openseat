@@ -260,7 +260,9 @@ row that is not ended.
 
 A start that finds earlier rows of its own node ended while the host
 lived (declared gone while it was cut off, or left with runs going on)
-takes back what those rows still run, and says so in its log. It does
+takes back what those rows still run, and says so in its log. (The spaces
+on one node that they hold: see
+[A space on one node](#a-space-on-one-node).) It does
 so before it takes up any other run and before it starts a new one:
 each run that is going and names such a row is moved to the new member
 and looked after again. On the `process` backend, which is for testing
@@ -1210,18 +1212,35 @@ The default is `"any"`, and with one node the setting does nothing.
     instance that crashed is not gone until then); if they are not, the
     node does not become active and leaves. An instance of a
     space of `"any"` has no deadline.
+*   **A node that comes back before its spaces are freed.** A Hub that was
+    declared gone, and wakes or is started again on the same boot, takes
+    back the spaces that its earlier member still holds. It keeps their
+    instances, and moves their deadlines on as the new member's, when that
+    member's last heartbeat is less than `cluster.run_grace` old. When it is
+    older the instances' deadline has passed: the Hub stops what it still
+    finds of them, takes the spaces back after that, and starts them anew
+    when they are asked for. Once the whole wait is over nothing is taken
+    back, also where the janitor has not freed the space yet. The database
+    decides between the node and the janitor: whichever comes first has the
+    space, and the other changes nothing. Not taken back, and freed after
+    the wait as before: the spaces of a Hub that was stopped in order and
+    cleaned by the janitor before it was started again, and a space with an
+    instance in a pod, which the janitor's member was given and stops.
 *   **A Hub that is started again.** An ordinary restart or an upgrade keeps
     the instances of the space: the new process succeeds the earlier member
     and gets its spaces and its places. Where that member was declared gone
-    meanwhile, its places were removed with it, and the new process is a new
-    member that has none. It then stops, with no grace, each instance of a
+    and its spaces were freed meanwhile, the new process is a new member
+    that has none. It then stops, with no grace, each instance of a
     space on one node that it finds on the host, before it takes a place
     for anything and before it serves; the next request, run or poll starts
     the space at the node that takes it. If the instances are not gone
     after 30 seconds, or the database does not say whether a space is on one
     node, the start fails, and the next start tries again. A backend that
     cannot list its instances at the start is looked at by the same rule
-    when it lists them.
+    when it lists them. The Hub starts no waiting run until this is over,
+    but for the backends that cannot list: a run of a space on such a
+    backend makes the node the space's holder, and should the Hub end just
+    then, its next start keeps an instance from before.
 *   **A backend that cannot arm a deadline cannot serve a space on one node
     in a cluster.** Where nodes share a database, an instance of a space on
     one node that has no deadline could run on after another node took the
