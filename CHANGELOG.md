@@ -91,6 +91,18 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   controller, and was not fit for untrusted code, when no unit with a limit
   for it had run yet. The probe, which decides, was right.
 
+### Certificate authorities on RHEL and its relatives
+
+- Fixed: on RHEL 9 and its rebuilds, and by their layout on Fedora and SUSE,
+  no unit of the `systemd` backend saw the host's list of certificate
+  authorities. `/etc/ssl` was shown, but there it holds links to `/etc/pki`
+  (SUSE: `/var/lib/ca-certificates`), which was not. Every Rust build that
+  fetches a crate ended with `restore.repository_unreachable` and "unable to
+  get local issuer certificate". Affected as well: R's downloads, uv with
+  `UV_SYSTEM_CERTS`, and spaces whose program checks certificates against the
+  system's list. Units now see those lists, read-only, and nothing else of
+  `/etc/pki`. An operator's own `SSL_CERT_FILE` still goes first for builds.
+
 ### Volumes on a host without `e2fsprogs`
 
 - Fixed: the package only recommended `e2fsprogs`, and the documents asked for
