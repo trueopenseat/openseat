@@ -366,7 +366,7 @@ impl HadPlaces {
 
     /// Whether `now`, the member this process is, had `space`. A process
     /// that rejoined meanwhile is another member, which had none.
-    fn had(&self, now: &openseat_store::model::NodeId, space: SpaceId) -> bool {
+    pub fn had(&self, now: &openseat_store::model::NodeId, space: SpaceId) -> bool {
         self.member == *now && self.spaces.contains(&space)
     }
 }
