@@ -20,9 +20,10 @@ postgres = ["openseat-store/postgres"]
 # Hooks for the tests of several nodes (stage 5, piece 5.2e2): a stand-in
 # layer in front of the calls on the data directory
 # (`OPENSEAT_TEST_STORAGE_LAYER`), more lines for the mount table
-# (`OPENSEAT_TEST_MOUNTINFO`), and a node that may run without a deadline
-# of runs (`OPENSEAT_TEST_ONE_NODE_WITHOUT_DEADLINE`). A release does not
-# read these variables: no release is built with the feature, and the
+# (`OPENSEAT_TEST_MOUNTINFO`), a node that may run without a deadline
+# of runs (`OPENSEAT_TEST_ONE_NODE_WITHOUT_DEADLINE`), and one more
+# comparison of places in the middle of a rejoin
+# (`OPENSEAT_TEST_COMPARE_AT_REJOIN`). A release does not read these variables: no release is built with the feature, and the
 # scripts that build the package and the image refuse a Hub that has its
 # marker. The `cluster` job of CI builds with it.
 test-hooks = []

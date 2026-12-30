@@ -842,6 +842,39 @@ async fn no_place_is_taken_off_while_instances_are_held() {
     assert_eq!(places.of(&node.id, app.space), 0);
 }
 
+/// [C75, C95] A held backend lists again: with
+/// [`Dispatcher::adopt_held_paused`] no place is claimed for what was
+/// adopted until the caller has stopped what the node may not keep. While
+/// the backend does not answer nothing is paused.
+#[tokio::test]
+async fn what_a_held_backend_lists_later_gets_no_place_until_the_caller_says() {
+    let two = Two::new();
+    let (app, spec) = app_on("b");
+    let instance = existing(&two.b.fake, &app, "h");
+    two.b
+        .fake
+        .fail_list(Some(Error::new(ErrorCode::StorageNoSpace, "cannot list")));
+    let h = two.hub(FakeClock::new(), DispatchOptions::default());
+    let places = Places::default();
+    let node = h.join(&places, None);
+    h.d.adopt(vec![(app.space, spec(&app, "h"))]).await.unwrap();
+    let (report, paused) = h.d.adopt_held_paused().await;
+    assert_eq!(report.held.len(), 1);
+    assert!(paused.is_none());
+    two.b.fake.fail_list(None);
+    let (report, paused) = h.d.adopt_held_paused().await;
+    assert_eq!(report.ready, vec![instance.instance_id.clone()]);
+    assert!(paused.is_some());
+    assert_eq!(h.d.compare_places().await.unwrap().claimed, Vec::new());
+    assert_eq!(places.of(&node.id, app.space), 0);
+    drop(paused);
+    assert_eq!(
+        h.d.compare_places().await.unwrap().claimed,
+        vec![instance.instance_id]
+    );
+    assert_eq!(places.of(&node.id, app.space), 1);
+}
+
 /// A space of which nothing is known keeps its places, and no other one does
 /// for it: an old entry there still goes.
 #[tokio::test]
