@@ -90,6 +90,9 @@ pub(crate) struct Ctx {
     /// Held shared by a call of the placement that is under way, and
     /// alone by the comparison with what runs.
     pub place_ops: Arc<tokio::sync::RwLock<()>>,
+    /// How many pauses of the claims there are
+    /// ([`crate::Dispatcher::pause_claims`]).
+    pub claims_paused: AtomicUsize,
     /// The state of the random part of the wait before a start for the
     /// minimum.
     pub jitter: AtomicU64,
@@ -126,6 +129,7 @@ impl Ctx {
             deadline_source: std::sync::OnceLock::new(),
             one_without_deadline: AtomicBool::new(false),
             place_ops: Arc::new(tokio::sync::RwLock::new(())),
+            claims_paused: AtomicUsize::new(0),
             jitter: AtomicU64::new(0),
         }
     }
@@ -194,6 +198,12 @@ impl Ctx {
     /// while the node drains (piece 5.2e1).
     pub fn may_start(&self) -> bool {
         !self.is_draining() && self.start_gate.get().is_none_or(|gate| gate())
+    }
+
+    /// Whether no place may be claimed now. Asked under
+    /// [`Ctx::place_ops`].
+    pub fn claims_are_paused(&self) -> bool {
+        self.claims_paused.load(Ordering::SeqCst) > 0
     }
 
     /// Whether the node drains (stage 5, piece 5.2e1).

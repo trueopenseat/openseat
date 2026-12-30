@@ -257,6 +257,12 @@ pub struct ClaimsPaused {
     ctx: Arc<Ctx>,
 }
 
+impl Drop for ClaimsPaused {
+    fn drop(&mut self) {
+        self.ctx.claims_paused.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// What the claim of an instance that is about to start came to.
 pub(crate) enum StartPlace {
     /// It has its place and may start; the guard of the call is held.
@@ -297,6 +303,9 @@ pub(crate) async fn claim_for_start(
     };
     let asked = async {
         let guard = ops(ctx).await;
+        if ctx.claims_are_paused() {
+            return (Ok(Claimed::Full), guard);
+        }
         let answer = placed
             .placement
             .claim_after(
@@ -413,6 +422,9 @@ pub(crate) async fn call(
                     Restamped::Moved { left: 0 } => Answered::Done,
                     Restamped::Moved { left } => Answered::Over(left),
                 }),
+            // Not now: it runs on without a place, and the comparison
+            // after the pause asks for one.
+            PlaceCall::Reclaim { .. } if ctx.claims_are_paused() => Ok(Answered::Nothing),
             PlaceCall::Reclaim {
                 version,
                 wanted,
@@ -654,9 +666,14 @@ impl Dispatcher {
     /// an instance that lost its place runs on without one until the next
     /// comparison. Pauses may overlap.
     pub async fn pause_claims(&self) -> ClaimsPaused {
-        ClaimsPaused {
+        self.ctx.claims_paused.fetch_add(1, Ordering::SeqCst);
+        let paused = ClaimsPaused {
             ctx: Arc::clone(&self.ctx),
-        }
+        };
+        // Each claim looks at the pause under this lock: one that did not
+        // see it is over when the lock is had alone.
+        drop(Arc::clone(&self.ctx.place_ops).write_owned().await);
+        paused
     }
 
     /// Compares the places this node holds with what it runs (C112(4)):
@@ -665,8 +682,8 @@ impl Dispatcher {
     /// the oldest first; one that gets none is stopped, and the event
     /// `space.over_limit` says so. Nothing is added except by a claim.
     ///
-    /// Nothing is compared before the first adoption has ended or
-    /// while another one is under way, and a space is
+    /// Nothing is compared before the first adoption has ended, while
+    /// another one is under way or while claims are paused, and a space is
     /// left out while its instances wait for its spec or may be on a backend
     /// that has not listed them: a place of theirs would be taken off, and
     /// another node would hold the space for empty.
@@ -684,6 +701,9 @@ impl Dispatcher {
         }
         // No call is half applied while this is held.
         let _alone = Arc::clone(&ctx.place_ops).write_owned().await;
+        if ctx.claims_are_paused() {
+            return Ok(report);
+        }
         let unseen = self.unseen();
         let spaces: Vec<Arc<Shared>> = self.all_spaces();
         // Places held, and instances of users that run without one.
@@ -771,6 +791,11 @@ impl Dispatcher {
             };
             let mut stopped: BTreeMap<Why, Vec<InstanceId>> = BTreeMap::new();
             for (id, limits, user) in without {
+                // A pause that began meanwhile waits for this comparison:
+                // the instance runs on, and the next one asks.
+                if ctx.claims_are_paused() {
+                    break;
+                }
                 let Some(limits) = limits else {
                     let mut core = shared.lock();
                     let now = ctx.clock.now();
@@ -860,6 +885,9 @@ impl Dispatcher {
             // version (C143, L7).
             let mut stopped: BTreeMap<(Why, VersionId), Vec<InstanceId>> = BTreeMap::new();
             for (id, version, wanted, limits, user) in unplaced {
+                if ctx.claims_are_paused() {
+                    break;
+                }
                 let claim = placed.placement.claim(
                     shared.id,
                     version,

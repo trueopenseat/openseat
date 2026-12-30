@@ -1202,7 +1202,10 @@ The default is `"any"`, and with one node the setting does nothing.
     space that another member holds. Where nobody holds the space it reads
     the space's own `nodes` setting from the database, not its own possibly
     stale copy of the spec, and stops the instances when that setting is
-    `"one"` or cannot be read. It then waits up to 30 seconds until each
+    `"one"` or cannot be read. From the moment it knows that it was
+    declared gone until this is over it takes no place for any instance, so
+    that it does not become the holder of an empty space by what it still
+    runs. It then waits up to 30 seconds until each
     of them is retired (gone from the node's books, its stop confirmed; an
     instance that crashed is not gone until then); if they are not, the
     node does not become active and leaves. An instance of a
@@ -1265,8 +1268,16 @@ The default is `"any"`, and with one node the setting does nothing.
     The address is the one the node routed the request by, never a
     forwarded header. Without the key, or in the `host` and `same-origin`
     modes, or for a request that is not a page, the answer is `503` with
-    `node.space_elsewhere` and the holder's name in the header
-    `X-Openseat-Held-By`.
+    the code
+    [`node.space_elsewhere`](./troubleshooting.md#nodespace_elsewhere), the
+    holder's name in the header `X-Openseat-Held-By`, and `Retry-After: 10`:
+    a client may ask again after ten seconds.
+*   **The holder's name may be two seconds old.** A node that was told who
+    holds a space believes it for two seconds before it asks the database
+    again. When the holder is freed, or the space passes to a third node,
+    within that time, the answer (and the redirect) may still name the
+    earlier holder. The node that takes the space over itself forgets the
+    earlier holder as soon as it has its place.
 *   **A balancer that does not read the cookie.** The redirect sets a second
     cookie, `openseat_elsewhere`, for ten seconds. It is a cookie of the
     host of the space that was asked for (it has no `Domain`), so a

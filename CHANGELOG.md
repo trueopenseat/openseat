@@ -119,7 +119,8 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 - Fixed: a node that was frozen, or cut off, until the others had given up its
   spaces, and then came back, kept its old instance of such a space when no
   other node had taken it. It now stops that instance before it is active
-  again, as [docs/cluster.md](./docs/cluster.md#a-space-on-one-node) says.
+  again, as [docs/cluster.md](./docs/cluster.md#a-space-on-one-node) says,
+  and takes no place for what it runs until it has.
 
 ### Host tests
 

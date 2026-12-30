@@ -1306,9 +1306,15 @@ async fn a_start_claims_nothing_while_claims_are_paused() {
     h.run(secs(1)).await;
     assert_eq!(claims(&places).len(), before, "a start claimed a place");
     assert_eq!(h.starts(), 1);
-    drop(paused);
+    // The visitor is told as on a full host; the next one after the pause
+    // gets an instance.
     h.run(secs(4)).await;
-    let _ = waiting.await.unwrap();
+    assert!(!matches!(waiting.await.unwrap(), Acquired::Granted(_)));
+    assert_eq!(claims(&places).len(), before, "a start claimed a place");
+    drop(paused);
+    let waiting = asking(&h, &app);
+    h.run(secs(4)).await;
+    assert!(matches!(waiting.await.unwrap(), Acquired::Granted(_)));
     assert_eq!(claims(&places).len(), before + 1);
     assert_eq!(places.of(&node.id, app.space), 2);
 }
