@@ -90,6 +90,9 @@ jobs:
     # Not for a push: see `on` above.
     if: github.event_name != 'push'
     runs-on: ubuntu-24.04
+    # Under two hours as a rule. A test that waits for ever fails here, not
+    # after the six hours that are GitHub's own limit.
+    timeout-minutes: 180
     env:
       # The systemd conformance suite needs a host set up for it. This job
       # is not one, so it says so here; the suite fails without this
