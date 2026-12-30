@@ -1548,6 +1548,8 @@ async fn build_app(
             let naming = deployer.clone();
             let joining = deployer.clone();
             let stopping = dispatcher.clone();
+            let holding_claims = dispatcher.clone();
+            let stopping_held = dispatcher.clone();
             let comparing = dispatcher.clone();
             let letting_go = deployer.clone();
             // The changes the earlier member drove, read at the first step
@@ -1563,6 +1565,10 @@ async fn build_app(
             let rows = Arc::downgrade(member);
             let holding_store = store.clone();
             member.set_rejoin_steps(crate::membership::RejoinSteps {
+                hold_claims: Box::new(move || {
+                    let dispatcher = holding_claims.clone();
+                    Box::pin(async move { dispatcher.pause_claims().await })
+                }),
                 cancel: Box::new(move |earlier| {
                     begun.store(false, std::sync::atomic::Ordering::SeqCst);
                     let cancelled = cancelling.cancel_member_work();
@@ -1579,7 +1585,7 @@ async fn build_app(
                 member: Box::new(move |now| naming.set_member(now.as_str())),
                 joined: Box::new(move |earlier, now| {
                     let deployer = joining.clone();
-                    let dispatcher = comparing.clone();
+                    let dispatcher = stopping_held.clone();
                     let holders = holding_store.clone();
                     let changes =
                         std::mem::take(&mut *changes.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1587,6 +1593,16 @@ async fn build_app(
                     let rows = rows.upgrade().map(|m| m.takes_back()).unwrap_or_default();
                     Box::pin(async move {
                         deployer.set_member(now.as_str());
+                        // The comparison of every minute may come at any
+                        // moment of the join: a build for testing clusters
+                        // makes one here, at the worst.
+                        #[cfg(feature = "test-hooks")]
+                        if std::env::var_os("OPENSEAT_TEST_COMPARE_AT_REJOIN")
+                            .is_some_and(|v| !v.is_empty())
+                        {
+                            crate::placement::compare_once(&dispatcher).await;
+                            tracing::info!("the places were compared in the middle of the join");
+                        }
                         // What the earlier member left unfinished is ended
                         // through the new member's handle: its own tasks can
                         // write no end, and its spaces would stay locked
@@ -1618,11 +1634,10 @@ async fn build_app(
                         // A space another member holds, or that nobody
                         // does, is not run here: its instances stop before
                         // this member is active (C75, C95), and the step
-                        // waits for them to be over. This comes before the
-                        // comparison below, which claims a place for what
-                        // runs: for a space that nobody holds it would make
-                        // this member the holder, and the instance from
-                        // before the wait would run on.
+                        // waits for them to be over. No place is claimed
+                        // until then: a claim for a space that nobody holds
+                        // would make this member the holder, and the
+                        // instance from before the wait would run on.
                         crate::placement::stop_held_elsewhere(
                             &dispatcher,
                             &holders,
@@ -1634,14 +1649,16 @@ async fn build_app(
                                 "{left} instances of spaces another member may hold are not \
                                  stopped yet"
                             )
-                        })?;
-                        // The places of the instances this node still runs
-                        // are compared with the entries the succession gave
-                        // it: those there is room for are kept, the rest
-                        // stopped newest first, with `space.over_limit`.
-                        crate::placement::compare_once(&dispatcher).await;
-                        Ok(())
+                        })
                     })
+                }),
+                // The places of the instances this node still runs are
+                // compared with the entries the succession gave it: those
+                // there is room for are kept, the rest stopped newest
+                // first, with `space.over_limit`.
+                compare: Box::new(move || {
+                    let dispatcher = comparing.clone();
+                    Box::pin(async move { crate::placement::compare_once(&dispatcher).await })
                 }),
                 refused: Box::new(move || {
                     let dispatcher = stopping.clone();

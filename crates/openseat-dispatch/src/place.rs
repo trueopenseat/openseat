@@ -251,6 +251,12 @@ async fn ops(ctx: &Ctx) -> OwnedRwLockReadGuard<()> {
     Arc::clone(&ctx.place_ops).read_owned().await
 }
 
+/// While this lives no place is claimed ([`Dispatcher::pause_claims`]).
+#[must_use = "the pause ends when this is dropped"]
+pub struct ClaimsPaused {
+    ctx: Arc<Ctx>,
+}
+
 /// What the claim of an instance that is about to start came to.
 pub(crate) enum StartPlace {
     /// It has its place and may start; the guard of the call is held.
@@ -638,6 +644,19 @@ impl Dispatcher {
         };
         shared.poke();
         noted
+    }
+
+    /// Claims no place until the answer is dropped, for a node that joins
+    /// again: what it ran before the join must not get a place as the new
+    /// member before the Hub has stopped what it may not keep (C75, C95).
+    /// Claims under way are waited for, so that none ends later. Meanwhile
+    /// nothing is compared, a start is as one on a host without room, and
+    /// an instance that lost its place runs on without one until the next
+    /// comparison. Pauses may overlap.
+    pub async fn pause_claims(&self) -> ClaimsPaused {
+        ClaimsPaused {
+            ctx: Arc::clone(&self.ctx),
+        }
     }
 
     /// Compares the places this node holds with what it runs (C112(4)):

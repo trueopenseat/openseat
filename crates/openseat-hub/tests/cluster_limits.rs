@@ -141,6 +141,11 @@ fn three_nodes_for(
             node.set_env("OPENSEAT_TEST_ONE_NODE_WITHOUT_DEADLINE", "");
         }
     }
+    // The comparison of every minute may fall in the middle of a rejoin:
+    // here one does in each.
+    for node in cluster.nodes() {
+        node.set_env("OPENSEAT_TEST_COMPARE_AT_REJOIN", "1");
+    }
     let token = cluster.first_admin(0);
     for index in 1..NODES {
         cluster.node(index).start();

@@ -821,9 +821,18 @@ type Step = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// A step of a rejoin that may fail: the node then does not become active.
 type JoinStep = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
+/// The claims of places held back, from the wait for those under way.
+type HoldClaims = Pin<Box<dyn Future<Output = openseat_dispatch::ClaimsPaused> + Send>>;
+
 /// What the Hub does at the steps of a rejoin (C92). Set once, before
 /// the Hub serves.
 pub struct RejoinSteps {
+    /// Before the node is a new member: no place is claimed until the
+    /// answer is dropped. A claim made after the handle follows the new
+    /// member and before step 3 is over would make that member the holder
+    /// of a space that nobody holds, and step 3 would keep what it must
+    /// stop (C75, C95).
+    pub hold_claims: Box<dyn Fn() -> HoldClaims + Send + Sync>,
     /// Step 1: cancels the tasks that work as the earlier member. They
     /// hold its handle, which is refused from now on.
     pub cancel: Box<dyn Fn(&NodeId) + Send + Sync>,
@@ -836,6 +845,9 @@ pub struct RejoinSteps {
     /// Steps 3 and 5: the Hub is the member `now`; it takes back from
     /// `earlier` what it may keep, and stops the rest.
     pub joined: Box<dyn Fn(NodeId, NodeId) -> JoinStep + Send + Sync>,
+    /// After step 3, once places may be claimed again: what still runs is
+    /// compared with the places the new member has.
+    pub compare: Box<dyn Fn() -> Step + Send + Sync>,
     /// A rejoin was refused: the node stops what it runs, and exits.
     pub refused: Box<dyn Fn() -> Step + Send + Sync>,
 }
@@ -1942,6 +1954,15 @@ impl Membership {
         if let Some(steps) = self.steps.get() {
             (steps.cancel)(&earlier);
         }
+        // From here to the end of step 3 no place is claimed. It ends with
+        // this function too, on every way out of it: a node that leaves
+        // claims nothing while it stops what it runs. The claims under way
+        // are waited for here and not later: once the new row exists its
+        // heartbeat must go on.
+        let claims = match self.steps.get() {
+            Some(steps) => Some((steps.hold_claims)().await),
+            None => None,
+        };
         // Step 2: a new member row, and a new handle.
         let mine = locked(&self.fingerprints).clone();
         let joined = join_as(
@@ -2003,6 +2024,12 @@ impl Membership {
             self.shown.send_replace(MemberState::Gone);
             self.lost.send_replace(true);
             return;
+        }
+        // What must not run is over: places are claimed again, and what the
+        // node keeps is compared with what the succession gave it.
+        drop(claims);
+        if let Some(steps) = self.steps.get() {
+            (steps.compare)().await;
         }
         // Step 4: the checks of the shared directory run again: the new
         // member writes its file, reads the oldest member's, and waits
