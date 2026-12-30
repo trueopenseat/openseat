@@ -625,6 +625,21 @@ fn a_frozen_holder_of_an_empty_space_stops_its_instance_when_it_wakes() {
     eventually("the space to answer", Duration::from_secs(120), || {
         ask(cluster.node(0), &token) == 200
     });
+    // Its place has the space's newest number, as that of any instance that
+    // ran for some seconds: what the woken node claims for it is granted
+    // then, and must not keep it.
+    eventually(
+        "the place to have the space's number",
+        Duration::from_secs(60),
+        || {
+            let behind = cluster.database().sql(&format!(
+                "SELECT p.wanted FROM space_placement p JOIN spaces s ON s.id = p.space_id \
+                 WHERE s.name = '{SPACE}' AND NOT EXISTS (SELECT 1 FROM placement_entries e \
+                 WHERE e.space_id = p.space_id AND e.wanted = p.wanted AND e.count > 0)"
+            ));
+            behind.is_empty()
+        },
+    );
     let held = holder_index(&cluster, &stamps);
     let old = stamps_of(&stamps).last().unwrap().1;
     let node = cluster.node(held);

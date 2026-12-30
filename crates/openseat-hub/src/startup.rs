@@ -1615,17 +1615,14 @@ async fn build_app(
                         // And what still older rows of this node run, which
                         // the join gave to this member (C100, C124(7)).
                         take_back_runs(&deployer, rows.iter().filter(|row| **row != earlier)).await;
-                        // The places of the instances this node still runs
-                        // are compared with the entries the succession gave
-                        // it: those there is room for are kept, the rest
-                        // stopped newest first, with `space.over_limit`.
-                        crate::placement::compare_once(&dispatcher).await;
                         // A space another member holds, or that nobody
                         // does, is not run here: its instances stop before
                         // this member is active (C75, C95), and the step
-                        // waits for them to be over. A joining member
-                        // writes no place, so the comparison above may not
-                        // reach them.
+                        // waits for them to be over. This comes before the
+                        // comparison below, which claims a place for what
+                        // runs: for a space that nobody holds it would make
+                        // this member the holder, and the instance from
+                        // before the wait would run on.
                         crate::placement::stop_held_elsewhere(
                             &dispatcher,
                             &holders,
@@ -1637,7 +1634,13 @@ async fn build_app(
                                 "{left} instances of spaces another member may hold are not \
                                  stopped yet"
                             )
-                        })
+                        })?;
+                        // The places of the instances this node still runs
+                        // are compared with the entries the succession gave
+                        // it: those there is room for are kept, the rest
+                        // stopped newest first, with `space.over_limit`.
+                        crate::placement::compare_once(&dispatcher).await;
+                        Ok(())
                     })
                 }),
                 refused: Box::new(move || {
