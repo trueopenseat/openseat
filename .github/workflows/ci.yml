@@ -558,9 +558,13 @@ jobs:
           # The members, and the changes of a space: 18 minutes and more.
           - part: members
             programs: --test e2e_postgres --test members --test cluster_members --test cluster_changes
-          # Runs and places, which wait out node timeouts: about 30 minutes.
+          # Runs, which wait out node timeouts: about 15 minutes.
           - part: runs
-            programs: --test cluster_runs --test cluster_limits
+            programs: --test cluster_runs
+          # Places, and the spaces that a node takes back or that are freed
+          # after the wait of 160 s: about 25 minutes.
+          - part: limits
+            programs: --test cluster_limits
           # A space on one node, the balancers and the drains.
           - part: balancers
             programs: >-
@@ -785,9 +789,10 @@ jobs:
           cargo test --locked -p openseat-hub --features test-hooks --test cluster_runs
           -- --test-threads=1
       # The places of a space's minimum across three nodes (piece 5.2c1):
-      # a node that is stopped, and one that rejoins.
+      # a node that is stopped, and one that rejoins; and a space on one
+      # node whose holder is away for shorter or longer than the wait.
       - name: Test the places of a space
-        if: matrix.part == 'runs'
+        if: matrix.part == 'limits'
         run: >-
           cargo test --locked -p openseat-hub --features test-hooks --test cluster_limits
           -- --test-threads=1

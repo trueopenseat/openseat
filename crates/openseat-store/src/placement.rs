@@ -49,6 +49,12 @@ pub(crate) fn named_holder(held: &[Held]) -> Option<String> {
     chosen.map(|(owner, _)| owner.to_owned())
 }
 
+/// Whether an earlier member has been silent for less than `within`:
+/// only then are its spaces taken back.
+pub(crate) fn silent_within(silent_ms: Option<i64>, within: std::time::Duration) -> bool {
+    silent_ms.is_some_and(|ms| std::time::Duration::from_millis(ms.max(0).unsigned_abs()) < within)
+}
+
 /// A write to the holder column that a decision calls for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HolderWrite {

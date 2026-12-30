@@ -117,6 +117,26 @@ const BOUND_OF_NODE_IN_SPACE: &str = "SELECT user_id, count FROM bound_instances
 
 const SET_MINIMUM: &str = "UPDATE space_placement SET minimum = ?2 WHERE space_id = ?1";
 
+/// How long ago the last heartbeat of the member `?1` was, at `?2`,
+/// when it ended while something of it may run: declared gone as silent,
+/// or left with work running and cleaned (C100, C111). One that left so
+/// and is not cleaned is succeeded instead.
+const SILENT_FOR: &str = "SELECT ?2
+        - COALESCE(last_beat_at, ended_at) AS silent
+    FROM nodes WHERE id = ?1 AND ended_at IS NOT NULL
+        AND ((state = 'gone' AND ended_why = 'silent')
+            OR (state = 'left' AND ended_why = 'stopped_running'
+                AND cleaned_at IS NOT NULL))";
+
+/// The spaces the member `?1` holds are the member `?2`'s, but for those
+/// with an instance elsewhere that is a third member's or still `?1`'s.
+const TAKE_BACK_HELD: &str = "UPDATE space_placement
+    SET holder = ?2, revision = revision + 1
+    WHERE holder = ?1 AND NOT EXISTS (SELECT 1 FROM remote_instances r
+        WHERE r.space_id = space_placement.space_id AND r.kind = 'instance'
+            AND r.state <> 'closed' AND r.member_id <> ?2)
+    RETURNING space_id";
+
 /// The spaces a member holds, in the order of their ids.
 const SPACES_HELD_BY: &str =
     "SELECT space_id FROM space_placement WHERE holder = ?1 ORDER BY space_id";
@@ -1065,6 +1085,44 @@ impl PlacementRepo for SqliteStore {
             |row| parsed(row, "space_id"),
         )
         .await
+    }
+
+    async fn take_back_spaces(
+        &self,
+        from: &NodeId,
+        to: &NodeId,
+        within: std::time::Duration,
+    ) -> StoreResult<Vec<SpaceId>> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let standing = fetch_opt(q(STATE_OF).bind(to.as_str().to_owned()), &mut *tx, |row| {
+            word(row, "state", MemberState::parse)
+        })
+        .await?;
+        if standing.is_none_or(MemberState::is_ended) {
+            return Ok(Vec::new());
+        }
+        let silent = fetch_opt(
+            q(SILENT_FOR)
+                .bind(from.as_str().to_owned())
+                .bind(super::members::now_ms()),
+            &mut *tx,
+            |row| get::<i64>(row, "silent"),
+        )
+        .await?;
+        if !rules::silent_within(silent, within) {
+            return Ok(Vec::new());
+        }
+        let mut spaces: Vec<SpaceId> = fetch_list(
+            q(TAKE_BACK_HELD)
+                .bind(from.as_str().to_owned())
+                .bind(to.as_str().to_owned()),
+            &mut *tx,
+            |row| parsed(row, "space_id"),
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)?;
+        spaces.sort_unstable();
+        Ok(spaces)
     }
 
     async fn free_ended_holder(

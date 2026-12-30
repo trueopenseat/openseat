@@ -940,6 +940,7 @@ const NOT_REFUSED: &[(&str, &[&str])] = &[
             "hold_space",
             "free_space",
             "free_ended_holder",
+            "take_back_spaces",
             "free_drained_holder",
             "confirm_several_nodes",
             "update_rebuild_space",

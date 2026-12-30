@@ -374,12 +374,33 @@ impl<S: Store> Deployer<S> {
     }
 }
 
+impl<S: Store + 'static> Deployer<S> {
+    /// One round now, for the member this process is: after a start or a
+    /// rejoin has taken back what an earlier member ran, whose deadline
+    /// may come before the loop's next round (C100). Does nothing where
+    /// no deadline moves, or before the first heartbeat.
+    pub async fn renew_deadlines(&self) {
+        let Some(source) = self.inner.deadlines.get() else {
+            return;
+        };
+        let sent = (source.beat_sent)();
+        if sent.is_zero() {
+            return;
+        }
+        if let Err(e) = self
+            .extend_deadlines(&self.node_id(), sent, source.grace)
+            .await
+        {
+            tracing::warn!("the deadlines could not be moved: {e}");
+        }
+    }
+}
+
 /// Starts the loop. `beat_sent` reads when the last heartbeat that
 /// succeeded was sent, on the boot clock. On SQLite the caller does not
 /// start it: a run there has no moving deadline.
 pub fn start<S: Store + 'static>(
     deployer: &Deployer<S>,
-    me: String,
     beat_sent: Arc<dyn Fn() -> Duration + Send + Sync>,
     grace: Duration,
 ) {
@@ -395,6 +416,9 @@ pub fn start<S: Store + 'static>(
             let pause = if sent.is_zero() {
                 every
             } else {
+                // The member this process is now: another after a rejoin,
+                // whose runs' rows name it.
+                let me = deployer.node_id();
                 match deployer.extend_deadlines(&me, sent, grace).await {
                     Ok(round) if round.failed == 0 => every,
                     Ok(_) => AGAIN,

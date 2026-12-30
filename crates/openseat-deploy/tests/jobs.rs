@@ -5184,6 +5184,46 @@ async fn a_run_whose_first_arming_is_refused_is_recorded_as_having_none_until_on
     assert!(hub.deployer.run(going.id).await.unwrap().has_deadline);
 }
 
+/// [C92, C100] A round after a rejoin moves the deadline of a run that was
+/// taken back: it is made for the member this process is now, whose name
+/// the run's row has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_deadline_of_a_run_that_was_taken_back_is_moved_for_the_new_member() {
+    let (hub, space) = deadline_hub(Duration::from_secs(120)).await;
+    let going = request(&hub, space.id).await;
+    hub.until("the first arming", || async {
+        hub.deployer.run(going.id).await.unwrap().has_deadline
+    })
+    .await;
+    let before = deadline_calls(&hub, going.id).len();
+    // The member of before has the run; the new one has none.
+    hub.deployer.set_member("later");
+    hub.deployer.renew_deadlines().await;
+    assert_eq!(deadline_calls(&hub, going.id).len(), before);
+    let row = hub.deployer.run(going.id).await.unwrap();
+    hub.deployer.set_member(&row.node_id);
+    hub.deployer.renew_deadlines().await;
+    assert_eq!(deadline_calls(&hub, going.id).len(), before + 1);
+    // The loop asks who it is in each round: started as one member, it
+    // goes on as another.
+    hub.deployer.set_member("later");
+    openseat_deploy::deadlines::start(
+        &hub.deployer,
+        std::sync::Arc::new(|| Duration::from_secs(1_000)),
+        Duration::from_secs(120),
+    );
+    for _ in 0..20 {
+        tick(&hub).await;
+    }
+    assert_eq!(deadline_calls(&hub, going.id).len(), before + 1);
+    hub.deployer.set_member(&row.node_id);
+    hub.until("a round for the member of now", || async {
+        tick(&hub).await;
+        deadline_calls(&hub, going.id).len() > before + 1
+    })
+    .await;
+}
+
 /// [C141(1)] A backend that has not said that it can arm (a helper of the
 /// release before) is given no deadline: none is asked for, the row says
 /// that the run has none, and a round of the loop leaves it so.
