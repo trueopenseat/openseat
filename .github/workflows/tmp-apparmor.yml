@@ -1,0 +1,44 @@
+name: tmp-apparmor
+on:
+  push:
+    branches: [tmp/apparmor-check]
+jobs:
+  repeat:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - code: old
+            ref: 8d6143f1e189a8f8cbfc0e0f11431934fec23393
+          - code: new
+            ref: 8e3b2b50002b290092338488277b04639f8bcd5c
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+      - run: chmod o+rx "$HOME" "$HOME/work" "$HOME/work/openseat" "$GITHUB_WORKSPACE"
+      - run: cargo test --locked -p openseat-shim --no-run
+      - name: Repeat
+        run: |
+          bin=$(ls target/debug/deps/host_launcher_apparmor-* | grep -v '\.d$' | head -n 1)
+          ok=0; bad=0
+          for i in $(seq 1 20); do
+            if sudo timeout -k 5 90 "$bin" --nocapture > log 2>&1; then ok=$((ok+1)); else bad=$((bad+1)); tail -n 25 log; fi
+            [ "$bad" -lt 5 ] || break
+          done
+          echo "RESULT ${{ matrix.code }} passed=$ok failed=$bad"
+          tail -n 25 log
+      - name: The whole package as root, as in ci
+        if: matrix.code == 'new'
+        env:
+          OPENSEAT_TEST_AS_ROOT: "1"
+        run: sudo --preserve-env=OPENSEAT_TEST_AS_ROOT env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" "$(which cargo)" test --locked --no-fail-fast -p openseat-shim
+      - name: The Hub's tests as root, as in ci
+        if: matrix.code == 'new'
+        env:
+          OPENSEAT_TEST_AS_ROOT: "1"
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libpam0g-dev
+          sudo --preserve-env=OPENSEAT_TEST_AS_ROOT env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" "$(which cargo)" test --locked -p openseat-hub --lib as_root_
