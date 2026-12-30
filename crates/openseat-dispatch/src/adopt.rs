@@ -265,6 +265,14 @@ impl Dispatcher {
     /// space wants now, and its spaces may start instances again. One that
     /// still does not answer stays held.
     pub async fn adopt_held(&self) -> AdoptionReport {
+        self.adopt_held_paused().await.0
+    }
+
+    /// [`Dispatcher::adopt_held`], and no place is claimed for what was
+    /// adopted, nor for anything else, until the second answer is dropped
+    /// ([`Dispatcher::pause_claims`]). `None` when no backend answered. A
+    /// listing may take long, so the pause begins after it.
+    pub async fn adopt_held_paused(&self) -> (AdoptionReport, Option<crate::place::ClaimsPaused>) {
         let mut report = AdoptionReport::default();
         let mut found = Vec::new();
         for name in self.held_backends() {
@@ -274,8 +282,9 @@ impl Dispatcher {
             }
         }
         if found.is_empty() {
-            return report;
+            return (report, None);
         }
+        let paused = self.pause_claims().await;
         let names: Vec<String> = found.iter().map(|(name, _)| name.clone()).collect();
         let kept = self
             .take_over(
@@ -304,7 +313,7 @@ impl Dispatcher {
         }
         self.poke_all();
         sort(&mut report);
-        report
+        (report, Some(paused))
     }
 
     /// Adopts, while the Hub runs, the instances among `given` that

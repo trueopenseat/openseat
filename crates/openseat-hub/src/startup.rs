@@ -31,7 +31,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -1548,6 +1548,8 @@ async fn build_app(
             let naming = deployer.clone();
             let joining = deployer.clone();
             let stopping = dispatcher.clone();
+            let holding_claims = dispatcher.clone();
+            let stopping_held = dispatcher.clone();
             let comparing = dispatcher.clone();
             let letting_go = deployer.clone();
             // The changes the earlier member drove, read at the first step
@@ -1563,6 +1565,10 @@ async fn build_app(
             let rows = Arc::downgrade(member);
             let holding_store = store.clone();
             member.set_rejoin_steps(crate::membership::RejoinSteps {
+                hold_claims: Box::new(move || {
+                    let dispatcher = holding_claims.clone();
+                    Box::pin(async move { dispatcher.pause_claims().await })
+                }),
                 cancel: Box::new(move |earlier| {
                     begun.store(false, std::sync::atomic::Ordering::SeqCst);
                     let cancelled = cancelling.cancel_member_work();
@@ -1579,7 +1585,7 @@ async fn build_app(
                 member: Box::new(move |now| naming.set_member(now.as_str())),
                 joined: Box::new(move |earlier, now| {
                     let deployer = joining.clone();
-                    let dispatcher = comparing.clone();
+                    let dispatcher = stopping_held.clone();
                     let holders = holding_store.clone();
                     let changes =
                         std::mem::take(&mut *changes.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1587,6 +1593,16 @@ async fn build_app(
                     let rows = rows.upgrade().map(|m| m.takes_back()).unwrap_or_default();
                     Box::pin(async move {
                         deployer.set_member(now.as_str());
+                        // The comparison of every minute may come at any
+                        // moment of the join: a build for testing clusters
+                        // makes one here, at the worst.
+                        #[cfg(feature = "test-hooks")]
+                        if std::env::var_os("OPENSEAT_TEST_COMPARE_AT_REJOIN")
+                            .is_some_and(|v| !v.is_empty())
+                        {
+                            crate::placement::compare_once(&dispatcher).await;
+                            tracing::info!("the places were compared in the middle of the join");
+                        }
                         // What the earlier member left unfinished is ended
                         // through the new member's handle: its own tasks can
                         // write no end, and its spaces would stay locked
@@ -1618,11 +1634,10 @@ async fn build_app(
                         // A space another member holds, or that nobody
                         // does, is not run here: its instances stop before
                         // this member is active (C75, C95), and the step
-                        // waits for them to be over. This comes before the
-                        // comparison below, which claims a place for what
-                        // runs: for a space that nobody holds it would make
-                        // this member the holder, and the instance from
-                        // before the wait would run on.
+                        // waits for them to be over. No place is claimed
+                        // until then: a claim for a space that nobody holds
+                        // would make this member the holder, and the
+                        // instance from before the wait would run on.
                         crate::placement::stop_held_elsewhere(
                             &dispatcher,
                             &holders,
@@ -1634,14 +1649,16 @@ async fn build_app(
                                 "{left} instances of spaces another member may hold are not \
                                  stopped yet"
                             )
-                        })?;
-                        // The places of the instances this node still runs
-                        // are compared with the entries the succession gave
-                        // it: those there is room for are kept, the rest
-                        // stopped newest first, with `space.over_limit`.
-                        crate::placement::compare_once(&dispatcher).await;
-                        Ok(())
+                        })
                     })
+                }),
+                // The places of the instances this node still runs are
+                // compared with the entries the succession gave it: those
+                // there is room for are kept, the rest stopped newest
+                // first, with `space.over_limit`.
+                compare: Box::new(move || {
+                    let dispatcher = comparing.clone();
+                    Box::pin(async move { crate::placement::compare_once(&dispatcher).await })
                 }),
                 refused: Box::new(move || {
                     let dispatcher = stopping.clone();
@@ -1895,6 +1912,16 @@ pub async fn recover(app: &App) -> Result<(), String> {
     // again in the directories the runs see. Those of runs whose backend
     // is not configured are kept by every sweep.
     let unplaced = bind_running_runs(app).await;
+    // What the succession gave this member, before a run it takes or an
+    // instance it starts can add to it (C75, C95).
+    let had = match (&app.placing, app.holding.member()) {
+        (Some((store, _)), Some(member)) => Some(Arc::new(
+            crate::placement::HadPlaces::read(store, member.id())
+                .await
+                .map_err(|e| format!("reading the places of this node failed: {e}"))?,
+        )),
+        _ => None,
+    };
     // A start that found earlier rows of its node ended while the host
     // lived takes back what they still run, the oldest first (C100),
     // before the runs are taken up and before any run starts (C124(7)).
@@ -1965,9 +1992,20 @@ pub async fn recover(app: &App) -> Result<(), String> {
     // does not keep the Hub from serving its API, nor the spaces of the
     // other backends: its spaces are held, and its adoption is tried
     // again until it lists. Deployments to it fail meanwhile.
-    let held = adopt(app, specs.wanted, held_spaces, &unplaced)
+    //
+    // Among several nodes no place is claimed until the instances of
+    // spaces on one node that were freed since this node had them are
+    // stopped: a claim would make this member the holder, and the instance
+    // would run on (C75, C95).
+    let claims = match &had {
+        Some(_) => Some(app.dispatcher.pause_claims().await),
+        None => None,
+    };
+    let (held, adopted) = adopt(app, specs.wanted, held_spaces, &unplaced)
         .await
         .map_err(|e| format!("adopting the running instances failed: {}", e.message))?;
+    stop_not_had(app, had.as_deref(), &adopted).await?;
+    drop(claims);
     // Said once: each start of such a space is refused with the cause.
     match app.deployer.spaces_without_environment().await {
         Ok(without) if without.is_empty() => {}
@@ -2001,6 +2039,8 @@ pub async fn recover(app: &App) -> Result<(), String> {
     }
     if !held.is_empty() {
         let dispatcher = app.dispatcher.clone();
+        let store = app.store.clone();
+        let member = app.holding.member().map(Arc::downgrade);
         let sockets: Vec<_> = app
             .socket_backends
             .iter()
@@ -2010,9 +2050,32 @@ pub async fn recover(app: &App) -> Result<(), String> {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(ADOPT_RETRY).await;
-                let report = dispatcher.adopt_held().await;
+                let (report, claims) = dispatcher.adopt_held_paused().await;
                 for (name, why) in &report.held {
                     tracing::warn!(backend = %name, "adoption failed again: {why}");
+                }
+                // As at the start: nothing is claimed until what this node
+                // may not keep is stopped, however often that is tried.
+                if let (Some(had), true) = (&had, claims.is_some()) {
+                    let adopted = taken_over(&report);
+                    while let Some(member) = member.as_ref().and_then(Weak::upgrade) {
+                        let me = member.id();
+                        drop(member);
+                        let stopped = crate::placement::stop_adopted_not_had(
+                            &dispatcher,
+                            &store,
+                            had,
+                            &me,
+                            &adopted,
+                        );
+                        match stopped.await {
+                            Ok(()) => break,
+                            Err(why) => tracing::error!("{why}; it is tried again"),
+                        }
+                        tokio::time::sleep(ADOPT_RETRY).await;
+                    }
+                    drop(claims);
+                    crate::placement::compare_once(&dispatcher).await;
                 }
                 if dispatcher.held_backends().is_empty() {
                     tracing::info!(spaces = report.spaces, "instances adopted");
@@ -2577,14 +2640,38 @@ async fn sweep_hub_sockets(sockets: &crate::hub_socket::SocketBackend, kept: &Ha
     }
 }
 
+/// The instances an adoption put on this node's books.
+fn taken_over(report: &openseat_dispatch::AdoptionReport) -> HashSet<InstanceId> {
+    [&report.ready, &report.starting, &report.draining]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect()
+}
+
+/// [`crate::placement::stop_adopted_not_had`] at the start. An error ends
+/// the start, as it ends a rejoin.
+async fn stop_not_had(
+    app: &App,
+    had: Option<&crate::placement::HadPlaces>,
+    adopted: &HashSet<InstanceId>,
+) -> Result<(), String> {
+    let (Some(had), Some(member)) = (had, app.holding.member()) else {
+        return Ok(());
+    };
+    crate::placement::stop_adopted_not_had(&app.dispatcher, &app.store, had, &member.id(), adopted)
+        .await
+}
+
 /// Adopts per backend. Returns the backends that could not list: their
-/// spaces are held, and their Hub socket directories are left alone.
+/// spaces are held, and their Hub socket directories are left alone. And
+/// the instances that were adopted.
 async fn adopt(
     app: &App,
     wanted: Vec<(SpaceId, WantedSpec)>,
     held_spaces: Vec<SpaceId>,
     unplaced: &HashSet<InstanceId>,
-) -> openseat_types::Result<Vec<String>> {
+) -> openseat_types::Result<(Vec<String>, HashSet<InstanceId>)> {
     let adopted = app.dispatcher.adopt_with(wanted, held_spaces).await?;
     let held: Vec<String> = adopted.held.iter().map(|(name, _)| name.clone()).collect();
     for (name, why) in &adopted.held {
@@ -2610,7 +2697,7 @@ async fn adopt(
         held = held.len(),
         "instances adopted"
     );
-    Ok(held)
+    Ok((held, taken_over(&adopted)))
 }
 
 /// One round of the hourly clean-up.

@@ -1138,9 +1138,10 @@ async fn an_idle_instance_takes_work_while_its_scaling_down_is_asked_about() {
 }
 
 /// The set-up of the tests of a place that is asked for again: the idle
-/// instance is asked about while a visitor takes it, and its question is
-/// answered yes while `claims` say what happens to the claim that follows.
-async fn kept_by_a_visitor_then(claims: Claims) -> (Places, Hub, NodePlaces, App, InstanceId) {
+/// instance is asked about while a visitor takes it, and its question,
+/// which is not answered yet, is answered yes when the places are
+/// released, while `claims` say what happens to the claim that follows.
+async fn asked_about_with_a_visitor(claims: Claims) -> (Places, Hub, NodePlaces, App, InstanceId) {
     let places = Places::default();
     let h = Hub::new();
     let node = h.join(&places, None);
@@ -1164,11 +1165,6 @@ async fn kept_by_a_visitor_then(claims: Claims) -> (Places, Hub, NodePlaces, App
     h.run(secs(9)).await;
     places.answer(Answers::Held);
     places.claims(claims);
-    let spin = || async {
-        for _ in 0..200 {
-            tokio::task::yield_now().await;
-        }
-    };
     for _ in 0..2 {
         h.clock.advance(secs(1));
         h.d.poke_all();
@@ -1180,12 +1176,147 @@ async fn kept_by_a_visitor_then(claims: Claims) -> (Places, Hub, NodePlaces, App
         panic!("the visitor was not granted");
     };
     std::mem::forget(lease);
+    (places, h, node, app, instance)
+}
+
+/// [`asked_about_with_a_visitor`], and the question is answered.
+async fn kept_by_a_visitor_then(claims: Claims) -> (Places, Hub, NodePlaces, App, InstanceId) {
+    let (places, h, node, app, instance) = asked_about_with_a_visitor(claims).await;
     places.release();
     spin().await;
     h.clock.advance(secs(1));
     h.d.poke_all();
     spin().await;
     (places, h, node, app, instance)
+}
+
+/// Lets every task go as far as it can, with the clock still.
+async fn spin() {
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// [C75, C95] While claims are paused, as at a rejoin, the comparison
+/// claims no place for an instance from before it: neither for one whose
+/// place the store dropped with the earlier member, nor for one without a
+/// place. The first comparison after the pause does, also when the task
+/// that held the pause was aborted.
+#[tokio::test]
+async fn the_comparison_claims_nothing_while_claims_are_paused() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = service(4);
+    let instance = deployed(&h, &app, "h1").await;
+    places.clean(&node.id);
+    let before = claims(&places).len();
+
+    let paused = h.d.pause_claims().await;
+    let second = h.d.pause_claims().await;
+    let report = h.d.compare_places().await.unwrap();
+    assert_eq!((report.claimed, report.stopped), (Vec::new(), Vec::new()));
+    assert_eq!(claims(&places).len(), before, "a place was claimed");
+    assert_eq!(places.of(&node.id, app.space), 0);
+    // It still waits for the other pause.
+    drop(paused);
+    let report = h.d.compare_places().await.unwrap();
+    assert_eq!(report.claimed, Vec::new());
+    let holding = tokio::spawn(async move {
+        let _paused = second;
+        std::future::pending::<()>().await;
+    });
+    spin().await;
+    holding.abort();
+    assert!(holding.await.unwrap_err().is_cancelled());
+
+    let report = h.d.compare_places().await.unwrap();
+    assert_eq!(report.claimed, vec![instance.clone()]);
+    assert_eq!(places.of(&node.id, app.space), 1);
+    assert_eq!(h.in_state(app.space, InstanceState::Ready), vec![instance]);
+}
+
+/// The pause waits for the call of the placement that is under way, so
+/// that none ends as the new member's, and a comparison that had begun
+/// claims nothing more.
+#[tokio::test]
+async fn a_pause_of_the_claims_waits_for_the_calls_under_way() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = service(4);
+    deployed(&h, &app, "h1").await;
+    places.clean(&node.id);
+    let before = claims(&places).len();
+    places.answer(Answers::Held);
+    let d = h.d.clone();
+    let comparing = tokio::spawn(async move { d.compare_places().await });
+    spin().await;
+    let d = h.d.clone();
+    let pausing = tokio::spawn(async move { d.pause_claims().await });
+    spin().await;
+    assert!(!pausing.is_finished(), "a call was under way");
+    places.release();
+    assert_eq!(comparing.await.unwrap().unwrap().claimed, Vec::new());
+    let _paused = pausing.await.unwrap();
+    assert_eq!(claims(&places).len(), before, "a place was claimed");
+}
+
+/// An instance that took work while the question whether it may be stopped
+/// was open has given up its place and asks for it again (C143): not while
+/// claims are paused. It runs on, and the comparison after the pause
+/// claims for it.
+#[tokio::test]
+async fn an_instance_that_took_work_asks_for_no_place_while_claims_are_paused() {
+    let (places, h, node, app, instance) = asked_about_with_a_visitor(Claims::ByTheRules).await;
+    let before = claims(&places).len();
+    let d = h.d.clone();
+    let pausing = tokio::spawn(async move { d.pause_claims().await });
+    spin().await;
+    places.release();
+    let paused = pausing.await.unwrap();
+    h.clock.advance(secs(1));
+    h.d.poke_all();
+    h.settle().await;
+    assert_eq!(claims(&places).len(), before, "a place was claimed");
+    assert_eq!(places.of(&node.id, app.space), 0);
+    assert_eq!(
+        h.in_state(app.space, InstanceState::Ready),
+        vec![instance.clone()]
+    );
+    drop(paused);
+    let report = h.d.compare_places().await.unwrap();
+    assert_eq!(report.claimed, vec![instance]);
+    assert_eq!(places.of(&node.id, app.space), 1);
+}
+
+/// A start gets no place while claims are paused, whatever the gate of
+/// the starts says, and gets one after it.
+#[tokio::test]
+async fn a_start_claims_nothing_while_claims_are_paused() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = service(4);
+    deployed(&h, &app, "h1").await;
+    let _busy = h.lease(app.space, Request::held()).await;
+    let before = claims(&places).len();
+    let paused = h.d.pause_claims().await;
+    let waiting = asking(&h, &app);
+    h.run(secs(1)).await;
+    assert_eq!(claims(&places).len(), before, "a start claimed a place");
+    assert_eq!(h.starts(), 1);
+    // The visitor is told as on a full host; the next one after the pause
+    // gets an instance.
+    h.run(secs(4)).await;
+    assert!(!matches!(waiting.await.unwrap(), Acquired::Granted(_)));
+    assert_eq!(claims(&places).len(), before, "a start claimed a place");
+    drop(paused);
+    let waiting = asking(&h, &app);
+    h.run(secs(4)).await;
+    assert!(matches!(waiting.await.unwrap(), Acquired::Granted(_)));
+    assert_eq!(claims(&places).len(), before + 1);
+    assert_eq!(places.of(&node.id, app.space), 2);
 }
 
 /// [C155(2)] An instance that runs without a place still counts for its

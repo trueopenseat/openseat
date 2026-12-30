@@ -1202,11 +1202,26 @@ The default is `"any"`, and with one node the setting does nothing.
     space that another member holds. Where nobody holds the space it reads
     the space's own `nodes` setting from the database, not its own possibly
     stale copy of the spec, and stops the instances when that setting is
-    `"one"` or cannot be read. It then waits up to 30 seconds until each
+    `"one"` or cannot be read. From the moment it knows that it was
+    declared gone until this is over it takes no place for any instance, so
+    that it does not become the holder of an empty space by what it still
+    runs. It then waits up to 30 seconds until each
     of them is retired (gone from the node's books, its stop confirmed; an
     instance that crashed is not gone until then); if they are not, the
     node does not become active and leaves. An instance of a
     space of `"any"` has no deadline.
+*   **A Hub that is started again.** An ordinary restart or an upgrade keeps
+    the instances of the space: the new process succeeds the earlier member
+    and gets its spaces and its places. Where that member was declared gone
+    meanwhile, its places were removed with it, and the new process is a new
+    member that has none. It then stops, with no grace, each instance of a
+    space on one node that it finds on the host, before it takes a place
+    for anything and before it serves; the next request, run or poll starts
+    the space at the node that takes it. If the instances are not gone
+    after 30 seconds, or the database does not say whether a space is on one
+    node, the start fails, and the next start tries again. A backend that
+    cannot list its instances at the start is looked at by the same rule
+    when it lists them.
 *   **A backend that cannot arm a deadline cannot serve a space on one node
     in a cluster.** Where nodes share a database, an instance of a space on
     one node that has no deadline could run on after another node took the
@@ -1265,8 +1280,16 @@ The default is `"any"`, and with one node the setting does nothing.
     The address is the one the node routed the request by, never a
     forwarded header. Without the key, or in the `host` and `same-origin`
     modes, or for a request that is not a page, the answer is `503` with
-    `node.space_elsewhere` and the holder's name in the header
-    `X-Openseat-Held-By`.
+    the code
+    [`node.space_elsewhere`](./troubleshooting.md#nodespace_elsewhere), the
+    holder's name in the header `X-Openseat-Held-By`, and `Retry-After: 10`:
+    a client may ask again after ten seconds.
+*   **The holder's name may be two seconds old.** A node that was told who
+    holds a space believes it for two seconds before it asks the database
+    again. When the holder is freed, or the space passes to a third node,
+    within that time, the answer (and the redirect) may still name the
+    earlier holder. The node that takes the space over itself forgets the
+    earlier holder as soon as it has its place.
 *   **A balancer that does not read the cookie.** The redirect sets a second
     cookie, `openseat_elsewhere`, for ten seconds. It is a cookie of the
     host of the space that was asked for (it has no `Domain`), so a
