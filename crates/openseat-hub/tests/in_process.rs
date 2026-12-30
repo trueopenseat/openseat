@@ -3546,7 +3546,7 @@ async fn a_program_is_taken_by_the_right_of_the_token_and_of_the_account() {
 /// token must cover it there too, though its account is the administrator.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_token_without_the_right_neither_goes_back_to_a_program_nor_rebuilds_it() {
-    use openseat_store::repo::{BackendRepo, SpaceRepo};
+    use openseat_store::repo::{BackendRepo, RebuildRepo, SpaceRepo};
     use openseat_types::plan::VersionPlan;
     let fixture = fixture_with_switch(true).await;
     let admin = fixture.admin.as_str();
@@ -3569,6 +3569,7 @@ async fn a_token_without_the_right_neither_goes_back_to_a_program_nor_rebuilds_i
         let id = store.space_by_name(name).await.unwrap().unwrap().id;
         store.record_space_backend(id, "testing").await.unwrap();
     }
+    let store = &fixture.app.store;
     let lacks = "the token of this request does not cover `space.deploy_binary`";
 
     // A rollback.
@@ -3608,6 +3609,20 @@ async fn a_token_without_the_right_neither_goes_back_to_a_program_nor_rebuilds_i
     assert_eq!(skipped["state"], "skipped", "{skipped}");
     let said = skipped["reason"].as_str().unwrap();
     assert!(said.contains(lacks), "{said}");
+    // The task that drives rebuilds ends this one after the answer, and only
+    // one runs at a time.
+    let mut running = true;
+    for _ in 0..600 {
+        running = store.running_rebuild().await.unwrap().is_some();
+        if !running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !running,
+        "the rebuild that skipped its only space did not end"
+    );
     let taken = rebuild(&["space.deploy_binary:ingest"]).await;
     assert_ne!(taken["state"], "skipped", "{taken}");
 }
