@@ -1015,4 +1015,7 @@ impl Environments for HostPodBackend {
     fn discard_resolution(&self, id: BuildId) -> BoxFuture<'_, Result<()>> {
         Environments::discard_resolution(&self.inner, id)
     }
+    fn environment_missing(&self, path: &Path) -> BoxFuture<'_, std::io::Result<bool>> {
+        Environments::environment_missing(&self.inner, path)
+    }
 }

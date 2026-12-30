@@ -357,8 +357,11 @@ look at `getent group`, `/etc/subgid` and `isolation.uid_range`.
     Make an ext4 file system with
     `mkfs.ext4 -O project,quota -E quotatype=prjquota`. XFS needs only the
     option `prjquota`, and takes it when it is mounted, not on a remount.
-    Install the packages `quota` and `e2fsprogs`. For quotas that are only
-    measured, neither the option nor the packages are needed.
+    Install the package `quota`. For quotas that are only measured, neither
+    the option nor `quota` is needed. The package `e2fsprogs` is needed for
+    every volume on ext4 or XFS: before a program starts with a volume, the
+    helper reads with `lsattr` whether the volume's quota is an enforced one.
+    The package of the Hub depends on it.
 
 2.  Give the directory to the Hub's user, with nobody else let in:
 

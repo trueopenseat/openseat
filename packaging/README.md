@@ -250,9 +250,10 @@ Checked on the files here without starting anything:
     up a host for `systemd`", has them written out.
 *   A volume's quota that the filesystem enforces (`storage.project_ids`)
     needs XFS or ext4 (with the feature `project`) mounted with
-    `prjquota`, `chattr` and `lsattr` (`e2fsprogs`), and `setquota` and
-    `repquota` under `/usr/sbin` from the package `quota`. The package
-    recommends both. A quota also limits the files: one for each
+    `prjquota`, `chattr` (`e2fsprogs`), and `setquota` and `repquota` under
+    `/usr/sbin` from the package `quota`, which the package recommends.
+    `lsattr` (`e2fsprogs`) is needed for every volume on XFS or ext4, so
+    the package depends on it. A quota also limits the files: one for each
     16 KiB, at least 1024. Past the quota a write fails with `EDQUOT` on
     ext4 and with `ENOSPC` on XFS.
 *   POSIX access-control lists on the filesystem of `/run` (tmpfs has

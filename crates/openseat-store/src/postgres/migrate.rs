@@ -378,7 +378,8 @@ const TABLES_IN_SCHEMA: &str = "SELECT count(*) FROM pg_tables WHERE schemaname 
 /// Whether the schema has the record of migrations.
 const HAS_RECORD: &str = "SELECT to_regclass('schema_migrations') IS NOT NULL";
 
-const NEWEST: &str = "SELECT max(number) FROM schema_migrations WHERE number <> 1000000";
+/// Its one column is named `max`.
+pub(crate) const NEWEST: &str = "SELECT max(number) FROM schema_migrations WHERE number <> 1000000";
 
 /// The newest migration the schema has; `None` for a schema without the
 /// record or with nothing in it.

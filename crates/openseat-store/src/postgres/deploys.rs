@@ -6,7 +6,7 @@ use super::tx::{End, Tx, TxResult};
 use super::{PgStore, corrupt, get, parsed, parsed_opt, repeated_insert, sql, unmatched, word};
 use crate::model::{
     Bundle, Change, ChangeKind, ChangeState, Deployment, DeploymentEnd, DeploymentState, Millis,
-    NotifyFacts, ServesUploaded, Version, brings_checked_upload,
+    NotifyFacts, ServedTree, ServesUploaded, Version, brings_checked_upload,
 };
 use crate::notify_body::{deployment_ended, text, wants_deployment};
 use crate::repo::{DeploymentRepo, StoreError, StoreResult};
@@ -28,6 +28,15 @@ const SERVING_UPLOADED: &str = "SELECT spaces.id AS space_id, spaces.name AS spa
         versions.id AS version_id, versions.number, versions.created_at, versions.plan
     FROM spaces JOIN versions ON versions.id = spaces.active_version_id
     WHERE versions.plan LIKE '%prebuilt_binary%' ORDER BY spaces.name";
+
+/// The tree is the one [`crate::model::EnvironmentClaim::served_name`]
+/// gives.
+const SERVED_TREES: &str = "SELECT spaces.name AS space, versions.backend,
+        COALESCE(claims.proved_tree, claims.tree, environments.key) AS tree
+    FROM spaces JOIN versions ON versions.id = spaces.active_version_id
+    JOIN environments ON environments.id = versions.environment_id
+    LEFT JOIN environment_claims claims ON claims.environment_id = environments.id
+    ORDER BY spaces.name";
 
 const BUNDLE: &str = "SELECT * FROM bundles WHERE id = $1";
 const DEPLOYMENT: &str = "SELECT * FROM deployments WHERE id = $1";
@@ -149,6 +158,14 @@ fn version_from(row: &PgRow) -> StoreResult<Version> {
         backend: get(row, "backend")?,
         image_id: get(row, "image_id")?,
         not_understood,
+    })
+}
+
+fn served_tree_from(row: &PgRow) -> StoreResult<ServedTree> {
+    Ok(ServedTree {
+        space: parsed(row, "space")?,
+        backend: get(row, "backend")?,
+        tree: get(row, "tree")?,
     })
 }
 
@@ -881,6 +898,10 @@ impl DeploymentRepo for PgStore {
             .fetch_list(sql(SERVING_UPLOADED), serves_uploaded_from)
             .await?;
         Ok(rows.into_iter().flatten().collect())
+    }
+
+    async fn list_served_trees(&self) -> StoreResult<Vec<ServedTree>> {
+        self.fetch_list(sql(SERVED_TREES), served_tree_from).await
     }
 
     async fn deployment_of_version(&self, version: VersionId) -> StoreResult<Option<Deployment>> {

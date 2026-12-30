@@ -50,6 +50,17 @@ masked="docker.service docker.socket containerd.service redis.service
   proc-sys-fs-binfmt_misc.automount systemd-remount-fs.service
   systemd-random-seed.service systemd-tmpfiles-setup-dev-early.service
   systemd-tmpfiles-setup-dev.service"
+if [ "$1" = enter ]; then
+  # Into the cgroup $2, where there is one, before the namespace that makes it
+  # the root of what systemd sees. Only this process: the `unshare` that
+  # waits for it would be a process in that root, and systemd could give its
+  # units no controller then.
+  if [ -n "$2" ] && ! echo $$ > "$2/cgroup.procs"; then
+    echo "the cgroup $2 takes no process: systemd cannot start in it"
+    exit 1
+  fi
+  exec unshare --cgroup "$0" inner
+fi
 if [ "$1" = inner ]; then
   mount --make-rprivate /
   mount -t proc proc /proc
@@ -126,25 +137,40 @@ if pid=$(running); then
   exit 1
 fi
 test -s /etc/machine-id || systemd-machine-id-setup >/dev/null 2>&1
-# A cgroup below this process's own, where the machine has a cgroup2 mount
-# that can be written. systemd would otherwise make its slices beside the
-# machine's groups and leave them there.
+# A cgroup of its own, where the machine has a cgroup2 mount that can be
+# written. systemd would otherwise make its slices beside the machine's groups
+# and leave them there. It is not made below this process's own group (a
+# container's, a session's) but below the nearest group above it that has no
+# process: a group with processes cannot give `memory` to the groups below it,
+# and once it gives them `cpu` or `pids` the kernel lets no process into any
+# of them (EOPNOTSUPP). The hierarchy's root is the exception to both; it has
+# no file cgroup.type.
+has_processes() {
+  local found
+  # A threaded group does not say its processes: it cannot be used either.
+  found=$(head -n 1 "$1/cgroup.procs" 2>/dev/null) || return 0
+  [ -n "$found" ]
+}
 rm -f "$state/cgroup"
 hierarchy=$(awk '$3 == "cgroup2" { print $2; exit }' /proc/mounts)
 if [ -n "$hierarchy" ]; then
   above=$hierarchy$(sed -n 's/^0:://p' /proc/self/cgroup)
-  cgroup=${above%/}/openseat-ns.$$
+  above=${above%/}
+  while [ "$above" != "$hierarchy" ] && has_processes "$above"; do above=${above%/*}; done
+  cgroup=$above/openseat-ns.$$
   if mkdir "$cgroup" 2>/dev/null; then
-    for controller in $(cat "$above/cgroup.controllers"); do
-      { echo "+$controller" > "$above/cgroup.subtree_control"; } 2>/dev/null || true
-    done
+    # The top of what a container sees may be a group with processes: then no
+    # controller is given, and the limits of units are not enforced inside.
+    if [ ! -e "$above/cgroup.type" ] || ! has_processes "$above"; then
+      for controller in $(cat "$above/cgroup.controllers"); do
+        { echo "+$controller" > "$above/cgroup.subtree_control"; } 2>/dev/null || true
+      done
+    fi
     echo "$cgroup" > "$state/cgroup"
   fi
 fi
-nohup setsid bash -c '
-  [ ! -s "$1/cgroup" ] || echo $$ > "$(cat "$1/cgroup")/cgroup.procs"
-  exec unshare --pid --fork --mount --cgroup "$2" inner
-' boot "$state" "$here/boot-systemd-ns.sh" > "$state/boot.log" 2>&1 &
+nohup setsid unshare --pid --fork --mount "$here/boot-systemd-ns.sh" enter \
+  "$(cat "$state/cgroup" 2>/dev/null)" > "$state/boot.log" 2>&1 &
 unshare=$!
 pid=
 for i in $(seq 30); do

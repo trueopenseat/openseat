@@ -48,7 +48,7 @@ use crate::model::{FormerUser, Volume, VolumeMountRow, VolumeStep};
 use crate::model::{Galaxy, GalaxyMember};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
 use crate::model::{MoveEvents, MoveTo, MovedSpace, SpaceOffer};
-use crate::model::{RoleRow, RoleUse, ServesUploaded, Written};
+use crate::model::{RoleRow, RoleUse, ServedTree, ServesUploaded, Written};
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::galaxies::{GalaxyCounts, VolumeState};
 use openseat_types::api::integrations::ConnectionState;
@@ -1411,6 +1411,10 @@ pub trait DeploymentRepo: Send + Sync {
     fn list_serving_uploaded(
         &self,
     ) -> impl Future<Output = StoreResult<Vec<ServesUploaded>>> + Send;
+    /// The environment each space's active version runs from, by the
+    /// space's name; a space without one is not among them. One read of the
+    /// database, whatever the number of spaces.
+    fn list_served_trees(&self) -> impl Future<Output = StoreResult<Vec<ServedTree>>> + Send;
     /// The deployment that made the version: the first that names it.
     /// `None` when no deployment names it any more.
     fn deployment_of_version(

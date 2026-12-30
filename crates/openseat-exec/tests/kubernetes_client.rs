@@ -10,7 +10,7 @@ mod kube;
 mod kube_api;
 
 use kube::{fixture, fixture_text, member, plan, pod_page, settings};
-use kube_api::{Api, Asked, Reply, tls_pair, tls_pair_for};
+use kube_api::{Api, Asked, Hole, Reply, tls_pair, tls_pair_for};
 use openseat_exec::kubernetes::client::{
     Access, ApiClient, ApiConfig, ApiError, Refusal, WatchEvent,
 };
@@ -2101,4 +2101,154 @@ async fn the_connection_of_a_change_that_timed_out_is_closed_and_not_kept() {
     })
     .await;
     assert!(closed.is_ok());
+}
+
+/// A connection has a time of its own, 5 s, within the request's: an API
+/// whose packets are dropped, and one that takes the connection and never
+/// finishes the TLS handshake, end a read and a change after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_that_is_not_made_ends_a_request_after_its_own_time() {
+    let usual = ApiConfig::plain("127.0.0.1", 1, "openseat-content");
+    assert_eq!(usual.connect_timeout, Duration::from_secs(5));
+    assert_eq!(usual.request_timeout, Duration::from_secs(30));
+    let short = Duration::from_secs(1);
+    let ends = |began: std::time::Instant| {
+        let took = began.elapsed();
+        assert!(took >= short && took < Duration::from_secs(4), "{took:?}");
+    };
+
+    let hole = Hole::new();
+    let client = ApiClient::new(ApiConfig {
+        connect_timeout: short,
+        ..ApiConfig::plain("127.0.0.1", hole.addr.port(), "openseat-content")
+    });
+    let began = std::time::Instant::now();
+    let read = client.get_pod("openseat-pod-i-0001").await;
+    ends(began);
+    assert!(
+        matches!(&read, Err(ApiError::Transport(m)) if m.contains("no connection within 1 s")),
+        "{read:?}"
+    );
+    let began = std::time::Instant::now();
+    let made = client.create_pod(&json!({"kind": "Pod"}), false).await;
+    ends(began);
+    assert!(
+        matches!(&made, Err(ApiError::Transport(m)) if m.contains("no connection within 1 s")),
+        "{made:?}"
+    );
+
+    // Takes the connection, and says nothing.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (authority, _) = tls_pair();
+    let (_keys, cfg) = outside_keys(&authority, silent.local_addr().unwrap().port());
+    let client = ApiClient::new(ApiConfig {
+        connect_timeout: short,
+        ..cfg
+    });
+    let began = std::time::Instant::now();
+    let read = client.get_pod("openseat-pod-i-0001").await;
+    ends(began);
+    assert!(
+        matches!(&read, Err(ApiError::Transport(m)) if m.contains("no TLS handshake within 1 s")),
+        "{read:?}"
+    );
+}
+
+/// An API that is reached and answers late has the request's time, not the
+/// connection's: on a new connection, and on the kept one after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_answer_on_a_made_connection_is_waited_for() {
+    let (authority, server) = tls_pair();
+    let api = Api::tls(server, |_, _| {
+        std::thread::sleep(Duration::from_millis(1500));
+        Reply::Json(200, fixture_text("pod-running.json"))
+    })
+    .await;
+    let (_keys, cfg) = outside_keys(&authority, api.addr.port());
+    let client = ApiClient::new(ApiConfig {
+        connect_timeout: Duration::from_millis(500),
+        ..cfg
+    });
+    for _ in 0..2 {
+        client
+            .get_pod("openseat-pod-i-0001")
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let on: Vec<usize> = api.asked().iter().map(|a| a.connection).collect();
+    assert_eq!(on, [0, 0], "the second on the kept connection");
+}
+
+/// While the Hub starts, the first connection that cannot be made answers
+/// every request after it at once; the start over, each request makes its
+/// own again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_waits_once_for_an_api_that_is_not_reached() {
+    let api = Api::plain(|_, _| Reply::Json(200, fixture_text("pod-running.json"))).await;
+    let hole = Hole::new();
+    let short = Duration::from_millis(1000);
+    let client = ApiClient::new(ApiConfig {
+        connect_timeout: short,
+        ..ApiConfig::plain("127.0.0.1", hole.addr.port(), "openseat-content")
+    });
+    client.starting(true);
+    let began = std::time::Instant::now();
+    client.get_pod("openseat-pod-i-0001").await.unwrap_err();
+    assert!(began.elapsed() >= short);
+    let way = hole.open_to(api.addr).await;
+    let began = std::time::Instant::now();
+    for _ in 0..5 {
+        let read = client.get_pod("openseat-pod-i-0001").await;
+        assert!(
+            matches!(&read, Err(ApiError::Transport(m))
+                if m.contains("no connection within") && m.contains("until this Hub has started")),
+            "{read:?}"
+        );
+        let made = client.create_pod(&json!({"kind": "Pod"}), false).await;
+        assert!(matches!(made, Err(ApiError::Transport(_))), "{made:?}");
+    }
+    assert!(began.elapsed() < Duration::from_millis(500));
+    assert!(api.asked().is_empty());
+    client.starting(false);
+    client
+        .get_pod("openseat-pod-i-0001")
+        .await
+        .unwrap()
+        .unwrap();
+    way.abort();
+}
+
+/// A connection that is refused at once costs a start no wait, so the next
+/// request of the start asks again: a blip is not kept for the whole of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_asks_again_after_a_connection_refused_at_once() {
+    let api = Api::plain(|_, _| Reply::Json(200, fixture_text("pod-running.json"))).await;
+    let refusing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = refusing.local_addr().unwrap();
+    drop(refusing);
+    let client = ApiClient::new(ApiConfig::plain(
+        "127.0.0.1",
+        addr.port(),
+        "openseat-content",
+    ));
+    client.starting(true);
+    let refused = client.get_pod("openseat-pod-i-0001").await;
+    assert!(
+        matches!(&refused, Err(ApiError::Transport(_))),
+        "{refused:?}"
+    );
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let to = api.addr;
+    let way = tokio::spawn(async move {
+        let (mut from, _) = listener.accept().await.unwrap();
+        let mut on = tokio::net::TcpStream::connect(to).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut from, &mut on).await;
+    });
+    client
+        .get_pod("openseat-pod-i-0001")
+        .await
+        .unwrap()
+        .unwrap();
+    way.abort();
 }

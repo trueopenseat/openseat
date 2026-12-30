@@ -291,6 +291,7 @@ codes! {
     BackendImageUnknown => "backend.image_unknown", Some(400), Bundle;
     BackendImageUnusable => "backend.image_unusable", Some(409), Operator;
     BackendImageMissing => "backend.image_missing", Some(503), Operator;
+    BackendEnvironmentMissing => "backend.environment_missing", Some(503), Operator;
     BackendRuntimeUnavailable => "backend.runtime_unavailable", Some(503), Operator;
     BackendRuntimeRefused => "backend.runtime_refused", None, Operator;
     BackendUidsExhausted => "backend.uids_exhausted", Some(409), Operator;
@@ -470,7 +471,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 235);
+        assert_eq!(seen.len(), 236);
     }
 
     #[test]
@@ -728,6 +729,7 @@ mod tests {
         for (code, status) in [
             (BackendImageUnusable, Some(409)),
             (BackendImageMissing, Some(503)),
+            (BackendEnvironmentMissing, Some(503)),
             (BackendRuntimeUnavailable, Some(503)),
             (BackendRuntimeRefused, None),
             (BackendUidsExhausted, Some(409)),

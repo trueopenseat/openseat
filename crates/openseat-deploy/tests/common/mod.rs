@@ -603,6 +603,12 @@ impl Environments for Scripted {
         let envs = self.envs();
         Box::pin(async move { Environments::discard_resolution(&*envs, id).await })
     }
+    fn environment_missing(
+        &self,
+        path: &std::path::Path,
+    ) -> openseat_exec::backend::BoxFuture<'_, std::io::Result<bool>> {
+        Environments::environment_missing(&self.fake, path)
+    }
     fn heal(&self, key: &str) -> openseat_exec::backend::BoxFuture<'_, Result<()>> {
         let (envs, key) = (self.envs(), key.to_owned());
         Box::pin(async move { Environments::heal(&*envs, &key).await })
@@ -662,10 +668,20 @@ impl EventSink for EventLog {
         // task of the Hub at an event), and every other event recorded
         // meanwhile would wait with it, each on a thread of the runtime.
         // With both threads of a test's runtime held so, nothing reads
-        // the database connections any more.
+        // the database connections any more. One held thread is enough to
+        // stop a task that waits for its turn on that thread, such as the
+        // one that gives the store's only writer back, so the runtime moves
+        // the thread's tasks to another before the hook runs.
         let on_event = self.on_event.lock().unwrap().clone();
         if let Some(on_event) = on_event {
-            on_event(&event);
+            use tokio::runtime::{Handle, RuntimeFlavor};
+            let has_others = Handle::try_current()
+                .is_ok_and(|handle| handle.runtime_flavor() == RuntimeFlavor::MultiThread);
+            if has_others {
+                tokio::task::block_in_place(|| on_event(&event));
+            } else {
+                on_event(&event);
+            }
         }
         self.events.lock().unwrap().push(event);
     }

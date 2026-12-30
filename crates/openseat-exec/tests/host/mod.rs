@@ -192,10 +192,11 @@ impl Host {
 ///
 /// Limits are set as properties of each unit; the kernel enforces them
 /// only where the controller is enabled in the unit's part of the tree.
+/// Read at the top of systemd's tree, which says what a unit can be given:
+/// systemd turns `cpu` on in a slice only while a unit there has a limit for
+/// it, so the slice's own list lacks it before the first such unit.
 pub fn missing_controllers() -> Vec<&'static str> {
-    let enabled = std::fs::read_to_string("/sys/fs/cgroup/system.slice/cgroup.controllers")
-        .or_else(|_| std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers"))
-        .unwrap_or_default();
+    let enabled = std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers").unwrap_or_default();
     ["memory", "pids", "cpu"]
         .into_iter()
         .filter(|needed| !enabled.split_whitespace().any(|have| have == *needed))

@@ -1578,6 +1578,38 @@ impl<S: Store + 'static> Deployer<S> {
         }
     }
 
+    /// The spaces whose environment is not on disk, by name: one read of the
+    /// database and one look for each environment. The first look that
+    /// fails ends it, so that a directory that does not answer is waited for
+    /// once.
+    pub async fn spaces_without_environment(&self) -> Result<Vec<openseat_types::id::SpaceName>> {
+        let inner = &self.inner;
+        let mut looked = HashMap::new();
+        let mut without = Vec::new();
+        for served in inner.store.list_served_trees().await? {
+            // A backend that is not configured serves nothing: said elsewhere.
+            let Some(backend) = served
+                .backend
+                .filter(|name| inner.backends.get(name).is_some())
+            else {
+                continue;
+            };
+            let missing = match looked.get(&(backend.clone(), served.tree.clone())) {
+                Some(missing) => *missing,
+                None => {
+                    let path = inner.layout.environment(&served.tree);
+                    let missing = inner.backends.environment_missing(&backend, &path).await?;
+                    looked.insert((backend, served.tree), missing);
+                    missing
+                }
+            };
+            if missing {
+                without.push(served.space);
+            }
+        }
+        Ok(without)
+    }
+
     /// What this node lacks of what `version` needs to start here, as
     /// the event `node.version_unavailable` says it; `None` when the
     /// node can start it (§6: "A node that lacks what a version needs

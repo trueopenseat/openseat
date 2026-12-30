@@ -44,12 +44,93 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   Hub's log. It was a silent "no such page".
 - Published outputs need Linux 5.8 or later (before: 5.6).
 
+### A Hub without its environments
+
+- Fixed: a space whose environment was not on disk, as after a restore
+  without `envs/`, answered `space.crash_loop` and blamed the bundle, and
+  the Hub started it again and again. Starts and runs are now refused with
+  the new code `backend.environment_missing` (fault: operator), on every kind
+  of backend. Nothing is started, it is no crash, and the space is served
+  again once the environment is there. A start still builds no environment:
+  a new deployment does, or `openseat admin rebuild --all`.
+- The Hub's log says once at its start how many spaces are without their
+  environment, and `openseat-hub check` names it as a problem to fix. The
+  environments of a `podman` backend are not counted: the Hub's user cannot
+  see them.
+
+### The start of a Hub whose cluster's API does not answer
+
+- Fixed: a Hub with a `kubernetes` backend whose API dropped its packets (a
+  firewall, a node that is off) answered nobody for about four minutes after a
+  start: it waited out each request to the API, one after another. A new
+  connection to the API now has 5 seconds, its TLS handshake included, and the
+  first one waited for in vain ends what the start asks of that backend's
+  API. The Hub answers after about 6 seconds. As before, the backend's
+  deployments are refused until its protections are established, and the Hub
+  tries again by itself. An API that is reached and answers late has as long
+  as before.
+
+### Security
+
+- `zbus` 5.19.2 and `zvariant` 5.15.2 (RUSTSEC-2026-0740, RUSTSEC-2026-0741).
+  `openseat-helper` talks to systemd on the system bus with them. With the
+  versions before, one message of a local user who may send messages to the
+  helper there could end its connection to the bus or use up its memory.
+
+### Hosts with systemd 252
+
+- Fixed: on systemd 252 (RHEL 9 and its rebuilds) a run that was going while
+  the service manager was reloaded (`systemctl daemon-reload`, which the
+  installation of many packages calls) ended as lost, whatever its own end
+  was, a success as well, and a run stopped at its deadline was not told as
+  such. That systemd forgets the unit's last step, which writes the run's
+  result, at a reload. The helper now gives the step in a form that it keeps,
+  also to 253 and 254, which were not tried. There the step runs as root
+  inside the unit's sandbox. systemd 255 and later were not affected.
+- Fixed: `openseat-helper` warned at its start that a host had no `cpu`
+  controller, and was not fit for untrusted code, when no unit with a limit
+  for it had run yet. The probe, which decides, was right.
+
+### Certificate authorities on RHEL and its relatives
+
+- Fixed: on RHEL 9 and its rebuilds, and by their layout on Fedora and SUSE,
+  no unit of the `systemd` backend saw the host's list of certificate
+  authorities. `/etc/ssl` was shown, but there it holds links to `/etc/pki`
+  (SUSE: `/var/lib/ca-certificates`), which was not. Every Rust build that
+  fetches a crate ended with `restore.repository_unreachable` and "unable to
+  get local issuer certificate". Affected as well: R's downloads, uv with
+  `UV_SYSTEM_CERTS`, and spaces whose program checks certificates against the
+  system's list. Units now see those lists, read-only, and nothing else of
+  `/etc/pki`. An operator's own `SSL_CERT_FILE` still goes first for builds.
+
+### Volumes on a host without `e2fsprogs`
+
+- Fixed: the package only recommended `e2fsprogs`, and the documents asked for
+  it for enforced quotas only. On ext4 and XFS nothing starts with a volume
+  without its program `lsattr`. The package now depends on it, and the helper
+  says which package to install.
+
+### A space on one node that is taken over
+
+- Fixed: a node that had just taken over a space of `capacity.nodes = "one"`
+  could answer for up to two seconds, until its first instance was ready,
+  that the earlier holder still held it (`503 node.space_elsewhere`), and send
+  a browser to that node. A visitor now waits for the instance that starts.
+- Fixed: a node that was frozen, or cut off, until the others had given up its
+  spaces, and then came back, kept its old instance of such a space when no
+  other node had taken it. It now stops that instance before it is active
+  again, as [docs/cluster.md](./docs/cluster.md#a-space-on-one-node) says.
+
 ### Host tests
 
+- The tests of Rust builds on the `systemd` backend run in CI. They were
+  skipped, or failed, in every job.
 - `scripts/boot-systemd-ns.sh`, which boots a systemd for the host tests, no
   longer changes kernel settings of the machine (it raised
   `net.unix.max_dgram_qlen`), starts none of the machine's own daemons, keeps
-  its cgroups below one of its own, and has a command `stop`.
+  its cgroups below one of its own, and has a command `stop`. That cgroup is
+  below the nearest one without processes: in a container and in a session it
+  was below one with processes, where the kernel lets no systemd start.
 
 ### Uploaded Rust programs
 
@@ -203,6 +284,12 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Fixes
 
+- A Hub on PostgreSQL starts again on a database whose schema is between 21
+  and 32. It joins such a database before it migrates it, and its join read
+  what later migrations add (`nodes.drained_at`, and below 24 the tables of
+  places and of builds), so it never started: `the node could not join: the
+  database is unavailable`. Affected were databases last used by a build of
+  this source from before 12 December 2026; no release had such a schema.
 - A drain that ended does not come back. A drained node that was stopped
   in an orderly way while a run or an instance went on is `active` at its
   next start, and a drain that was dropped (`node.drain_dropped`) stays

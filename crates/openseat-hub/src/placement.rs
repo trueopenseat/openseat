@@ -268,8 +268,8 @@ pub async fn wait_until_gone(
 /// node runs of a space that this member does not keep (see
 /// [`keeps_after_rejoin`]), and waits until they are retired (C75, C95,
 /// piece 5.2d3). A node that was declared gone and woke may run what
-/// another node took over; it must stop it before it is active, and the
-/// comparison of places cannot, as it writes and a joining member may not.
+/// another node took over; it must stop it before it is active, and before
+/// the comparison of places, which would claim a space that nobody holds.
 /// An instance counts until it is retired, one that crashed included.
 /// Answers `Err(how many)` when instances are still there after the limit.
 pub async fn stop_held_elsewhere(

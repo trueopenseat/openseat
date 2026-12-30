@@ -35,6 +35,8 @@ const RECENT: usize = 16;
 const TAIL_LINES: usize = 40;
 /// How long to wait before asking again after a failed stop.
 const STOP_RETRY_MS: u64 = 5_000;
+/// The longest wait before a missing environment is looked for again.
+const MISSING_RETRY_MS: u64 = 30_000;
 
 /// What every space shares.
 pub(crate) struct Ctx {
@@ -356,6 +358,8 @@ pub(crate) struct SpaceCore {
     /// requires): no instance starts before `until`, and requests are
     /// answered with that refusal's code meanwhile.
     pub refused: Option<crate::instance::Refused>,
+    /// How many starts in a row found the environment missing.
+    pub missing_in_a_row: u32,
     pub removed: bool,
     pub halted: bool,
     pub effects: Vec<Effect>,
@@ -443,6 +447,7 @@ impl SpaceCore {
             backoff,
             node_blocked: false,
             refused: None,
+            missing_in_a_row: 0,
             removed: false,
             halted: false,
             effects: Vec::new(),
@@ -1186,4 +1191,13 @@ fn build_spec(
 
 pub(crate) const fn stop_retry_ms() -> u64 {
     STOP_RETRY_MS
+}
+
+/// How long to wait after `tries` starts in a row found the environment
+/// missing: short at first, since a shared directory may only be away for a
+/// moment, and longer for one that stays away, since a space with a minimum
+/// of instances asks without end.
+pub(crate) fn missing_retry_ms(tries: u32) -> u64 {
+    let doubled = STOP_RETRY_MS.saturating_mul(1 << tries.saturating_sub(1).min(8));
+    doubled.min(MISSING_RETRY_MS)
 }

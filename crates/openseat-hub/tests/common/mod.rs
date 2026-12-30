@@ -372,10 +372,11 @@ pub fn host_helper_socket() -> PathBuf {
 }
 
 /// The control-group controllers limits need and this host lacks.
+/// Read at the top of systemd's tree, which says what a unit can be given:
+/// systemd turns `cpu` on in a slice only while a unit there has a limit for
+/// it, so the slice's own list lacks it before the first such unit.
 pub fn missing_controllers() -> Vec<&'static str> {
-    let enabled = std::fs::read_to_string("/sys/fs/cgroup/system.slice/cgroup.controllers")
-        .or_else(|_| std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers"))
-        .unwrap_or_default();
+    let enabled = std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers").unwrap_or_default();
     ["memory", "pids", "cpu"]
         .into_iter()
         .filter(|needed| !enabled.split_whitespace().any(|have| have == *needed))

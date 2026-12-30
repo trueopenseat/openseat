@@ -3057,6 +3057,11 @@ could not signal its own child, or the launcher was refused the signal
 that ends a workload). See
 [the protections](./kubernetes.md#the-protections-and-how-they-are-established).
 
+On any kind of backend, a start is also refused with this code while the
+data directory does not answer, so that the Hub cannot see whether the
+environment is there (a shared directory of a cluster). Look at that
+directory; the next start asks it again.
+
 ### `backend.runtime_refused`
 
 HTTP none. Fault: operator.
@@ -3250,6 +3255,25 @@ The pod of an instance on a `kubernetes` backend is no longer in the
 cluster and nothing says why: its node was lost, or someone deleted it.
 The Hub concludes this only from an answer of the cluster for the pod's
 name, or a complete list; an API that does not answer closes nothing.
+
+### `backend.environment_missing`
+
+HTTP 503. Fault: operator.
+
+The environment a space or a job runs from is not on this node: its
+directory below `<data dir>/envs` is gone. A backup without `envs/` was
+restored, or someone removed it. Nothing was started, and it does not count
+as a crash of the application. A start does not build an environment: deploy
+the space again, or have an administrator run
+`openseat admin rebuild --all`, which does it for every space. The Hub's log
+names the environment, and `openseat-hub check` says how many spaces are
+without theirs.
+
+In a cluster the shared data directory may only have been away for a
+moment. The Hub looks again at the next request, at most half a minute
+later, and serves the space once the environment is there. A directory that
+does not answer is `backend.runtime_unavailable` instead: whether the
+environment is there is not known then.
 
 ### `backend.start_interrupted`
 

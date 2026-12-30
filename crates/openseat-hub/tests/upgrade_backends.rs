@@ -110,6 +110,10 @@ impl Environments for Planner {
     fn discard_resolution(&self, _id: BuildId) -> BoxFuture<'_, Result<()>> {
         Box::pin(async { Ok(()) })
     }
+
+    fn environment_missing(&self, _path: &Path) -> BoxFuture<'_, std::io::Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
 }
 
 const BASE: &str = "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8443\"\n\

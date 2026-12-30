@@ -122,6 +122,15 @@ pub enum Access {
     Plain,
 }
 
+/// How long a new connection to the API may take. An API that is there
+/// takes one at once, however long it then takes to answer; one whose
+/// packets are dropped would hold a request for the whole of its time.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A connection that fails sooner costs a start nothing worth sparing: a
+/// refusal may be a blip, and the next request asks again.
+const FAILED_AT_ONCE: Duration = Duration::from_secs(1);
+
 /// How the API is reached.
 #[derive(Clone, Debug)]
 pub struct ApiConfig {
@@ -130,6 +139,10 @@ pub struct ApiConfig {
     pub access: Access,
     /// The namespace of the pods.
     pub namespace: String,
+    /// To make a new connection: its TCP connect and its TLS handshake
+    /// ([`CONNECT_TIMEOUT`]). Within the time of the request that needs the
+    /// connection; a kept connection has none, nor has a plug-in's run.
+    pub connect_timeout: Duration,
     /// From the start of a request to the end of its answer.
     pub request_timeout: Duration,
     /// The same for a request that changes something in the cluster
@@ -187,6 +200,7 @@ impl ApiConfig {
                 token_file: Some(account.join("token")),
             },
             namespace: namespace.to_owned(),
+            connect_timeout: CONNECT_TIMEOUT,
             request_timeout: Duration::from_secs(30),
             mutate_timeout: openseat_types::fence::MUTATE_DEADLINE,
             watch_seconds: 240,
@@ -707,6 +721,18 @@ pub struct ApiClient {
     /// The epoch of this process, stamped on every pod made (6.4-J, C96
     /// (3)); empty until the machine has computed it.
     epoch: Arc<super::fence::EpochCell>,
+    start: Mutex<Start>,
+}
+
+/// Whether the Hub is starting, and what its start found of the API.
+#[derive(Clone, Debug)]
+enum Start {
+    /// The Hub serves, or is none: every request makes its connection.
+    Over,
+    Going,
+    /// A connection could not be made in this start, and that took time: no
+    /// request makes another before the start is over.
+    Unreached(String),
 }
 
 /// Whether a request changes something in the cluster: anything but a
@@ -839,6 +865,7 @@ impl ApiClient {
             kube,
             fence: None,
             epoch: Arc::new(super::fence::EpochCell::default()),
+            start: Mutex::new(Start::Over),
         }
     }
 
@@ -846,6 +873,28 @@ impl ApiClient {
     /// and for the pods this client makes to carry (C96 (3)).
     pub fn epoch_cell(&self) -> Arc<super::fence::EpochCell> {
         Arc::clone(&self.epoch)
+    }
+
+    /// The Hub starts (`true`), or its start is over. While it starts, the
+    /// first connection that is waited for in vain is the answer of every
+    /// request after it: a start asks for many things one after another, and
+    /// would wait for each. One that is refused at once is not. They fail as they would have, so nothing counts as
+    /// asked or as established.
+    pub fn starting(&self, starting: bool) {
+        *self.start_now() = if starting { Start::Going } else { Start::Over };
+    }
+
+    fn start_now(&self) -> std::sync::MutexGuard<'_, Start> {
+        self.start.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// No connection could be made, and why.
+    fn unreached(&self, e: ApiError) -> ApiError {
+        let mut start = self.start_now();
+        if let (Start::Going, ApiError::Transport(why)) = (&*start, &e) {
+            *start = Start::Unreached(why.clone());
+        }
+        e
     }
 
     /// The client, with every request that changes something asked of
@@ -914,6 +963,11 @@ impl ApiClient {
     /// its plug-in run where its credential is not kept; else the
     /// configuration, with the token as its file holds it now.
     async fn prepare(&self) -> Result<Prepared, ApiError> {
+        if let Start::Unreached(why) = &*self.start_now() {
+            return Err(ApiError::Transport(format!(
+                "{why}; nothing more is asked of it until this Hub has started"
+            )));
+        }
         if let Some(live) = &self.kube {
             return live
                 .prepare()
@@ -956,10 +1010,30 @@ impl ApiClient {
     /// A new connection. The authority's file is read each time, so a
     /// replaced authority is used from the next connection on; so are a
     /// client certificate and its key.
+    ///
+    /// It is made within [`ApiConfig::connect_timeout`]. Nothing of the
+    /// request was sent when it was not.
     async fn connect(&self, prepared: &Prepared) -> Result<Conn, ApiError> {
-        let tcp = TcpStream::connect((prepared.host.as_str(), prepared.port))
+        let began = tokio::time::Instant::now();
+        let end = began + self.cfg.connect_timeout;
+        let late = |what: &str| {
+            self.unreached(ApiError::Transport(format!(
+                "cannot connect: no {what} within {} s",
+                self.cfg.connect_timeout.as_secs_f64().ceil()
+            )))
+        };
+        let tcp = TcpStream::connect((prepared.host.as_str(), prepared.port));
+        let tcp = tokio::time::timeout_at(end, tcp)
             .await
-            .map_err(|e| transport("cannot connect", e))?;
+            .map_err(|_| late("connection"))?
+            .map_err(|e| {
+                let e = transport("cannot connect", e);
+                if began.elapsed() < FAILED_AT_ONCE {
+                    e
+                } else {
+                    self.unreached(e)
+                }
+            })?;
         let _ = tcp.set_nodelay(true);
         // Bytes that the peer does not acknowledge within the deadline of a
         // request that changes something end the connection: the kernel
@@ -1008,9 +1082,10 @@ impl ApiClient {
         };
         let name = ServerName::try_from(prepared.server_name.clone())
             .map_err(|e| transport("the API's name cannot be used", e))?;
-        let stream = tokio_rustls::TlsConnector::from(Arc::new(tls))
-            .connect(name, tcp)
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(name, tcp);
+        let stream = tokio::time::timeout_at(end, stream)
             .await
+            .map_err(|_| late("TLS handshake"))?
             .map_err(|e| transport("the API's certificate was not accepted", e))?;
         let (sender, connection) = http1::handshake(TokioIo::new(stream))
             .await
