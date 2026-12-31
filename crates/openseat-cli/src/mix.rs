@@ -29,8 +29,8 @@ pub struct Advice {
     pub before: String,
     /// The lines, as they are written in the project.
     pub lines: String,
-    /// What has to be changed in the lines, if anything.
-    pub after: Option<String>,
+    /// What more there is to know of the lines: whole lines, or empty.
+    pub after: String,
 }
 
 /// What to tell a project of the type `elixir`. `None` when it names
@@ -66,19 +66,24 @@ fn for_phoenix(tree: &Tree, runtime: Option<&str>) -> Advice {
         );
     }
     let config = code(tree, CONFIG);
-    let after = match config.as_deref().and_then(endpoint) {
+    let mut after = match config.as_deref().and_then(endpoint) {
         Some((app, module)) => {
             lines = lines
                 .replace(EXAMPLE_APP, &format!(":{app}"))
                 .replace(EXAMPLE_ENDPOINT, module);
-            None
+            String::new()
         }
-        None => Some(format!(
+        None => format!(
             "`{EXAMPLE_APP}` and `{EXAMPLE_ENDPOINT}` are examples, because {CONFIG} does not show one endpoint: \
-             write the names of the project's own application and endpoint."
-        )),
+             write the names of the project's own application and endpoint.\n"
+        ),
     };
-    let mut before = if tree.has(RUNTIME) {
+    if address {
+        after.push_str(
+            "LiveView needs the line with `url`: without it, it refuses the visitors' WebSocket.\n",
+        );
+    }
+    let before = if tree.has(RUNTIME) {
         format!(
             "The application has to listen on the socket the Hub names. Add these lines at the end of {RUNTIME}:"
         )
@@ -88,11 +93,6 @@ fn for_phoenix(tree: &Tree, runtime: Option<&str>) -> Advice {
              make one that begins with `import Config`, and add these lines:"
         )
     };
-    if address {
-        before.push_str(
-            "\n(The line with `url` is for LiveView, which else refuses the visitors' WebSocket.)",
-        );
-    }
     Advice {
         before,
         lines,
@@ -122,10 +122,8 @@ listen =
                  so change the code that starts its web server, usually `start/2` of its application, like this:"
             .to_owned(),
         lines,
-        after: Some(
-            "`Hello.Router` and the port 4000 are examples: write the project's own plug and port."
-                .to_owned(),
-        ),
+        after: "`Hello.Router` and the port 4000 are examples: write the project's own plug and port.\n"
+            .to_owned(),
     }
 }
 

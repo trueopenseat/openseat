@@ -717,8 +717,8 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
         }
         if let Some(advice) = &socket {
             println!("{}\n\n{}", advice.before, advice.lines);
-            if let Some(after) = &advice.after {
-                println!("{after}");
+            if !advice.after.is_empty() {
+                println!("{}", advice.after);
             }
         }
         if is_script {
