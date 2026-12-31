@@ -746,7 +746,7 @@ pub(super) async fn build(
     runner: &impl super::BuildRunner,
     lease: &super::Lease,
 ) -> Result<()> {
-    // The helper has no commands for it yet.
+    // The Hub does not ask the helper for one yet.
     if runner.sandboxed() {
         return Err(not_built_yet());
     }
@@ -875,8 +875,8 @@ pub(super) async fn build(
     phases.finish(&builder.platform)
 }
 
-/// What a sandboxed backend says of an Elixir environment until its helper
-/// builds one.
+/// What a sandboxed backend says of an Elixir environment until the Hub asks
+/// its helper for one.
 pub(crate) fn not_built_yet() -> Error {
     Error::new(
         ErrorCode::PlanToolUnavailable,
@@ -1237,7 +1237,7 @@ mod tests {
         assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{e}");
     }
 
-    /// Until the helper builds Elixir (the next piece of EL3), `prepare` says
+    /// Until the Hub asks the helper for the build (the next piece of EL3), `prepare` says
     /// so for a sandboxed backend, starts nothing and leaves no environment.
     #[tokio::test]
     async fn a_sandboxed_backend_does_not_build_elixir_yet() {
