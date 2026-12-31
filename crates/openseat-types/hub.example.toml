@@ -370,8 +370,7 @@ follow_max_idle = "90d"
 #   path = "/opt/elixir/tools/tailwindcss-4.3.3"
 #
 #   [elixir]
-#   migrate_timeout = "10m"          # how long a migration may take;
-#                                    # limits.run_timeout holds as well
+#   migrate_timeout = "10m"          # at most limits.run_timeout counts
 #
 #   [builds.elixir]
 #   timeout = "30m"
