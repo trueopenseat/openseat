@@ -10,6 +10,7 @@
 
 pub mod cargo_lock;
 pub mod elf;
+pub mod elixir_toolchain;
 pub mod interpreters;
 pub mod lock_hosts;
 pub mod mix_lock;
@@ -25,6 +26,7 @@ use crate::backend::{
 use crate::build_proxy::{BuildProxy, ProxyReport};
 use crate::logs;
 use crate::proc::KillGroupOnDrop;
+use openseat_types::config::{ElixirInterpreter, ElixirTool};
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{BuildId, SpaceId};
 use openseat_types::paths::Layout;
@@ -342,6 +344,32 @@ impl RustLimits {
     }
 }
 
+/// What one Elixir build may use: the keys of `[builds.elixir]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ElixirLimits {
+    /// One time limit for the fetch and the compile together.
+    pub timeout: Duration,
+    /// The processors the build may use.
+    pub cpu: f64,
+    /// Bytes of memory.
+    pub memory: u64,
+    /// Bytes of disk for the scratch directory and the environment together.
+    pub disk: u64,
+}
+
+impl Eq for ElixirLimits {}
+
+impl Default for ElixirLimits {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(30 * 60),
+            cpu: 4.0,
+            memory: 4 << 30,
+            disk: 10 << 30,
+        }
+    }
+}
+
 /// Server settings that builds need.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildSettings {
@@ -359,6 +387,12 @@ pub struct BuildSettings {
     pub r: Vec<Interpreter>,
     /// `interpreters.rust`.
     pub rust: Vec<Interpreter>,
+    /// `interpreters.elixir`.
+    pub elixir: Vec<ElixirInterpreter>,
+    /// `elixir.tools`.
+    pub elixir_tools: Vec<ElixirTool>,
+    /// `repositories.hex`.
+    pub hex_repository: String,
     /// `repositories.cargo`.
     pub cargo_repository: String,
     /// The alternative registries the operator lists, besides crates.io.
@@ -378,6 +412,11 @@ pub struct BuildSettings {
     pub max_rust_concurrent: usize,
     /// What one Rust build may use (`[builds.rust]`).
     pub rust_limits: RustLimits,
+    /// How many of all builds may be Elixir builds
+    /// (`builds.elixir.concurrent`).
+    pub max_elixir_concurrent: usize,
+    /// What one Elixir build may use (`[builds.elixir]`).
+    pub elixir_limits: ElixirLimits,
     /// The backend kind, which is part of every key.
     pub backend: String,
     /// Variables added to every build's environment by the operator, such
@@ -407,6 +446,9 @@ impl Default for BuildSettings {
             python: Vec::new(),
             r: Vec::new(),
             rust: Vec::new(),
+            elixir: Vec::new(),
+            elixir_tools: Vec::new(),
+            hex_repository: openseat_types::config::DEFAULT_HEX_REPOSITORY.to_owned(),
             cargo_repository: openseat_types::config::DEFAULT_CARGO_REPOSITORY.to_owned(),
             cargo_registries: Vec::new(),
             credential_shim: openseat_types::podman::SHIM_PATH.to_owned(),
@@ -415,6 +457,8 @@ impl Default for BuildSettings {
             max_concurrent: 2,
             max_rust_concurrent: 1,
             rust_limits: RustLimits::default(),
+            max_elixir_concurrent: 1,
+            elixir_limits: ElixirLimits::default(),
             backend: "process".to_owned(),
             extra_env: BTreeMap::new(),
             python_scripts: Vec::new(),
@@ -1267,38 +1311,62 @@ impl LocalRunner {
 pub struct BuildSlots {
     all: Arc<tokio::sync::Semaphore>,
     rust: Arc<tokio::sync::Semaphore>,
+    elixir: Arc<tokio::sync::Semaphore>,
+}
+
+/// Whose turn a build takes besides one of all builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnKind {
+    /// None: the build is limited by `builds.concurrent` alone.
+    Common,
+    /// One of `builds.rust.concurrent`.
+    Rust,
+    /// One of `builds.elixir.concurrent`.
+    Elixir,
 }
 
 /// A turn at building, held until the build has ended.
 pub(crate) struct Turn<'a> {
-    _rust: Option<tokio::sync::SemaphorePermit<'a>>,
+    _own: Option<tokio::sync::SemaphorePermit<'a>>,
     _all: tokio::sync::SemaphorePermit<'a>,
 }
 
 impl BuildSlots {
     /// `count` turns; at least one. One of them at a time may be a Rust
-    /// build's.
+    /// build's, and one an Elixir build's.
     pub fn new(count: usize) -> Self {
         Self::with_rust(count, 1)
     }
 
     /// `count` turns of all builds, of which `rust` at most go to Rust
-    /// builds; both at least one.
+    /// builds; both at least one. One at a time may be an Elixir build's.
     pub fn with_rust(count: usize, rust: usize) -> Self {
+        Self::with_kinds(count, rust, 1)
+    }
+
+    fn with_kinds(count: usize, rust: usize, elixir: usize) -> Self {
         Self {
             all: Arc::new(tokio::sync::Semaphore::new(count.max(1))),
             rust: Arc::new(tokio::sync::Semaphore::new(rust.max(1))),
+            elixir: Arc::new(tokio::sync::Semaphore::new(elixir.max(1))),
         }
     }
 
-    /// The turns `builds.concurrent` and `builds.rust.concurrent` give.
+    /// The turns `builds.concurrent`, `builds.rust.concurrent` and
+    /// `builds.elixir.concurrent` give.
     pub fn for_settings(settings: &BuildSettings) -> Self {
-        Self::with_rust(settings.max_concurrent, settings.max_rust_concurrent)
+        Self::with_kinds(
+            settings.max_concurrent,
+            settings.max_rust_concurrent,
+            settings.max_elixir_concurrent,
+        )
     }
 
     /// Whether the two share their turns.
     pub fn shared_with(&self, other: &BuildSlots) -> bool {
-        Arc::ptr_eq(&self.all, &other.all) && Arc::ptr_eq(&self.rust, &other.rust)
+        Arc::ptr_eq(&self.all, &other.all)
+            && Arc::ptr_eq(&self.rust, &other.rust)
+            && Arc::ptr_eq(&self.elixir, &other.elixir)
     }
 
     /// How many turns are free now.
@@ -1311,27 +1379,38 @@ impl BuildSlots {
         self.rust.available_permits()
     }
 
-    /// Waits for a turn of a build that is not Rust, held by the permit.
-    /// The builds of the images, which do not build Rust, take theirs here.
+    /// How many turns of Elixir builds are free now.
+    pub fn available_elixir(&self) -> usize {
+        self.elixir.available_permits()
+    }
+
+    /// Waits for a turn of a build of no kind with turns of its own, held by
+    /// the permit. The builds of the images, which build neither Rust nor
+    /// Elixir, take theirs here.
     pub(crate) async fn take_owned(
         &self,
     ) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
         Arc::clone(&self.all).acquire_owned().await
     }
 
-    /// Waits for a turn. A Rust build takes the Rust turn first, so that
-    /// one that waits for it does not hold a turn of the others.
-    pub(crate) async fn take(&self, rust: bool) -> Result<Turn<'_>> {
+    /// Waits for a turn. A Rust or an Elixir build takes the turn of its kind
+    /// first, so that one that waits for it does not hold a turn of the
+    /// others.
+    pub(crate) async fn take(&self, kind: TurnKind) -> Result<Turn<'_>> {
         let shutting_down =
             |_| Error::new(ErrorCode::DeployInterrupted, "the Hub is shutting down");
-        let first = if rust {
-            Some(self.rust.acquire().await.map_err(shutting_down)?)
-        } else {
-            None
+        let own = match kind {
+            TurnKind::Common => None,
+            TurnKind::Rust => Some(&self.rust),
+            TurnKind::Elixir => Some(&self.elixir),
+        };
+        let own = match own {
+            Some(turns) => Some(turns.acquire().await.map_err(shutting_down)?),
+            None => None,
         };
         let all = self.all.acquire().await.map_err(shutting_down)?;
         Ok(Turn {
-            _rust: first,
+            _own: own,
             _all: all,
         })
     }
@@ -1907,10 +1986,16 @@ impl EnvBuilder {
             return Ok(reused(&env_dir));
         }
         // An uploaded program is not built: it waits for no build's turn.
-        let _slot = if spec.kind == EnvKind::PrebuiltBinary {
-            None
-        } else {
-            Some(self.slots.take(spec.kind == EnvKind::RustCargo).await?)
+        let turn = match spec.kind {
+            EnvKind::PrebuiltBinary => None,
+            EnvKind::RustCargo => Some(TurnKind::Rust),
+            EnvKind::PythonUvLock | EnvKind::PythonPylock | EnvKind::RRenv => {
+                Some(TurnKind::Common)
+            }
+        };
+        let _slot = match turn {
+            Some(kind) => Some(self.slots.take(kind).await?),
+            None => None,
         };
 
         // A finished environment for another platform: moved aside until
@@ -2031,7 +2116,7 @@ impl EnvBuilder {
                 ),
             ));
         }
-        let _slot = self.slots.take(false).await?;
+        let _slot = self.slots.take(TurnKind::Common).await?;
         let key = resolve_key(request.id);
         let out_dir = self.layout.environment(&key);
         let build_dir = self.layout.build(request.id);
@@ -6052,7 +6137,7 @@ mod tests {
         let mut spec = shared_spec(space);
         spec.kind = EnvKind::PrebuiltBinary;
         // Every turn is taken: a build would wait for ever.
-        let _held = slots.take(true).await.unwrap();
+        let _held = slots.take(TurnKind::Rust).await.unwrap();
         refused(
             tokio::time::timeout(
                 Duration::from_secs(20),
@@ -6100,20 +6185,20 @@ mod tests {
         let slots = BuildSlots::with_rust(2, 1);
         assert_eq!(slots.available(), 2);
         assert_eq!(slots.available_rust(), 1);
-        let first = slots.take(true).await.unwrap();
+        let first = slots.take(TurnKind::Rust).await.unwrap();
         // A second Rust build waits for the first, and holds no turn of the
         // others while it waits.
         let waiting = {
             let slots = slots.clone();
             tokio::spawn(async move {
-                let _turn = slots.take(true).await.unwrap();
+                let _turn = slots.take(TurnKind::Rust).await.unwrap();
             })
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!waiting.is_finished());
         assert_eq!(slots.available(), 1, "the waiting build holds no turn");
         // A build that is not Rust still runs.
-        let other = slots.take(false).await.unwrap();
+        let other = slots.take(TurnKind::Common).await.unwrap();
         assert_eq!(slots.available(), 0);
         drop(other);
         drop(first);
@@ -6125,6 +6210,43 @@ mod tests {
         // Turns are shared by the clones.
         assert!(slots.shared_with(&slots.clone()));
         assert!(!slots.shared_with(&BuildSlots::with_rust(2, 1)));
+    }
+
+    /// An Elixir build and a Rust build have turns of their own, and each
+    /// takes one of all builds.
+    #[tokio::test]
+    async fn elixir_builds_have_their_own_turns_beside_rust() {
+        let settings = BuildSettings {
+            max_concurrent: 4,
+            max_elixir_concurrent: 2,
+            ..BuildSettings::default()
+        };
+        let slots = BuildSlots::for_settings(&settings);
+        assert_eq!((slots.available_rust(), slots.available_elixir()), (1, 2));
+        let first = slots.take(TurnKind::Elixir).await.unwrap();
+        let _second = slots.take(TurnKind::Elixir).await.unwrap();
+        assert_eq!((slots.available(), slots.available_elixir()), (2, 0));
+        // A third waits, and holds no turn of the others.
+        let waiting = {
+            let slots = slots.clone();
+            tokio::spawn(async move {
+                let _turn = slots.take(TurnKind::Elixir).await.unwrap();
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished());
+        assert_eq!(slots.available(), 2);
+        let _rust = slots.take(TurnKind::Rust).await.unwrap();
+        let _other = slots.take(TurnKind::Common).await.unwrap();
+        assert_eq!((slots.available(), slots.available_rust()), (0, 0));
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(slots.available_elixir(), 1);
+        // One at a time unless the settings say more.
+        assert_eq!(BuildSlots::new(3).available_elixir(), 1);
     }
 
     #[tokio::test]

@@ -66,7 +66,7 @@ pub fn is_rustup_proxy(cargo: &Path) -> bool {
     a.len() == b.len() && sha256_of(cargo).is_some_and(|x| Some(x) == sha256_of(&rustc))
 }
 
-fn sha256_of(path: &Path) -> Option<[u8; 32]> {
+pub(super) fn sha256_of(path: &Path) -> Option<[u8; 32]> {
     use sha2::{Digest, Sha256};
     let mut file = std::fs::File::open(path).ok()?;
     let mut hash = Sha256::new();
@@ -123,12 +123,23 @@ fn run(program: &Path, args: &[&str]) -> Result<String, String> {
     run_within(program, args, PROBE_TIMEOUT)
 }
 
+fn run_within(program: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
+    run_with(program, args, limit, |_| {})
+}
+
 /// Runs a program with an empty environment from `/`, and reads at most
 /// [`PROBE_OUTPUT_MAX`] bytes of its output. A program that takes longer
-/// than `limit`, or says more, is killed.
-fn run_within(program: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
+/// than `limit`, or says more, is killed. `set` may give it variables,
+/// another directory and a place for its errors.
+pub(super) fn run_with(
+    program: &Path,
+    args: &[&str],
+    limit: Duration,
+    set: impl FnOnce(&mut Command),
+) -> Result<String, String> {
     let shown = program.display();
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .env_clear()
         .current_dir("/")
@@ -136,7 +147,9 @@ fn run_within(program: &Path, args: &[&str], limit: Duration) -> Result<String, 
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    set(&mut command);
+    let mut child = command
         .spawn()
         .map_err(|e| format!("{shown} does not run: {}", e.kind()))?;
     let stdout = child.stdout.take();

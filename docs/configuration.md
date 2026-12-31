@@ -482,6 +482,24 @@ limit.
 The helper reads this table when it starts, so a change takes effect when the
 helper is restarted.
 
+## `[builds.elixir]`
+
+The limits of an Elixir build, which has two steps: fetching the packages,
+and compiling them with the project. This release builds no Elixir
+projects yet; the table is read and checked. None of the values is read from
+`[builds]`.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `timeout` | duration | `"30m"` | How long a build may take: one deadline for the fetch and the compile together; at least `"1m"`. |
+| `memory` | size | `"4GiB"` | Memory for one build; at least `"256MiB"`. |
+| `cpu` | number | `4` | CPUs for one build. |
+| `disk` | size | `"10GiB"` | The most a build may write, in its scratch directory and its environment together; at least `"1GiB"`. |
+| `concurrent` | integer | `1` | How many Elixir builds run at once; at least `1`, and not more than `[builds] concurrent`. |
+
+The restore step of every deployment waits at least as long as `timeout` once
+an `[[interpreters.elixir]]` entry is listed or a key of this table is set.
+
 ## `[repositories]`
 
 | Key | Type | Default | Meaning |
@@ -490,6 +508,7 @@ helper is restarted.
 | `r` | URL | unset | The R package repository. No default: without it an R build fails with `restore.repository_denied`. An `https` URL on port 443 whose host is in `allowed_hosts`. A lockfile's own repositories are not used. |
 | `r_platform` | text | `"noble"` | The platform part of a binary repository path. One path segment. It is given to renv, which uses it only for a Posit Package Manager repository. |
 | `cargo` | text | `"sparse+https://index.crates.io/"` | The Cargo registry of a Rust build: `sparse+https://` or `registry+https://`, a host name and an optional port, with no user name or password (a `sparse+` URL ends in `/`). For a Rust build that uses crates.io, its host `index.crates.io` and `static.crates.io` must be in `allowed_hosts`. |
+| `hex` | text | `"https://repo.hex.pm"` | The Hex repository of an Elixir build: `https://`, a host name, and an optional port and path, with no user name or password and no `/` at the end. For an Elixir build its host must be in `allowed_hosts`, and `github.com` too for a standard Phoenix project, which has packages from there. |
 
 With the `process` backend a build is asked to use the Hub's build proxy, but
 nothing forces it to: the build uses the host's network.
@@ -530,8 +549,8 @@ cannot keep the token from the build, and refuses a build that needs one
 ## `[[interpreters.python]]` and `[[interpreters.r]]`
 
 One entry for each installed interpreter. At least one entry in total is
-required. This holds for the three tables together: `[[interpreters.python]]`,
-`[[interpreters.r]]` and `[[interpreters.rust]]`.
+required. This holds for the four tables together: `[[interpreters.python]]`,
+`[[interpreters.r]]`, `[[interpreters.rust]]` and `[[interpreters.elixir]]`.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -577,6 +596,81 @@ path = "/opt/rust/1.97.0/bin/cargo"
 
 `openseat-hub check` runs each toolchain, compares the release it reports,
 and looks for the C linker (`cc`) that a Rust build links with.
+
+## `[[interpreters.elixir]]`
+
+One entry for each installed Elixir, with the Erlang, Hex and Rebar it is used
+with. The operator installs all four. Entries are optional, and this release
+builds nothing with them yet.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `version` | text | none, required | `"1.18"` or `"1.18.4"`. A version may be listed once. |
+| `path` | path | none, required | The program `elixir` of an installation, with `mix` beside it. It may be a link to it, such as a distribution's `/usr/bin/elixir`. The shim of a version manager is refused. |
+| `erlang` | path | none, required | The directory with `bin/erl`. |
+| `mix_home` | path | none, required | The `MIX_HOME` with one Hex, and with Rebar, filled by this Elixir itself: where Rebar lies in it differs from one version of Elixir to the next (1.18.3 and 1.18.4, for example). |
+
+Each is a plain absolute path: no `.` or `..` part, no `/` at the end, no `:`
+and no control character.
+
+```toml
+[[interpreters.elixir]]
+version = "1.18.4"
+path = "/opt/elixir/1.18.4/bin/elixir"
+erlang = "/opt/erlang/27.3.4"
+mix_home = "/opt/elixir/mix-1.18"
+```
+
+Fill `mix_home` once, as root, for each Elixir that uses it:
+
+```bash
+export PATH=/opt/elixir/1.18.4/bin:/opt/erlang/27.3.4/bin:$PATH
+export MIX_HOME=/opt/elixir/mix-1.18
+mix local.hex --force
+mix local.rebar --force
+```
+
+From Debian's or Ubuntu's packages, install `elixir`, `erlang-nox` and
+`erlang-dev`; with `elixir` alone common packages do not compile. The entry then
+has `path = "/usr/bin/elixir"` and `erlang = "/usr"`.
+
+`openseat-hub check` runs `elixir --version` and compares the release it
+reports, asks that Elixir which Hex and Rebar it finds in `mix_home`, compiles a
+small project of its own, and looks for the C compiler (`cc`) that packages with C code need.
+
+A project's `.tool-versions` chooses by major and minor version: `1.18.2-otp-27`
+gets the newest listed 1.18. The setting `[runtime] elixir` is matched as a
+Python version is, so it can ask for an exact one. Without either, the newest
+listed is taken. If none fits, the deployment fails with
+`restore.interpreter_unavailable`.
+
+## `[elixir]`
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `migrate_timeout` | duration | `"10m"` | How long the function that changes a project's database may run; at least `"1s"`. This release runs none yet. |
+
+### `[[elixir.tools]]`
+
+The programs that build a project's assets. A project would otherwise download
+them during its build, which has no network. One table for each version.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `name` | `"esbuild"` or `"tailwind"` | none, required | Which tool it is. |
+| `version` | text | none, required | Three numbers: `"4.3.3"`. Listed once for each tool. |
+| `path` | path | none, required | The program itself, as a plain absolute path. |
+
+```toml
+[[elixir.tools]]
+name = "tailwind"
+version = "4.3.3"
+path = "/opt/elixir/tools/tailwindcss-4.3.3"
+```
+
+A build is given every listed `tailwind`, since a project looks for the version
+it names, and the newest `esbuild`. `openseat-hub check` runs each and compares
+the version it reports.
 
 ## `[rust]`
 

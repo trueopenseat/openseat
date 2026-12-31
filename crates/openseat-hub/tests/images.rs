@@ -60,6 +60,7 @@ fn current() -> FoundImage {
             }],
             r: Vec::new(),
             rust: Vec::new(),
+            elixir: Vec::new(),
         },
         tools: BTreeMap::new(),
         r_platform: None,
