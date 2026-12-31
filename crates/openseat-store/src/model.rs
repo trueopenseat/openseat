@@ -4203,7 +4203,11 @@ mod owner_tests {
     #[test]
     fn the_versions_of_elixir_and_erlang_are_read_as_they_were_written() {
         use super::{elixir_version_text, read_elixir_version};
-        for (elixir, otp) in [("1.18.4", "27.3.4"), ("1.19.0-rc.1", "28"), ("main", "27.3.4.21")] {
+        for (elixir, otp) in [
+            ("1.18.4", "27.3.4"),
+            ("1.19.0-rc.1", "28"),
+            ("main", "27.3.4.21"),
+        ] {
             let text = elixir_version_text(elixir, otp);
             assert_eq!(text, format!("{elixir} (Erlang/OTP {otp})"));
             assert_eq!(read_elixir_version(&text), (elixir, Some(otp)));

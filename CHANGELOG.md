@@ -27,6 +27,30 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   beside it is in
   [docs/upgrade.md](./docs/upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-52e2).
 
+### Migrations in the CLI and the dashboard
+
+- `openseat deploy` shows the phase of a migration as "migrating the database",
+  and `openseat runs` its run as "database migration", as the dashboard does.
+  After Ctrl-C, `openseat deploy` also says that the deployment can be
+  cancelled in the dashboard.
+- The dashboard can cancel a deployment, on its own screen, for who holds
+  `space.deploy`. It asks first, and says during a migration that a part of
+  the changes may already be in the database.
+- A version of an Elixir space shows the versions of Elixir and Erlang/OTP. In
+  the API it has the new kind `elixir` of `program`, with `elixir` and `otp`,
+  and its `interpreter_version` holds both. See
+  [docs/upgrade.md](./docs/upgrade.md#the-versions-of-elixir-and-erlangotp).
+- `openseat secrets list` and the dashboard's Secrets part name a value that
+  the Hub provides, such as `SECRET_KEY_BASE`. The JSON of `secrets list` has
+  the field `provided_by_hub` then.
+- The dashboard shows a long message, or one with several lines, whole and with
+  its line breaks. It was cut at 400 characters.
+- The CLI goes on when a newer Hub names a state, a phase or an error code of a
+  deployment or a run that it does not know, and shows the name. The command
+  failed with an unreadable answer before. An error that has such a word keeps
+  its phase, its log and all its fields.
+- A cancelled deployment is no longer called failed by `openseat deploy`.
+
 ### Elixir builds
 
 - `openseat init` prints the lines an Elixir project needs to listen on the

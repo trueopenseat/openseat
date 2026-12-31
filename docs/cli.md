@@ -160,7 +160,19 @@ The first deployment creates the space. The phases are `upload`, `plan`,
 `restore`, `start` and `activate`. If a deployment fails, the version that
 was active stays active and the space keeps serving what it served. A
 version that has a command to run before it starts, such as an Elixir
-project's migration, has the phase `migrate` before `start`.
+project's migration, has the phase `migrate` before `start`, shown as
+`migrate   ...     (migrating the database)`.
+
+Ctrl-C stops the following, not the deployment: the message says how to
+follow it again. The command line does not cancel a deployment; the
+dashboard does, on the deployment's own screen, until the new version is
+being activated. A migration that was cancelled may have changed the
+database in part, and the Hub does not undo that.
+
+A Hub newer than this `openseat` may use a state, a phase or an error code
+that this one does not know. It is shown by its name, and the command goes
+on. A deployment that ends in a state this `openseat` does not know ends the
+command with exit code 1.
 
 For a document the `start` phase is the render: its log is printed, and a
 render that fails makes the deployment fail with the run's reason, such as
@@ -267,7 +279,7 @@ List the runs of a space, newest first, or act on one run.
 | `openseat runs [SPACE]` | List runs, with the variant of each. `-n`, `--limit <N>` sets how many. |
 | `openseat runs show <ID>` | One run: state, version, trigger, attempt, its parameters' values (shown to who holds `space.outputs.read`), exit code, reason, times, and the firing time of a run its schedule started. |
 | `openseat runs log <ID>` | What the run wrote. With `-f`, `--follow`: until it ends, and exit as `run --follow` does. |
-| `openseat runs cancel <ID>` | End a queued or running run. A run that has ended stays as it is. It needs `space.runs.start`; the run of a deployment or a rollback needs `space.deploy`. |
+| `openseat runs cancel <ID>` | End a queued or running run. A run that has ended stays as it is. It needs `space.runs.start`; the run of a deployment or a rollback needs `space.deploy`. A migration (trigger `database migration`) is a step of its deployment, which does not go on without it, and may have changed the database in part. |
 | `openseat runs outputs [SPACE]` | The outputs a document space keeps, of the default and of each variant, and which one each serves. `--variant <NAME>`: one variant's only. |
 
 ### `openseat schedule`
@@ -366,7 +378,9 @@ so when that backend is no longer in the server's configuration.
 For a version without an interpreter it shows where the program came from,
 to who may list the versions: `program:  built, Rust 1.97.0` when the Hub
 built it, or `program:  uploaded, sha256 0123456789ab…, 6.2 MiB` when its
-publisher brought it. With `--json` it is in `program`, with the whole hash.
+publisher brought it. For an Elixir release it shows both versions it was
+built with, `program:  built, Elixir 1.18.4, Erlang/OTP 27.3.4`; that of
+Erlang/OTP is missing for a version deployed before the Hub kept it. With `--json` it is in `program`, with the whole hash.
 That key is always there. `null` means none, or not known: the version runs
 with an interpreter, nothing is deployed, you may not list the versions,
 they could not be read (a warning on standard error says so), no Hub checked
@@ -460,7 +474,7 @@ and never shows again.
 
 | Command | Meaning |
 | --- | --- |
-| `secrets list` | List the names. Values are never shown. |
+| `secrets list` | List the names. Values are never shown. A value the Hub makes for the space itself is no secret of the list and is named after it: `` `SECRET_KEY_BASE` is provided by the Hub ``. With `--json` its name is in `provided_by_hub`. |
 | `secrets set <NAME>...` | Set a secret. The value is read from standard input, or asked for without echo. It is never an argument. With several names, all are set in one change: at a terminal each value is asked for in turn; from standard input, one line holds each value, in the order of the names. |
 | `secrets unset <NAME>` | Remove a secret. |
 

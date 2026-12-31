@@ -1,24 +1,21 @@
 //! Answers of the Hub as this program reads them, where a newer Hub may use
-//! words that this release does not know: the state, phase and trigger of a
-//! deployment, a run or a version, and the code of its error. Such a word is
-//! kept and shown by its name, and ends nothing. What is not read here is
-//! kept as well, so `--json` prints all that the Hub sent.
+//! words that this release does not know: the state and phase of a deployment,
+//! the state and reason of a run, and the code of an error. Such a word is
+//! kept and shown by its name, and ends nothing. Fields that are not read here
+//! are kept as well, for `--json`. A trigger is not among them: one of a later
+//! release is `unknown`, in `--json` too.
 
 use crate::output::{Failure, UnknownError, clean, word};
-use openseat_types::api::deployments::{DeploymentLogEvent, DeploymentState, PhaseStatus};
+use openseat_types::api::deployments::{
+    DeploymentLogEvent, DeploymentState, DeploymentTrigger, PhaseStatus,
+};
 use openseat_types::api::roles::Answered;
-use openseat_types::api::runs::{RunLogEvent, RunState};
+use openseat_types::api::runs::{RunLogEvent, RunState, RunTrigger};
 use openseat_types::api::sources::DeployedSource;
-use openseat_types::api::versions::Program;
 use openseat_types::api::{ErrorBody, Phase, SseFrame};
-use openseat_types::id::{BundleId, DeploymentId, RunId, SpaceName};
+use openseat_types::id::{DeploymentId, RunId, SpaceName};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
-
-/// The trigger of an answer of a Hub that had only one.
-fn request() -> String {
-    "request".to_owned()
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Deployment {
@@ -29,6 +26,8 @@ pub struct Deployment {
     pub version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<DeployedSource>,
+    #[serde(default)]
+    pub trigger: DeploymentTrigger,
     pub error: Option<Json>,
     pub finished_at: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -102,7 +101,7 @@ pub struct Run {
     pub id: RunId,
     pub space: SpaceName,
     pub version: Option<u32>,
-    pub trigger: String,
+    pub trigger: RunTrigger,
     pub retry_of: Option<RunId>,
     pub attempt: u32,
     pub requested_by: Option<String>,
@@ -132,7 +131,7 @@ impl Run {
     }
 
     pub fn is_migration(&self) -> bool {
-        self.trigger == MIGRATE
+        self.trigger == RunTrigger::Migrate
     }
 }
 
@@ -167,34 +166,11 @@ impl RunEvent {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Version {
-    pub number: u32,
-    pub bundle_id: BundleId,
-    pub active: bool,
-    pub interpreter_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<DeployedSource>,
-    #[serde(default = "request")]
-    pub trigger: String,
-    pub created_at: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backend: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub not_understood: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub program: Option<Program>,
-    #[serde(flatten)]
-    rest: Map<String, Json>,
-}
-
-const MIGRATE: &str = "migrate";
-
 /// What started a run, in words: the API's own, but for a migration.
-pub fn trigger_text(trigger: &str) -> String {
+pub fn trigger_text(trigger: RunTrigger) -> &'static str {
     match trigger {
-        MIGRATE => "database migration".to_owned(),
-        other => clean(other),
+        RunTrigger::Migrate => "database migration",
+        other => other.as_str(),
     }
 }
 

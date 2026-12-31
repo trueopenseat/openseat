@@ -731,7 +731,7 @@ async function deployment(browser, out, step) {
   out.no_secrets = await secrets();
   now.kind = 'job';
   const one = (id, trigger, state) => ({ id, version: 1, trigger, attempt: 1, requested_by: 'alice', state, exit_code: null, reason: null, created_at: '2026-12-31T08:00:00.000Z', started_at: null, finished_at: null });
-  await stub('**/api/v1/spaces/' + input.space + '/runs*', () => answer(200, { items: [one('r1', 'migrate', 'running'), one('r2', 'moonlight', 'eclipsed')], next: null }));
+  await stub('**/api/v1/spaces/' + input.space + '/runs*', () => answer(200, { items: [one('r1', 'migrate', 'running'), one('r2', 'api', 'eclipsed')], next: null }));
   out.runs = await cells('runs', 'Runs');
   await stub('**/api/v1/runs/r1', () => answer(200, one('r1', 'migrate', 'running')));
   await stub('**/api/v1/runs/r1/log*', () => ({ ...answer(200, null), contentType: 'text/event-stream', body: '' }));

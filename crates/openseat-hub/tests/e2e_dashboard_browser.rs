@@ -2799,7 +2799,10 @@ fn a_deployment_shows_its_migration_and_is_cancelled_while_the_hub_would() {
     assert_eq!(at("asks_early", "active"), early);
     assert_eq!(buttons("asks_early"), [OFFER, "Let it go on"]);
     let migrating = at("asks_migrating", "asks");
-    assert!(migrating.contains("It is migrating the database."), "{migrating}");
+    assert!(
+        migrating.contains("It is migrating the database."),
+        "{migrating}"
+    );
     assert!(migrating.contains(PART), "{migrating}");
     assert_eq!(at("asks_migrating", "state"), "migrating the database");
     assert_eq!(
@@ -2827,11 +2830,17 @@ fn a_deployment_shows_its_migration_and_is_cancelled_while_the_hub_would() {
     // One that ended first shows its true end, whatever the Hub answered.
     for (key, says) in [
         ("ended_first", "Ended: succeeded."),
-        ("refused_after_its_end", "Ended: failed. It had failed already."),
+        (
+            "refused_after_its_end",
+            "Ended: failed. It had failed already.",
+        ),
     ] {
         let text = at(key, "text");
         assert!(text.contains(says), "{key}: {text}");
-        assert!(!text.contains("resting") && !text.contains("asked"), "{key}: {text}");
+        assert!(
+            !text.contains("resting") && !text.contains("asked"),
+            "{key}: {text}"
+        );
         assert_eq!(buttons(key), Vec::<String>::new(), "{key}");
         assert_eq!(at(key, "active"), says, "{key}");
     }
@@ -2865,7 +2874,10 @@ fn a_deployment_shows_its_migration_and_is_cancelled_while_the_hub_would() {
     assert_eq!(closed["open"], false, "{closed:#}");
     assert_eq!(closed["seen"], false, "{closed:#}");
     let line = closed["line"].as_str().unwrap();
-    assert!(line.starts_with("Ended: failed. The instance was not ready"), "{line}");
+    assert!(
+        line.starts_with("Ended: failed. The instance was not ready"),
+        "{line}"
+    );
     assert!(line.ends_with('…') && line.chars().count() < 430, "{line}");
     let open = &seen["long_open"];
     assert_eq!(open["seen"], true, "{open:#}");
@@ -2877,7 +2889,12 @@ fn a_deployment_shows_its_migration_and_is_cancelled_while_the_hub_would() {
     // Not without a limit, and the cut is said.
     let longest = &seen["longest"];
     assert_eq!(longest["length"], 20_001, "{longest:#}");
-    assert!(longest["note"].as_str().unwrap().contains("only its beginning"));
+    assert!(
+        longest["note"]
+            .as_str()
+            .unwrap()
+            .contains("only its beginning")
+    );
     assert!(longest["overflow"].as_i64().unwrap() <= 0, "{longest:#}");
     // Short and of several lines: open at once.
     let short = &seen["short_lines"];
@@ -2885,7 +2902,11 @@ fn a_deployment_shows_its_migration_and_is_cancelled_while_the_hub_would() {
     assert_eq!(short["text"], "Two lines:\n  the second⟨202e⟩", "{short:#}");
 
     let cell = |key: &str, row: usize, cell: usize| seen[key][row][cell].clone();
-    assert_eq!(cell("deployments", 0, 1), "migrating the database", "{seen:#}");
+    assert_eq!(
+        cell("deployments", 0, 1),
+        "migrating the database",
+        "{seen:#}"
+    );
     assert_eq!(cell("deployments", 0, 2), "database migration", "{seen:#}");
     assert_eq!(cell("deployments", 1, 1), "rehearsing", "{seen:#}");
     assert_eq!(cell("deployments", 1, 2), "rehearse", "{seen:#}");
@@ -2907,12 +2928,15 @@ fn a_deployment_shows_its_migration_and_is_cancelled_while_the_hub_would() {
         let secrets = &seen[key];
         assert_eq!(secrets["provided"], provided, "{secrets:#}");
         assert_eq!(secrets["controls"], 0, "{secrets:#}");
-        assert_eq!(secrets["rows"].as_array().unwrap().len(), rows, "{secrets:#}");
+        assert_eq!(
+            secrets["rows"].as_array().unwrap().len(),
+            rows,
+            "{secrets:#}"
+        );
     }
     assert_eq!(cell("runs", 0, 2), "database migration", "{seen:#}");
     assert_eq!(cell("runs", 0, 8), "", "{seen:#}");
     assert_eq!(cell("runs", 1, 1), "eclipsed", "{seen:#}");
-    assert_eq!(cell("runs", 1, 2), "moonlight", "{seen:#}");
     assert_eq!(seen["run"]["buttons"], json!([]), "{seen:#}");
     complaints_are(&seen, vec![refused("503 (Service Unavailable)"); 2]);
 }

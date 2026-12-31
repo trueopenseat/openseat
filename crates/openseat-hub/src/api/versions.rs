@@ -135,7 +135,9 @@ pub fn program_of(version: &model::Version) -> Option<Program> {
         }),
         EnvironmentPlan::PrebuiltBinary { .. } => uploaded_of(&version.plan),
         EnvironmentPlan::ElixirMix { .. } => {
-            let (elixir, otp) = interpreter_of(version).map(model::read_elixir_version).unzip();
+            let (elixir, otp) = interpreter_of(version)
+                .map(model::read_elixir_version)
+                .unzip();
             Some(Program::Elixir {
                 elixir: elixir.map(str::to_owned),
                 otp: otp.flatten().map(str::to_owned),

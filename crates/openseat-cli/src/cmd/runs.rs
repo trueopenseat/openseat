@@ -6,11 +6,11 @@ use crate::answers::{Run, RunEnd, RunEvent, state_word, trigger_text};
 use crate::client::Client;
 use crate::output::{self, Failure, Result, opt, table};
 use openseat_types::api::deployments::DeploymentLogQuery;
+use openseat_types::api::roles::Answered;
 use openseat_types::api::runs::{
     CreateRun, Output, OutputsQuery, RunState, cancel_path, cli_exit_code, log_path, outputs_path,
     run_path, runs_path,
 };
-use openseat_types::api::roles::Answered;
 use openseat_types::api::{Method, Page, PageQuery};
 use openseat_types::id::{RunId, SpaceName};
 use serde_json::{Map, Value as Json};
@@ -389,7 +389,7 @@ fn print_run(run: &Run) {
     println!("space:     {}", run.space);
     println!("state:     {}", state_word(&run.state));
     println!("version:   {}", opt(run.version.as_ref()));
-    println!("trigger:   {}", trigger_text(&run.trigger));
+    println!("trigger:   {}", trigger_text(run.trigger));
     if let Some(variant) = &run.variant {
         println!("variant:   {}", output::clean(variant));
     }
@@ -460,7 +460,7 @@ fn list(ctx: &Ctx, name: &SpaceName, limit: Option<u32>) -> Result<()> {
                     run.id.to_string(),
                     state_word(&run.state),
                     opt(run.version.as_ref()),
-                    trigger_text(&run.trigger),
+                    trigger_text(run.trigger).to_owned(),
                     variant_shown(run.variant.as_deref()),
                     run.attempt.to_string(),
                     opt(run.exit_code.as_ref()),

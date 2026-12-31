@@ -14,10 +14,10 @@ use openseat_types::api::deployments::{
     deployments_path, log_path,
 };
 use openseat_types::api::galaxies::spaces_path;
+use openseat_types::api::roles::Answered;
 use openseat_types::api::sources::{ExpectedSource, Source, source_path};
 use openseat_types::api::spaces::{self, CreateSpace, Space, SpaceState, space_path};
 use openseat_types::api::users::{self, User};
-use openseat_types::api::roles::Answered;
 use openseat_types::api::{ErrorBody, Method, Phase};
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::galaxies::{GalaxyName, OwnerKind};
@@ -243,6 +243,8 @@ impl Follow {
                     return;
                 }
                 let took = phase.duration_ms.map(Duration::from_millis).or_else(|| {
+                    // A word of a later release need not be an end.
+                    phase.status.known()?;
                     self.started
                         .iter()
                         .rev()

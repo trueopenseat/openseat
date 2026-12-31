@@ -1143,7 +1143,9 @@ fn binaries(ctx: &Ctx) -> Result<()> {
                         glibc,
                         ..
                     } => (Some(arch), Some(linking), glibc.as_ref()),
-                    Program::Built { .. } | Program::Elixir { .. } | Program::Unknown => (None, None, None),
+                    Program::Built { .. } | Program::Elixir { .. } | Program::Unknown => {
+                        (None, None, None)
+                    }
                 };
                 vec![
                     serves.space.to_string(),

@@ -1044,6 +1044,15 @@ releases before this one do not know: `migrating`.
     it cannot deploy such a space. Do not deploy a space that migrates until
     every member runs the new release.
 
+### The versions of Elixir and Erlang/OTP
+
+A version of an Elixir space keeps both, as the text `1.18.4 (Erlang/OTP
+27.3.4)` where only `1.18.4` stood before. No migration is needed, and
+versions made before stay as they are: they show no version of Erlang/OTP. A
+node of the release before shows the text as it is, in `interpreter_version`.
+The API gives them apart, in the new kind `elixir` of a version's `program`; a
+client that does not know the kind goes on with `interpreter_version`.
+
 ## A rolling upgrade across one release (stage 5, piece 5.2e2)
 
 A cluster is upgraded one node at a time, and across one release only:

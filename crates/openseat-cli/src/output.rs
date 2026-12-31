@@ -309,7 +309,11 @@ fn render_unknown(error: &UnknownError) -> String {
         phase: text("phase"),
         fault: text("fault"),
         next: None,
-        log_tail: tail.into_iter().flatten().filter_map(|l| l.as_str()).collect(),
+        log_tail: tail
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l.as_str())
+            .collect(),
         request_id: text("request_id"),
     })
 }

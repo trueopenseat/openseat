@@ -2320,7 +2320,8 @@ fn an_older_client_reads_a_state_it_does_not_know() {
     let ran = deploy(&mock, &["--json"]).expect(0);
     let shown: serde_json::Value = ran.parse();
     assert_eq!(shown["phase"], "rehearse", "{ran:#?}");
-    assert_eq!(shown["trigger"], "moonlight", "{ran:#?}");
+    // But a trigger is `unknown`, as in every list.
+    assert_eq!(shown["trigger"], "unknown", "{ran:#?}");
     assert_eq!(shown["of_later"]["a"], 1, "{ran:#?}");
     let ran = deploy(&mock, &["--json", "--detach"]).expect(0);
     assert_eq!(ran.parse::<serde_json::Value>()["state"], "rehearsing");
@@ -2329,8 +2330,9 @@ fn an_older_client_reads_a_state_it_does_not_know() {
     let mock = newer_hub(serde_json::json!({ "state": "postponed", "error": null }));
     let ran = deploy(&mock, &[]).expect(1);
     assert!(
-        ran.stderr
-            .contains("the deployment ended in the state `postponed`, which this `openseat` does not know"),
+        ran.stderr.contains(
+            "the deployment ended in the state `postponed`, which this `openseat` does not know"
+        ),
         "{ran:#?}"
     );
 
@@ -2379,7 +2381,8 @@ fn a_cancelled_deployment_is_not_called_failed() {
     let ran = run(command.args(["deploy", "--wait"]).current_dir(&dir), "").expect(1);
     assert!(ran.stderr.contains(message), "{ran:#?}");
     assert!(
-        ran.stderr.contains("The deployment was cancelled. The version that was active"),
+        ran.stderr
+            .contains("The deployment was cancelled. The version that was active"),
         "{ran:#?}"
     );
     assert!(!ran.stderr.contains("failed"), "{ran:#?}");
@@ -2402,7 +2405,10 @@ fn a_migration_among_the_runs_is_named_and_unknown_words_are_shown() {
         let mine = worded_run(migration, "migrate", "running");
         let new = worded_run(later, "moonlight", "eclipsed");
         if r.is("GET", "/api/v1/spaces/demo/runs") {
-            return json(200, &serde_json::json!({ "items": [mine, new], "next": null }));
+            return json(
+                200,
+                &serde_json::json!({ "items": [mine, new], "next": null }),
+            );
         }
         if r.is("POST", &format!("/api/v1/runs/{migration}/cancel")) {
             return json(202, &mine);
@@ -2412,7 +2418,10 @@ fn a_migration_among_the_runs_is_named_and_unknown_words_are_shown() {
             return Some(Reply::Sse(vec![SseFrame::json("result", &data)]));
         }
         for run in [&mine, &new] {
-            if r.is("GET", &format!("/api/v1/runs/{}", run["id"].as_str().unwrap())) {
+            if r.is(
+                "GET",
+                &format!("/api/v1/runs/{}", run["id"].as_str().unwrap()),
+            ) {
                 return json(200, run);
             }
         }
@@ -2424,21 +2433,27 @@ fn a_migration_among_the_runs_is_named_and_unknown_words_are_shown() {
     let rows: Vec<_> = ran.stdout.lines().skip(1).collect();
     assert!(rows[0].contains("  database migration  "), "{ran:#?}");
     assert!(rows[1].contains("  eclipsed  "), "{ran:#?}");
-    assert!(rows[1].contains("  moonlight  "), "{ran:#?}");
+    assert!(rows[1].contains("  unknown  "), "{ran:#?}");
     assert!(rows[1].contains("  run.eclipsed  "), "{ran:#?}");
     let page: serde_json::Value = runs(&["demo", "--json"]).expect(0).parse();
     assert_eq!(page["items"][0]["trigger"], "migrate");
-    assert_eq!(page["items"][1]["trigger"], "moonlight");
+    assert_eq!(page["items"][1]["trigger"], "unknown");
     assert_eq!(page["items"][1]["of_later"], true);
 
     let ran = runs(&["show", &migration.to_string()]).expect(0);
-    assert!(ran.stdout.contains("trigger:   database migration\n"), "{ran:#?}");
+    assert!(
+        ran.stdout.contains("trigger:   database migration\n"),
+        "{ran:#?}"
+    );
     let ran = runs(&["show", &later.to_string()]).expect(0);
-    assert!(ran.stdout.contains("trigger:   moonlight\n"), "{ran:#?}");
+    assert!(ran.stdout.contains("trigger:   unknown\n"), "{ran:#?}");
     assert!(ran.stdout.contains("state:     eclipsed\n"), "{ran:#?}");
 
     let ran = runs(&["log", &later.to_string(), "--follow"]).expect(1);
-    assert!(ran.stderr.contains("ended as `eclipsed` (run.eclipsed)"), "{ran:#?}");
+    assert!(
+        ran.stderr.contains("ended as `eclipsed` (run.eclipsed)"),
+        "{ran:#?}"
+    );
 
     // To end the migration is to end its deployment.
     let ran = runs(&["cancel", &migration.to_string()]).expect(0);
@@ -2449,20 +2464,6 @@ fn a_migration_among_the_runs_is_named_and_unknown_words_are_shown() {
         ),
         "{ran:#?}"
     );
-}
-
-#[test]
-fn versions_show_a_trigger_this_program_does_not_know() {
-    let mut version = serde_json::to_value(a_version(1, true, None)).unwrap();
-    version["trigger"] = "moonlight".into();
-    let mock = Mock::start(move |r| {
-        r.is("GET", "/api/v1/spaces/demo/versions")
-            .then(|| json(200, &Page::last(vec![version.clone()])))
-            .flatten()
-    });
-    let home = Home::new();
-    let ran = run(home.signed_in(&mock).args(["versions", "-s", "demo"]), "").expect(0);
-    assert!(ran.stdout.contains("moonlight"), "{ran:#?}");
 }
 
 #[test]
@@ -2498,10 +2499,17 @@ fn the_list_of_secrets_ends_with_what_the_hub_provides() {
         let home = Home::new();
         let list = |more: &[&str]| {
             let mut command = home.signed_in(&mock);
-            run(command.args(["secrets", "list", "-s", "demo"]).args(more), "").expect(0)
+            run(
+                command.args(["secrets", "list", "-s", "demo"]).args(more),
+                "",
+            )
+            .expect(0)
         };
         let ran = list(&[]);
-        assert!(ran.stdout.contains("API_KEY") && ran.stdout.contains("TOKEN"), "{ran:#?}");
+        assert!(
+            ran.stdout.contains("API_KEY") && ran.stdout.contains("TOKEN"),
+            "{ran:#?}"
+        );
         match last {
             Some(last) => assert_eq!(ran.stdout.lines().last(), Some(last), "{ran:#?}"),
             None => assert!(!ran.stdout.contains("provided"), "{ran:#?}"),

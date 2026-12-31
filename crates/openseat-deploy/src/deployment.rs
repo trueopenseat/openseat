@@ -15,7 +15,7 @@ use openseat_content::SpaceInfo;
 use openseat_dispatch::{Gate, WantedSpec};
 use openseat_exec::{EnvKind, EnvironmentSpec, LogSink, ReplaceCheck};
 use openseat_store::model::{
-    ChangeState, ClaimEnd, Deployment, DeploymentState, Environment, EnvironmentClaimed,
+    self, ChangeState, ClaimEnd, Deployment, DeploymentState, Environment, EnvironmentClaimed,
     EnvironmentKind, EnvironmentState, NodeId, Owner, Space, SpaceKind, Version,
 };
 use openseat_store::repo::{Store, StoreError};
@@ -339,7 +339,13 @@ struct Restored {
 
 impl Restored {
     fn interpreter_version(&self) -> Option<String> {
-        self.spec.as_ref().map(|s| s.interpreter.version.clone())
+        self.spec.as_ref().map(|spec| {
+            let version = &spec.interpreter.version;
+            match &spec.elixir {
+                Some(elixir) => model::elixir_version_text(version, &elixir.toolchain.otp),
+                None => version.clone(),
+            }
+        })
     }
 
     fn interpreter_path(&self) -> Option<String> {

@@ -3284,10 +3284,7 @@ async fn a_version_says_built_or_uploaded() {
     let elixir = |elixir: Option<&str>, otp: Option<&str>| serde_json::json!({"kind": "elixir", "elixir": elixir, "otp": otp});
     assert_eq!(item(5)["program"], elixir(Some("1.18.4"), Some("27.3.4")));
     // For a client that knows no such program.
-    assert_eq!(
-        item(5)["interpreter_version"],
-        "1.18.4 (Erlang/OTP 27.3.4)"
-    );
+    assert_eq!(item(5)["interpreter_version"], "1.18.4 (Erlang/OTP 27.3.4)");
     assert_eq!(item(6)["program"], elixir(Some("1.18.4"), None));
     assert_eq!(item(7)["program"], elixir(None, None));
 }

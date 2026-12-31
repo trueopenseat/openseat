@@ -3,7 +3,7 @@
 
 use super::schedule::{changed_line, schedule_if_any};
 use super::{Ctx, parse_word, prompt_secret, space_name, wait_change};
-use crate::answers::{self, Version};
+use crate::answers;
 use crate::bundle::human_size;
 use crate::client::{Auth, Client, Payload};
 use crate::output::{self, Failure, Result, opt, table, word};
@@ -21,7 +21,7 @@ use openseat_types::api::spaces::{
     UpdateSpace, space_path,
 };
 use openseat_types::api::versions::{
-    ActivateVersion, Program, activate_path, versions_path,
+    ActivateVersion, Program, Version, activate_path, versions_path,
 };
 use openseat_types::api::{Method, Page, PageQuery, PrincipalKind, SseFrame, Timestamp};
 use openseat_types::error::ErrorCode;
@@ -656,7 +656,7 @@ pub fn versions(ctx: &Ctx, args: SpaceArg) -> Result<()> {
                         .as_ref()
                         .map(|s| crate::output::clean(&s.commit))
                         .unwrap_or_default(),
-                    output::clean(&v.trigger),
+                    v.trigger.as_str().to_owned(),
                     backend,
                 ];
                 if programs {
