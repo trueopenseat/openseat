@@ -1517,12 +1517,6 @@ fn elixir_mix_makes_an_elixir_plan_and_is_an_unstable_part() {
     let long = format!("elixir_mix(elixir = \"{}\")", "1".repeat(65));
     for bad in [
         "elixir_mix(lockfile = \"apps/a/mix.lock\")",
-        "elixir_mix(release = \"--eval\")",
-        "elixir_mix(release = \"a b\")",
-        "elixir_mix(release = \"\")",
-        "elixir_mix(release = \"a.b\")",
-        "elixir_mix(assets = \"A\")",
-        "elixir_mix(assets = \"a\\nb\")",
         "elixir_mix(elixir = \"\")",
         "elixir_mix(elixir = \"1.18`\")",
         "elixir_mix(elixir = 1)",
@@ -1538,6 +1532,24 @@ fn elixir_mix_makes_an_elixir_plan_and_is_an_unstable_part() {
             ErrorCode::PlanScriptError,
             "{bad}"
         );
+    }
+    // The names come from the project's settings, and so does the fault.
+    for (what, bad) in [
+        ("release", "--eval"),
+        ("release", "a b"),
+        ("release", ""),
+        ("release", "a.b"),
+        ("assets", "A"),
+        ("assets", "a\\nb"),
+    ] {
+        let (_, result) = planned(&format!("elixir_mix({what} = \"{bad}\")"));
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.code,
+            ErrorCode::PlanInvalidProjectFile,
+            "{what} {bad}"
+        );
+        assert!(error.message.contains(&format!("`{what}`")), "{error}");
     }
     // The value of `.tool-versions` is the publisher's text, and so is the
     // fault: one word, and not the file.

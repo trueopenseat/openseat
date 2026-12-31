@@ -759,12 +759,19 @@ and reloads; then deploy again. See
 HTTP none. Fault: bundle.
 
 `openseat.toml` is missing, is not valid TOML, has another `schema_version`
-than 1, has an unknown key, or has a value of the wrong form. For an Elixir
-project it is also given when `.tool-versions` gives something for `elixir`
-that is not a version, and when the bundle holds a link or a special file. The
+than 1, has an unknown key, or has a value of the wrong form. The
 `streamlit` type also gives this code when its entrypoint file is not in the
 bundle. The message names the key. See
 [project-file.md](./project-file.md).
+
+For an Elixir project it is also given when `.tool-versions` gives something
+for `elixir` that is not a version, and when the name of a release or of the
+task for the assets is not one Mix can have.
+
+A Rust or an Elixir build copies files and directories only, so a link in the
+bundle is refused with this code too. Replace it with the file itself, or name
+it in `.openseatignore`. A deployment from Git does not read
+`.openseatignore`: remove the link from the repository there.
 
 ### `plan.lockfile_missing`
 

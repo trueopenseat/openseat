@@ -4707,8 +4707,9 @@ impl<S: Store + 'static> Deployer<S> {
     /// A Rust program is built and started by a release that knows the
     /// kind, and so are an uploaded one and an Elixir release. While a live
     /// member runs an earlier release, a plan of a `rust_cargo`, a
-    /// `prebuilt_binary` or an `elixir_mix` environment is refused with `plan.cluster_mixed`, for a deployment and for a
-    /// rollback to a version that has one.
+    /// `prebuilt_binary` or an `elixir_mix` environment is refused with
+    /// `plan.cluster_mixed`, for a deployment and for a rollback to a version
+    /// that has one.
     pub(crate) async fn check_cluster_knows(&self, plan: &VersionPlan) -> Result<()> {
         use openseat_types::release::{
             ELIXIR_KINDS_SERIAL, PREBUILT_KINDS_SERIAL, RUST_KINDS_SERIAL,
@@ -5250,6 +5251,8 @@ mod tests {
             "kind": "rust_cargo", "lockfile": "Cargo.lock", "bin": "app", "profile": "release"
         });
         assert_eq!(key(rust), "builds.rust.timeout");
+        let elixir = serde_json::json!({ "kind": "elixir_mix", "lockfile": "mix.lock" });
+        assert_eq!(key(elixir), "builds.elixir.timeout");
         for (kind, lockfile) in [("python_uv", "uv.lock"), ("r_renv", "renv.lock")] {
             let plan = serde_json::json!({ "kind": kind, "lockfile": lockfile });
             assert_eq!(key(plan), "builds.timeout");

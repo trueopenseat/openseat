@@ -604,15 +604,9 @@ fn rust_environment(object: &Object, listing: &Listing) -> Result<EnvironmentPla
     })
 }
 
-/// Whether `text` can be a version or a constraint such as `>=3.11, <3.14`.
-fn is_constraint(text: &str) -> bool {
-    let allowed = |c: char| c.is_ascii_alphanumeric() || ".*,<>=!~ ".contains(c);
-    !text.is_empty() && text.len() <= 64 && text.chars().all(allowed)
-}
-
 /// What `elixir_mix(...)` made, as a plan.
 fn elixir_environment(object: &Object, listing: &Listing) -> Result<EnvironmentPlan, Error> {
-    use openseat_types::plan::{MIX_LOCKFILE, mix_name_refused};
+    use openseat_types::plan::{MIX_LOCKFILE, elixir_version_refused, mix_options_refused};
     const FUNCTION: &str = "elixir_mix";
     let script = |message: String| Error::new(ErrorCode::PlanScriptError, message);
     let given = |name: &str| optional_text(object, FUNCTION, name).map_err(script);
@@ -624,38 +618,17 @@ fn elixir_environment(object: &Object, listing: &Listing) -> Result<EnvironmentP
         )));
     }
     let elixir = given("elixir")?;
-    if let Some(elixir) = elixir.filter(|text| !is_constraint(text)) {
-        return Err(script(format!(
-            "elixir_mix(): `elixir` is `{}`, which is not a version",
-            elixir.escape_default()
-        )));
+    if let Some(why) = elixir.and_then(elixir_version_refused) {
+        return Err(script(format!("elixir_mix(): {why}")));
     }
-    // The publisher's text, which the definition took out of the file: one
-    // word, which may also be a form that names no release, as `ref:v1.18.2`.
-    // Such a one is refused later, with the versions the server lists.
+    // The rest is the publisher's text: a line of `.tool-versions`, which
+    // the definition took out of the file, and names from the settings.
     let tool_versions = given("tool_versions")?;
-    let is_word = |text: &&str| {
-        let allowed = |b: u8| b.is_ascii_alphanumeric() || b".-_+:/".contains(&b);
-        (1..=64).contains(&text.len()) && text.bytes().all(allowed)
-    };
-    if let Some(version) = tool_versions.filter(|text| !is_word(text)) {
-        let shown: String = version.chars().take(64).collect();
-        return Err(Error::new(
-            ErrorCode::PlanInvalidProjectFile,
-            format!(
-                "`.tool-versions` gives `{}` for `elixir`, which is not a version: write one \
-                 such as `1.18.4` or `1.18.4-otp-27`",
-                shown.escape_default()
-            ),
-        ));
-    }
     let release = given("release")?;
     // An empty text is how a project turns the assets off.
     let assets = given("assets")?.filter(|task| !task.is_empty());
-    for (what, value) in [("release", release), ("assets", assets)] {
-        if let Some(why) = value.and_then(|value| mix_name_refused(what, value)) {
-            return Err(script(format!("elixir_mix(): {why}")));
-        }
+    if let Some(why) = mix_options_refused(None, tool_versions, release, assets) {
+        return Err(Error::new(ErrorCode::PlanInvalidProjectFile, why));
     }
     if listing.get(MIX_LOCKFILE).is_none() {
         return Err(Error::new(
@@ -715,7 +688,7 @@ fn environment(object: &Object, listing: &Listing) -> Result<EnvironmentPlan, Er
     let version = optional_text(object, kind, interpreter).map_err(script)?;
     if let Some(version) = version {
         let fits = if kind == "python_uv" {
-            is_constraint(version)
+            openseat_types::plan::is_version_constraint(version)
         } else {
             SettingType::Version.refuses(version).is_none()
         };
