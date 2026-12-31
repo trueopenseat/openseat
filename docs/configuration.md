@@ -488,9 +488,9 @@ helper is restarted.
 ## `[builds.elixir]`
 
 The limits of an Elixir build, which has two steps: fetching the packages,
-and compiling them with the project. This release builds no Elixir
-projects yet; the table is read and checked. None of the values is read from
-`[builds]`.
+and compiling them with the project. This release builds Elixir projects on
+the `process` backend only, which does not enforce `cpu` and `memory`. None of
+the values is read from `[builds]`.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -673,7 +673,9 @@ path = "/opt/elixir/tools/tailwindcss-4.3.3"
 ```
 
 A build is given every listed `tailwind`, since a project looks for the version
-it names, and the newest `esbuild`. `openseat-hub check` runs each and compares
+it names, and the newest `esbuild`. The project's package `tailwind` must be
+0.5 or newer: older ones look for the program under a name without a version.
+`openseat-hub check` runs each and compares
 the version it reports.
 
 ## `[rust]`

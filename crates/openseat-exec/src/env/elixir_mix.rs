@@ -529,6 +529,17 @@ const MESSAGE_SHOWN: usize = 2048;
 /// How much of the log's end is looked through for what went wrong.
 const TAIL: u64 = 16 * 1024;
 
+/// What the last command wrote: the log's end after the line that shows it.
+/// Without such a line, the whole end.
+fn last_command(tail: &str) -> &str {
+    ["\n$ elixir -S mix ", "\n$ openseat-mix "]
+        .iter()
+        .filter_map(|shown| tail.rfind(shown))
+        .max()
+        .and_then(|at| tail[at + 1..].split_once('\n'))
+        .map_or(tail, |(_, rest)| rest)
+}
+
 /// The error in the last line of `openseat-mix` in the log.
 fn mix_program_error(tail: &str) -> Option<Error> {
     tail.lines().rev().find_map(|line| {
@@ -587,7 +598,12 @@ fn advice(step: Step, elixir: &ElixirSpec, tail: &str) -> Option<String> {
     let package = word_after(tail, "could not compile dependency :");
     let of_package = package.map_or_else(String::new, |name| format!(" of the package `{name}`"));
 
-    if tail.contains("rustler_precompiled") || tail.contains("downloading precompiled NIF") {
+    // Not the name alone, which Mix writes whenever the package is compiled;
+    // and `elixir_make`, which compiles from source instead, says that it is
+    // downloading as well.
+    if tail.contains("Error while downloading precompiled NIF")
+        || tail.contains(":rustler_precompiled, :force_build")
+    {
         let which = package.map_or_else(|| "a package".to_owned(), |name| format!("`{name}`"));
         return Some(format!(
             "{which} uses `rustler_precompiled`, which downloads compiled code during the compile. Such packages are not supported: use a package without it"
@@ -846,7 +862,8 @@ pub(super) async fn build(
         BuildOutcome::Failed { step, code } => {
             let step = Step::at(*step, elixir.assets.is_some()).unwrap_or(Step::Finish);
             let tail = super::log_tail(log_path, TAIL);
-            return Err(elixir_failure(step, *code, elixir, &tail, &ended.report));
+            let tail = last_command(&tail);
+            return Err(elixir_failure(step, *code, elixir, tail, &ended.report));
         }
     }
 
@@ -1456,6 +1473,14 @@ mod tests {
         assert!(e.message.contains("tailwind 4.3.3 changed"), "{e}");
     }
 
+    #[test]
+    fn only_the_last_commands_words_count() {
+        let log = "$ elixir -S mix deps.compile\ncc: not found\n$ elixir -S mix compile --no-deps-check\n    $ mix deps.get\nwrong\n";
+        assert_eq!(last_command(log), "    $ mix deps.get\nwrong\n");
+        assert_eq!(last_command("a\n$ openseat-mix finish x\nb"), "b");
+        assert_eq!(last_command("a\nb"), "a\nb");
+    }
+
     /// The words are those that Mix and the packages wrote.
     #[test]
     fn a_failure_says_what_to_change() {
@@ -1484,7 +1509,7 @@ mod tests {
             ),
             (
                 Step::Deps,
-                "make: cc: No such file or directory\ncould not compile dependency :bcrypt_elixir, \"mix compile\" failed.",
+                "Downloading precompiled NIF to /x\nmake: cc: No such file or directory\ncould not compile dependency :bcrypt_elixir, \"mix compile\" failed.",
                 "C code of the package `bcrypt_elixir` could not be compiled: the server has no `cc`",
             ),
             (
@@ -1511,6 +1536,16 @@ mod tests {
                 Step::Release,
                 "** (Mix) Could not find application :absent",
                 "the application `absent` is not there",
+            ),
+            (
+                Step::Deps,
+                "** (RuntimeError) Error while downloading precompiled NIF: x\ncould not compile dependency :explorer, \"mix compile\" failed.",
+                "`explorer` uses `rustler_precompiled`",
+            ),
+            (
+                Step::Deps,
+                "Generated rustler_precompiled app\ncould not compile dependency :other, \"mix compile\" failed.",
+                "A build has no network",
             ),
             (
                 Step::Compile,

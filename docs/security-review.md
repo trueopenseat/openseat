@@ -1819,3 +1819,30 @@ build script left.
     27 and a project with nine packages. CPU, memory and process limits are
     not enforced there, and the packaged unit file of the helper was not used.
 *   No host test starts these units yet.
+
+## An Elixir build on the `process` backend (2026-12-31)
+
+`process` has no sandbox: a build runs as the Hub's user and can read what the
+Hub reads. This part adds no protection to that. What to check:
+
+*   **Two phases.** `openseat-mix fetch` is the only command while the build's
+    proxy is open. The `PATH` of that phase has neither Elixir nor Erlang. The
+    proxy has stopped before the first `mix` starts; the test
+    `no_project_code_runs_before_the_network_is_closed` looks at both.
+*   **No proxy is not no network.** On `process` the project's code can open
+    connections of its own in the compile phase. Only the sandbox of a
+    `systemd` backend prevents that.
+*   **Variables.** Nothing is inherited. Of the operator's variables, those
+    that would change what Mix, Erlang, `git` or a shell runs are left out
+    (`extra_env_allowed` in `env/elixir_mix.rs`).
+*   **What the log says is not trusted.** The project's code writes to it. A
+    line of `openseat-mix` is read as an error in its own two steps alone, and
+    its code must be one of a fixed list. The other messages choose words, and
+    never an error code.
+*   **What is left running.** Erlang starts each program in a session of its
+    own, so the end of the process group does not reach it. The Hub also ends
+    every process of its user that was started with the `HOME` of this build.
+    A process that changes its `HOME` escapes this: it keeps things tidy and
+    stops no hostile build.
+*   **The asset tools** are compared with their planned SHA-256 while they are
+    copied.

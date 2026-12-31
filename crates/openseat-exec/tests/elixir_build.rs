@@ -180,6 +180,17 @@ struct Server {
     settings: BuildSettings,
 }
 
+impl Drop for Server {
+    /// A finished environment is read-only, and one release is 60 MB: it is
+    /// made writable, so that the directory of the test goes.
+    fn drop(&mut self) {
+        let _ = Command::new("chmod")
+            .args(["-R", "u+w"])
+            .arg(self.tmp.path())
+            .status();
+    }
+}
+
 impl Server {
     fn new(found: &TestElixir) -> Server {
         Server::with(found, packages())
@@ -796,38 +807,46 @@ async fn an_elixir_build_passes_its_limits_and_is_stopped() {
         return;
     };
     let mut server = Server::new(&found);
+    // Another, so that the two builds, which mostly wait, run at once.
+    let mut second = Server::new(&found);
     // Erlang starts a program in a session of its own; it must end as well.
     let marked = format!("{}.77", 600 + std::process::id());
     let waits = format!("System.cmd(\"sleep\", [\"{marked}\"])\n");
-    let bundle = server.small("slow", "", &[("lib/small.ex", &waits)]);
+    let slow = server.small("slow", "", &[("lib/small.ex", &waits)]);
     server.settings.elixir_limits = ElixirLimits {
-        timeout: Duration::from_secs(6),
+        timeout: Duration::from_secs(12),
         ..ElixirLimits::default()
     };
-    let (built, log) = server.build(&plan(None, None), &bundle, &LocalRunner).await;
-    let e = built.unwrap_err();
+    let writes = "File.write!(\"large\", :binary.copy(<<1>>, 64 * 1024 * 1024))\n";
+    let large = second.small(
+        "large",
+        "",
+        &[("lib/small.ex", &format!("{writes}{waits}"))],
+    );
+    second.settings.elixir_limits = ElixirLimits {
+        disk: 32 << 20,
+        ..ElixirLimits::default()
+    };
+    let plan = plan(None, None);
+    let ((slow, slow_log), (large, large_log)) = tokio::join!(
+        server.build(&plan, &slow, &LocalRunner),
+        second.build(&plan, &large, &LocalRunner),
+    );
+
+    let e = slow.unwrap_err();
     assert_eq!(e.code, ErrorCode::RestoreTimeout, "{e}");
     assert!(e.message.contains("builds.elixir.timeout"), "{e}");
-    assert!(log.contains("$ elixir -S mix compile"), "{log}");
+    assert!(slow_log.contains("$ elixir -S mix compile"), "{slow_log}");
+    let e = large.unwrap_err();
+    assert_eq!(e.code, ErrorCode::RestoreDiskLimit, "{e}");
+    assert!(e.message.contains("builds.elixir.disk"), "{e}");
+    assert!(
+        large_log.contains("(builds.elixir.disk); it is stopped"),
+        "{large_log}"
+    );
     let since = Instant::now();
     while processes_with(&marked) > 0 {
         assert!(since.elapsed() < Duration::from_secs(5), "one was left");
         std::thread::sleep(Duration::from_millis(50));
     }
-
-    let writes = format!(
-        "File.write!(\"large\", :binary.copy(<<1>>, 64 * 1024 * 1024))\nSystem.cmd(\"sleep\", \
-         [\"{marked}\"])\n"
-    );
-    let bundle = server.small("large", "", &[("lib/small.ex", &writes)]);
-    server.settings.elixir_limits = ElixirLimits {
-        disk: 32 << 20,
-        ..ElixirLimits::default()
-    };
-    let (built, log) = server.build(&plan(None, None), &bundle, &LocalRunner).await;
-    let e = built.unwrap_err();
-    assert_eq!(e.code, ErrorCode::RestoreDiskLimit, "{e}");
-    assert!(e.message.contains("builds.elixir.disk"), "{e}");
-    assert!(log.contains("(builds.elixir.disk); it is stopped"), "{log}");
-    assert_eq!(processes_with(&marked), 0);
 }

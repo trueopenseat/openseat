@@ -842,9 +842,8 @@ does build Rust, the same code says that this release does not build Rust
 environments yet, or that a Rust environment is not built in an image.
 
 Elixir content is refused with this code on a `podman` or `kubernetes`
-backend too, when the deployment is planned. On a `systemd` or `process`
-backend the code says that this release does not build Elixir environments
-yet.
+backend too, when the deployment is planned. On a `systemd` backend the code
+says that this release does not build Elixir environments there yet.
 
 "This release does not run an uploaded program here" means that the version
 brings a finished program instead of source, and one of these:
@@ -989,6 +988,21 @@ A Rust build that was killed because it ran out of memory is this code too,
 and its message names `builds.rust.memory`. The detail `cause` is
 `out_of_memory`. Use fewer codegen units or no `lto` in the release profile,
 or ask the operator to raise the key.
+
+The message of an Elixir build names the command that failed and has the last
+lines it wrote. Before them it says what to change, where that is known:
+*   **`tailwind` or `esbuild`**: the project wants a version that the server
+    does not have. The operator lists it in `[[elixir.tools]]`. A `tailwind`
+    that is listed is not found by the package `tailwind` before 0.5.
+*   **`rustler_precompiled`**: a package that downloads compiled code during
+    the compile is not supported. Use another package.
+*   **C code**: the server has no C compiler or no `make`. The operator
+    installs them.
+*   **Several releases**: name one with `[runtime] release` in
+    `openseat.toml`. An umbrella project lists its release in the `mix.exs`
+    at its root.
+*   **An application that is not there**: `mix.lock` does not have a
+    dependency of `mix.exs`. Run `mix deps.get` and commit `mix.lock`.
 
 ### `restore.unsupported_source`
 

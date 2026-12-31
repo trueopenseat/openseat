@@ -11,10 +11,17 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Elixir builds
 
+- On a `process` backend the Hub builds an environment of `elixir_mix(...)`:
+  it fetches the packages that `mix.lock` names, then compiles them, the
+  project and its assets without a proxy, and keeps the release that
+  `mix release` makes. The limits are those of `[builds.elixir]`. A step that
+  fails says what to change, for example an asset tool that is not listed. On
+  a `systemd` backend such a deployment still ends with
+  `plan.tool_unavailable`.
 - The package and the image hold a new program,
-  `/usr/lib/openseat/openseat-mix`. It will fetch the packages of an Elixir
-  build, check them against `mix.lock` and unpack them inside the build's
-  sandbox. No content type uses it yet.
+  `/usr/lib/openseat/openseat-mix`. It fetches the packages of an Elixir
+  build, checks them against `mix.lock` and unpacks them, in the first of the
+  build's two steps. No built-in content type uses it yet.
 - `openseat-helper` can run the two steps of an Elixir build, each in a unit
   of its own: fetching without Elixir, and compiling without a way to the
   network. It accepts only a toolchain that `[[interpreters.elixir]]` lists
@@ -374,16 +381,14 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   tools that build a project's assets (`[[elixir.tools]]`), the Hex repository
   (`repositories.hex`), the limits of a build (`[builds.elixir]`) and
   `elixir.migrate_timeout`. `openseat-hub check` examines what is listed, and
-  `openseat-hub detect-interpreters` finds Elixir in `/usr` and `/opt`. Nothing
-  is built with them yet. In a cluster, upgrade every node before you set one:
+  `openseat-hub detect-interpreters` finds Elixir in `/usr` and `/opt`. In a cluster, upgrade every node before you set one:
   an older Hub or helper refuses a file with a key it does not know.
 - A content type of the operator can name an Elixir project as its environment
   with `elixir_mix(...)`, and read the listed versions from
   `ctx.platform.elixir`
   ([docs/content-type-authoring.md](docs/content-type-authoring.md)). Both are
   unstable parts. The Hub reads `mix.lock`, chooses the toolchain and computes
-  the environment's key; the build comes later, and until then such a
-  deployment ends with `plan.tool_unavailable`. The keys of all other
+  the environment's key. The keys of all other
   environments are the same.
 - Galaxies: a group of spaces that belongs to a team, with members and
   roles of its own ([docs/galaxies.md](docs/galaxies.md)). An administrator
