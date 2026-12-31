@@ -255,6 +255,20 @@ impl Environments for LaidOut {
     ) -> Result<EnvironmentSpec> {
         Environments::plan_on_image(&self.0, plan, bundle_dir, space, steps, bundle, image)
     }
+    fn refused_on_image(
+        &self,
+        plan: &openseat_types::plan::EnvironmentPlan,
+        steps: &[openseat_types::plan::PlanStep],
+    ) -> Result<()> {
+        Environments::refused_on_image(&self.0, plan, steps)
+    }
+    /// Nothing is built here.
+    fn able_to_build(
+        &self,
+        _plan: &openseat_types::plan::EnvironmentPlan,
+    ) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
     fn platform_changed(&self, _key: &str) -> Option<bool> {
         Some(false)
     }
@@ -1626,6 +1640,57 @@ async fn a_lost_migration_of_a_followed_commit_is_not_tried_again() {
     assert_eq!(all.len(), 1, "it was tried again");
     let source = hub.store.source(space.id).await.unwrap().unwrap();
     assert!(source.tried_given_up, "{source:?}");
+}
+
+/// The value that the Hub makes for a release (EL-14) is the migration's
+/// too. One that does not open fails the deployment before anything of the
+/// migration is started, with what to do about it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_migration_has_the_key_that_the_hub_made_or_does_not_start() {
+    const NAME: &str = "SECRET_KEY_BASE";
+    let hub = fake(RunLimits::default()).await;
+    let space = elixir_space(&hub, "shop").await;
+    // The first deployment makes it, for its migration.
+    deployed(&hub, &space, "one").await;
+    let made = hub.fake.run_specs()[0].env[NAME].clone();
+    assert_eq!(made.len(), 64);
+    let ready = hub.instances(space.id, InstanceState::Ready);
+    let instance = hub.spec_of(ready.last().unwrap());
+    assert!(instance.env[NAME] == made, "the two have other values");
+    deployed(&hub, &space, "two").await;
+    assert!(hub.fake.run_specs()[1].env[NAME] == made, "another value");
+
+    hub.on_the_database("UPDATE space_generated_values SET key_id = '77'")
+        .await;
+    let project = elixir::project("shop", "");
+    let begun = hub
+        .begin(space.id, &elixir::files(&project, "three", "migrate"))
+        .await;
+    let ended = over(&hub, &begun).await;
+    assert_eq!(
+        ended.error_code,
+        Some(ErrorCode::StorageDatabaseUnavailable)
+    );
+    let said = message(&hub, &ended);
+    for part in [
+        "the migration was not started: the value the Hub made for `SECRET_KEY_BASE`",
+        "id `77`",
+        "set a secret of that name",
+        "The database was not changed by it. The previous version is still active.",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert_eq!(migrations(&hub, &space).await, 2, "nothing was run");
+
+    // A secret of that name takes its place, for the migration too.
+    let secret = hub
+        .deployer
+        .set_secret(space.id, hub.user, NAME, "its own", false)
+        .await
+        .unwrap();
+    hub.succeeded(&secret).await;
+    deployed(&hub, &space, "four").await;
+    assert_eq!(hub.fake.run_specs()[2].env[NAME], "its own");
 }
 
 /// Two nodes. The process of the one that deploys is killed while the other

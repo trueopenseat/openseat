@@ -94,7 +94,8 @@ impl<S: Store + 'static> Deployer<S> {
     /// `run.lost` when the Hub does not know how far it came,
     /// `deploy.in_progress` when it waited for too long to begin, and
     /// `deploy.cancelled` when the deployment was cancelled. A run that a
-    /// backend refused keeps that code.
+    /// backend refused keeps that code, and so does a value of the space
+    /// that does not open (`storage.database_unavailable`).
     pub(crate) async fn migrate(
         &self,
         run: &mut Run,
@@ -102,6 +103,12 @@ impl<S: Store + 'static> Deployer<S> {
         version: &Version,
     ) -> Result<()> {
         self.enter(run, DeploymentState::Migrating).await?;
+        let serves = space.active_version_id.is_some();
+        // The run opens them again. Here nothing is asked for yet, so a value
+        // that does not open is no run that was lost.
+        if let Err(error) = self.values_open(space, version).await {
+            return Err(failed(error, false, serves));
+        }
         let of = RenderOf {
             deployment: run.row.id,
             log: &run.log,
@@ -125,9 +132,20 @@ impl<S: Store + 'static> Deployer<S> {
             }
             Err(error) => {
                 let began = self.migration_began(run).await;
-                Err(failed(error, began, space.active_version_id.is_some()))
+                Err(failed(error, began, serves))
             }
         }
+    }
+
+    /// Whether the secrets of the space open, and what the Hub made for it
+    /// ([`Deployer::generated_env`]).
+    async fn values_open(&self, space: &Space, version: &Version) -> Result<()> {
+        let secrets = self.open_secrets(space.id).await?;
+        if let Some(plan) = version.plan.service() {
+            let given = [&secrets, &version.settings.launch.env, &plan.launch.env];
+            self.generated_env(space, &plan.environment, &given).await?;
+        }
+        Ok(())
     }
 
     /// Whether a node took the run of this deployment's migration. `true`
