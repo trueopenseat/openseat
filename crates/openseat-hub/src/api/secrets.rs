@@ -7,7 +7,9 @@ use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_store::repo::AccessRepo;
-use openseat_types::api::secrets::{DeleteSecretQuery, PutSecret, SecretBatch, SecretList, SecretSummary};
+use openseat_types::api::secrets::{
+    DeleteSecretQuery, PutSecret, SecretBatch, SecretList, SecretSummary,
+};
 use openseat_types::api::{PageQuery, Timestamp};
 use std::sync::Arc;
 

@@ -532,9 +532,7 @@ async fn a_value_that_does_not_open_is_said_and_a_secret_takes_its_place() {
     assert!(matches!(outcome, SettingsOutcome::Applied(..)));
 
     // The secret does not go while nothing can take its place.
-    let ended = hub
-        .finish_change(&unset(&hub, &space, false).await)
-        .await;
+    let ended = hub.finish_change(&unset(&hub, &space, false).await).await;
     assert_eq!(ended.state, ChangeState::Failed);
     assert_eq!(hub.store.list_secrets(space.id).await.unwrap().len(), 1);
     assert_eq!(stored(&hub, &space).await, sealed);

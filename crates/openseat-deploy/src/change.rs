@@ -1110,9 +1110,7 @@ impl<S: Store + 'static> Deployer<S> {
         let current = self
             .spec_to_compare(&space, &version, &space.settings)
             .await?;
-        let wanted = self
-            .spec_to_compare(&space, &version, settings)
-            .await?;
+        let wanted = self.spec_to_compare(&space, &version, settings).await?;
         Ok(current.spec_hash != wanted.spec_hash)
     }
 
@@ -1210,9 +1208,7 @@ impl<S: Store + 'static> Deployer<S> {
         let current = self
             .spec_to_compare(&space, &version, &space.settings)
             .await?;
-        let wanted = self
-            .spec_to_compare(&space, &version, &settings)
-            .await?;
+        let wanted = self.spec_to_compare(&space, &version, &settings).await?;
         per_user_needs_sign_in(wanted.settings.identity, space.visibility)?;
         if current.spec_hash != wanted.spec_hash {
             if with.is_some() {
