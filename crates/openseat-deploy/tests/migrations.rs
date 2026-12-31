@@ -1476,7 +1476,10 @@ async fn the_lines_of_the_socket_end_the_message_after_a_migration() {
     let ended = over(&hub, &begun).await;
     assert_eq!(ended.error_code, Some(ErrorCode::InstanceReadinessTimeout));
     let said = message(&hub, &ended);
-    assert!(said.ends_with(&format!("\n\n{ELIXIR_SOCKET_LINES}")), "{said}");
+    assert!(
+        said.ends_with(&format!("\n\n{ELIXIR_SOCKET_LINES}")),
+        "{said}"
+    );
     let (before, _) = said.split_once("\n\n").unwrap();
     for part in [
         "No version of this space is active yet. The migration of this deployment succeeded, \
