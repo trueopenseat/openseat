@@ -4,8 +4,8 @@
 # Hub's own user, can read the Hub's database and keys, and shares the
 # container's limits. See README.md beside this file.
 #
-# scripts/build-image.sh builds it from a directory that holds the Hub's
-# and the client's release binaries, the pinned uv and hub.toml. Nothing is
+# scripts/build-image.sh builds it from a directory that holds the release
+# binaries of the Hub, the client and openseat-mix, the pinned uv and hub.toml. Nothing is
 # compiled here.
 
 # Ubuntu 24.04, the distribution of the package, pinned by digest (the
@@ -41,7 +41,7 @@ RUN apt-get update \
     && install -d -m 0755 /etc/openseat /usr/lib/openseat
 
 COPY --chmod=0755 openseat-hub openseat /usr/bin/
-COPY --chmod=0755 uv /usr/lib/openseat/uv
+COPY --chmod=0755 uv openseat-mix /usr/lib/openseat/
 # Owned by root and read-only to the Hub's user.
 COPY --chmod=0644 hub.toml /etc/openseat/hub.toml
 

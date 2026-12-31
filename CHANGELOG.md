@@ -9,6 +9,13 @@ evaluation and development on a machine where every publisher is trusted.
 See the status in [docs/status.md](./docs/status.md) and the known
 limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
+### Elixir builds
+
+- The package and the image hold a new program,
+  `/usr/lib/openseat/openseat-mix`. It will fetch the packages of an Elixir
+  build, check them against `mix.lock` and unpack them inside the build's
+  sandbox. No content type uses it yet.
+
 ### Published outputs on an installed Hub
 
 - Fixed: the installed package could not publish an output. Its two services

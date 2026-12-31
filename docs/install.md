@@ -1015,7 +1015,8 @@ builds the release binaries and writes to `target/dist/`:
 
 *   `openseat-hub_<version>_amd64.deb`, the package for Ubuntu 24.04 on
     x86_64: `openseat-hub` and `openseat` in `/usr/bin`, `openseat-helper`,
-    uv and the static shim in `/usr/lib/openseat`, the three units, the `sysusers` and
+    `openseat-pam`, `openseat-mix`, uv and the static shim in
+    `/usr/lib/openseat`, the units, the `sysusers` and
     `tmpfiles` entries, and the example configuration in
     `/usr/share/openseat`. uv is version 0.11.32, downloaded from its
     release and refused unless it has the SHA-256 written in the script.

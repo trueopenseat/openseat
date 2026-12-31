@@ -2961,6 +2961,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "openseat-mix"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "openseat-pam"
 version = "0.1.0"
 dependencies = [

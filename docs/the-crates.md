@@ -11,6 +11,7 @@
 | `openseat-helper` | The privileged helper of the `systemd` backend. A binary that runs as root. |
 | `openseat-shim` | The first process of every container of the `podman` backend, and the library it shares with the helper. |
 | `openseat-agent` | The network side of a content pod of the `kubernetes` backend. |
+| `openseat-mix` | The program that fetches and unpacks the packages of an Elixir build inside the build's sandbox, and names the release at its end. |
 | `openseat-dispatch` | Capacity and dispatch: instances, slots, sessions, the scaler and the crash back-off. |
 | `openseat-auth` | Sign-in, sessions, tokens, roles, galaxies with their members, and access decisions. |
 | `openseat-pam` | The root program that checks passwords of host accounts through PAM. |
