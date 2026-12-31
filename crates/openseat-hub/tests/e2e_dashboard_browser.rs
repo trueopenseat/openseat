@@ -2772,6 +2772,151 @@ fn a_long_code_wraps_at_320_pixels() {
     complaints_are(&seen, vec![refused("500 (Internal Server Error)")]);
 }
 
+/// EL5: the screen of a deployment that migrates its database: its words, its
+/// cancelling, and a message that is longer than a line.
+#[test]
+fn a_deployment_shows_its_migration_and_is_cancelled_while_the_hub_would() {
+    if skipped() {
+        return;
+    }
+    let seen = shell("deployment");
+    let at = |key: &str, field: &str| seen[key][field].as_str().unwrap_or_default().to_owned();
+    let list = |key: &str, field: &str| -> Vec<String> {
+        let all = seen[key][field].as_array().unwrap().iter();
+        all.map(|b| b.as_str().unwrap().to_owned()).collect()
+    };
+    let buttons = |key: &str| list(key, "buttons");
+    const OFFER: &str = "Cancel the deployment";
+    const PART: &str = "A part of the changes may already be in the database, and the Hub does \
+                        not undo them. The next deployment runs the migration again.";
+
+    assert_eq!(at("queued", "state"), "queued", "{seen:#}");
+    assert_eq!(buttons("queued"), [OFFER], "{seen:#}");
+    // The question has the keyboard, and follows the deployment.
+    let early = at("asks_early", "asks");
+    assert!(early.starts_with("Cancel this deployment?"), "{early}");
+    assert!(!early.contains("database"), "{early}");
+    assert_eq!(at("asks_early", "active"), early);
+    assert_eq!(buttons("asks_early"), [OFFER, "Let it go on"]);
+    let migrating = at("asks_migrating", "asks");
+    assert!(migrating.contains("It is migrating the database."), "{migrating}");
+    assert!(migrating.contains(PART), "{migrating}");
+    assert_eq!(at("asks_migrating", "state"), "migrating the database");
+    assert_eq!(
+        list("asks_migrating", "phases"),
+        [
+            "restore: started",
+            "restore: succeeded",
+            "database migration: started"
+        ]
+    );
+    // No is no.
+    assert_eq!(buttons("let_go"), [OFFER]);
+    assert_eq!(at("let_go", "active"), OFFER);
+    assert_eq!(seen["asked_before"], 0, "{seen:#}");
+    // Yes asks once, and offers nothing more.
+    assert_eq!(seen["asked_times"], 1, "{seen:#}");
+    assert_eq!(buttons("asked"), Vec::<String>::new());
+    let end = at("cancelled", "text");
+    assert!(
+        end.contains("Ended: cancelled. the deployment was cancelled during its migration."),
+        "{end}"
+    );
+    assert!(!end.contains("Cancel asked."), "{end}");
+
+    // One that ended first shows its true end, whatever the Hub answered.
+    for (key, says) in [
+        ("ended_first", "Ended: succeeded."),
+        ("refused_after_its_end", "Ended: failed. It had failed already."),
+    ] {
+        let text = at(key, "text");
+        assert!(text.contains(says), "{key}: {text}");
+        assert!(!text.contains("resting") && !text.contains("asked"), "{key}: {text}");
+        assert_eq!(buttons(key), Vec::<String>::new(), "{key}");
+        assert_eq!(at(key, "active"), says, "{key}");
+    }
+    assert!(
+        at("asks_after", "asks").ends_with(
+            "The migration of this deployment succeeded, and its changes stay in the database."
+        ),
+        "{seen:#}"
+    );
+    assert_eq!(buttons("too_late"), Vec::<String>::new(), "{seen:#}");
+    assert_eq!(
+        at("too_late", "active"),
+        "It is too late to cancel it: it is activating.",
+        "{seen:#}"
+    );
+
+    // A refusal is said, and it can be asked again.
+    assert!(at("refused", "text").contains("The Hub is resting. (server.unavailable)"));
+    assert_eq!(buttons("refused"), [OFFER], "{seen:#}");
+    // Not offered: ended, in a state of a later release, or not allowed.
+    for key in ["over", "unknown", "may_not"] {
+        assert_eq!(buttons(key), Vec::<String>::new(), "{key}: {seen:#}");
+    }
+    assert_eq!(at("over", "state"), "succeeded");
+    assert_eq!(at("unknown", "state"), "rehearse");
+    assert_eq!(list("unknown", "phases"), ["rehearse: started"]);
+
+    // The message whole, as text, with its line breaks.
+    let hint = seen["hint"].as_str().unwrap();
+    let closed = &seen["long_closed"];
+    assert_eq!(closed["open"], false, "{closed:#}");
+    assert_eq!(closed["seen"], false, "{closed:#}");
+    let line = closed["line"].as_str().unwrap();
+    assert!(line.starts_with("Ended: failed. The instance was not ready"), "{line}");
+    assert!(line.ends_with('…') && line.chars().count() < 430, "{line}");
+    let open = &seen["long_open"];
+    assert_eq!(open["seen"], true, "{open:#}");
+    assert_eq!(open["text"], hint.trim_end(), "{open:#}");
+    assert_eq!(open["images"], 0, "{open:#}");
+    assert_eq!(open["pwned"], json!(null), "{open:#}");
+    assert!(open["overflow"].as_i64().unwrap() <= 0, "{open:#}");
+    assert_eq!(seen["long_focus"], "PRE", "{seen:#}");
+    // Not without a limit, and the cut is said.
+    let longest = &seen["longest"];
+    assert_eq!(longest["length"], 20_001, "{longest:#}");
+    assert!(longest["note"].as_str().unwrap().contains("only its beginning"));
+    assert!(longest["overflow"].as_i64().unwrap() <= 0, "{longest:#}");
+    // Short and of several lines: open at once.
+    let short = &seen["short_lines"];
+    assert_eq!(short["open"], true, "{short:#}");
+    assert_eq!(short["text"], "Two lines:\n  the second⟨202e⟩", "{short:#}");
+
+    let cell = |key: &str, row: usize, cell: usize| seen[key][row][cell].clone();
+    assert_eq!(cell("deployments", 0, 1), "migrating the database", "{seen:#}");
+    assert_eq!(cell("deployments", 0, 2), "database migration", "{seen:#}");
+    assert_eq!(cell("deployments", 1, 1), "rehearsing", "{seen:#}");
+    assert_eq!(cell("deployments", 1, 2), "rehearse", "{seen:#}");
+    for (row, says) in [
+        "Elixir 1.18.4, Erlang/OTP 27.3.4",
+        "Elixir 1.18.4",
+        "Elixir of a version that is not known",
+        "Rust 1.97.0",
+        "9.9",
+        "3.13.1",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(cell("versions", row, 5), says, "{seen:#}");
+    }
+    let provided = json!(["SECRET_KEY_BASE is provided by the Hub"]);
+    for (key, rows) in [("secrets", 1), ("no_secrets", 0)] {
+        let secrets = &seen[key];
+        assert_eq!(secrets["provided"], provided, "{secrets:#}");
+        assert_eq!(secrets["controls"], 0, "{secrets:#}");
+        assert_eq!(secrets["rows"].as_array().unwrap().len(), rows, "{secrets:#}");
+    }
+    assert_eq!(cell("runs", 0, 2), "database migration", "{seen:#}");
+    assert_eq!(cell("runs", 0, 8), "", "{seen:#}");
+    assert_eq!(cell("runs", 1, 1), "eclipsed", "{seen:#}");
+    assert_eq!(cell("runs", 1, 2), "moonlight", "{seen:#}");
+    assert_eq!(seen["run"]["buttons"], json!([]), "{seen:#}");
+    complaints_are(&seen, vec![refused("503 (Service Unavailable)"); 2]);
+}
+
 #[test]
 fn a_part_a_space_does_not_show_is_titled_as_the_part_that_is() {
     if skipped() {

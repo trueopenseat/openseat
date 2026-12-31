@@ -46,6 +46,8 @@ interface VersionRow {
   number: number;
   active: boolean;
   interpreter_version: string | null;
+  // Absent for a version that runs with an interpreter.
+  program?: ProgramData | null;
   trigger: string;
   created_at: string;
   source?: { repository?: string; ref?: string; commit?: string } | null;
@@ -142,17 +144,46 @@ function deployLineFor(space: SpaceRow): Kid[] {
   return can(space, "space.deploy") ? deployLine() : [];
 }
 
+// How much of a message stands in a line, and the most that is shown of one.
+const SHORT_MESSAGE = 400;
+const WHOLE_MESSAGE = 20_000;
+
+// A message of the Hub. What fits in a line is the line. Of a longer one, or
+// one with several lines (such as code to copy), the line is the beginning,
+// and the whole stands below it with its line breaks, as text: closed when it
+// is long. A `details` opens with the keyboard, and the text scrolls with it.
+function messageParts(message: string): { line: string; whole: Kid } {
+  const text = message.replace(/\r\n/g, "\n").trimEnd();
+  const first = text.split("\n", 1)[0] ?? "";
+  const line = visible(cut(first, SHORT_MESSAGE));
+  if (cut(text, SHORT_MESSAGE) === text && first === text) {
+    return { line, whole: null };
+  }
+  const shown = cut(text, WHOLE_MESSAGE);
+  const lines = shown.split("\n").map(visible).join("\n");
+  const whole = h(
+    "details",
+    { class: "message", open: cut(text, SHORT_MESSAGE) === text },
+    h("summary", null, "The whole message"),
+    h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": "The whole message" }, lines),
+    shown === text ? null : h("p", null, "The message is longer: only its beginning is shown."),
+  );
+  return { line, whole };
+}
+
 function failureParts(e: unknown): Kid[] {
   const f = e as Partial<ApiFailure>;
   if (typeof f.status === "number" && typeof f.message === "string") {
     const code = typeof f.code === "string" ? f.code : "";
     const hint = hintFor(f.status, code);
+    const { line, whole } = messageParts(f.message);
     return [
-      visible(cut(f.message, 400)),
+      line,
       code === "" ? null : " (",
       code === "" ? null : codeLink(code),
       code === "" ? null : ")",
       hint === null ? null : " " + hint,
+      whole,
     ];
   }
   return ["Something went wrong."];
@@ -166,7 +197,7 @@ function failureText(e: unknown): string {
     const code = typeof f.code === "string" ? f.code : "";
     const hint = hintFor(f.status, code);
     return (
-      visible(cut(f.message, 400)) +
+      messageParts(f.message).line +
       (code === "" ? "" : " (" + visible(cut(code, 60)) + ")") +
       (hint === null ? "" : " " + hint)
     );
@@ -190,7 +221,7 @@ function stopped(place: Element, e: unknown, ...before: Kid[]): void {
 
 function failed(e: unknown): HTMLElement {
   const again = (e as Partial<ApiFailure>).code === "auth.fresh_signin_required" ? [" ", freshSignInButton()] : [];
-  return h("p", { class: "problem" }, ...failureParts(e), ...again);
+  return h("div", { class: "problem" }, ...failureParts(e), ...again);
 }
 
 // With `stack` a row is a block of its own on a narrow screen, where the cells
@@ -209,7 +240,7 @@ function table(head: string[], rows: Kid[][], stack = false): HTMLElement {
 }
 
 function stateMark(state: string): HTMLElement {
-  return h("span", { class: "state", "data-state": state }, words(state));
+  return h("span", { class: "state", "data-state": state }, stateWords(state));
 }
 
 // ---- the list --------------------------------------------------------------
@@ -638,7 +669,7 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
       if (id === null) {
         await deploymentsTab(mine, body, space, name);
       } else {
-        await deploymentTab(mine, body, name, id);
+        await deploymentTab(mine, body, space, name, id);
       }
       break;
     case "logs":
@@ -898,14 +929,14 @@ async function versionsTab(mine: number, body: HTMLElement, space: SpaceRow, nam
       rows.length === 0
         ? emptyState("No version yet.", ...deployLineFor(space))
         : table(
-            ["Number", "Serving", "Made", "How", "Source", "Interpreter", "Action"],
+            ["Number", "Serving", "Made", "How", "Source", "Interpreter or toolchain", "Action"],
             rows.map((v) => [
               String(v.number),
               v.active ? "Serving" : "",
               when(v.created_at),
               words(v.trigger),
               v.source ? bdi(sourceText(v.source)) : "",
-              v.interpreter_version === null ? "" : bdi(v.interpreter_version),
+              bdi(programWords(v.program, v.interpreter_version)),
               change && !v.active && !v.not_understood
                 ? on(h("button", { type: "button", "aria-label": "Roll back to version " + String(v.number) }, "Roll back"), {
                     click: () => {
@@ -963,7 +994,7 @@ async function deploymentsTab(mine: number, body: HTMLElement, space: SpaceRow, 
             rows.map((d) => [
               when(d.created_at),
               stateMark(d.state),
-              d.phase === null ? "" : words(d.phase),
+              d.phase === null ? "" : stepWords(d.phase),
               d.version === null ? "" : String(d.version),
               bdi(d.user),
               when(d.finished_at),
@@ -978,19 +1009,168 @@ async function deploymentsTab(mine: number, body: HTMLElement, space: SpaceRow, 
   }
 }
 
-// One deployment: its phases and its log, followed until it ends.
-async function deploymentTab(mine: number, body: HTMLElement, name: string, id: string): Promise<void> {
+// How a deployment ended: its state, and the message of its error.
+function endParts(state: string, error: { message?: string } | null | undefined): Kid[] {
+  const { line, whole } = messageParts(error?.message ?? "");
+  return ["Ended: " + stateWords(state) + "." + (line === "" ? "" : " " + line), whole];
+}
+
+// The cancelling of one deployment, for who may deploy and only while the Hub
+// would still do it. It asks first.
+interface Canceller {
+  box: HTMLElement;
+  // The state it is in now; `migrated` when its migration has succeeded.
+  now(state: string, migrated: boolean): void;
+  over(): void;
+}
+
+function canceller(mine: number, id: string, ended: (row: DeploymentRow) => void): Canceller {
+  const path = "/api/v1/deployments/" + encodeURIComponent(id);
+  const place = h("div", null);
+  const said = h("p", { "aria-live": "polite" });
+  const question = h("p", { "aria-live": "polite" });
+  let at: { state: string; migrated: boolean } = { state: "", migrated: false };
+  let step: "offer" | "ask" | "asked" | "none" = "none";
+
+  const offer = on(h("button", { type: "button" }, "Cancel the deployment"), {
+    click: () => {
+      step = "ask";
+      mount(said);
+      mount(question, cancelQuestion(at.state, at.migrated));
+      mount(place, h("div", { class: "card ask" }, question, h("p", null, yes, " ", no)));
+      focusNode(question);
+    },
+  });
+  const show = (): void => {
+    step = CANCELLABLE.includes(at.state) ? "offer" : "none";
+    mount(place, step === "offer" ? offer : null);
+  };
+  const no = on(h("button", { type: "button" }, "Let it go on"), {
+    click: () => {
+      show();
+      if (step === "offer") {
+        offer.focus();
+      }
+    },
+  });
+  const ask = async (): Promise<void> => {
+    step = "asked";
+    mount(place);
+    mount(said, "Asking the Hub to cancel it.");
+    focusNode(said);
+    // Whether a row says that it is over; the end is then shown as it was.
+    const over = (row: DeploymentRow): boolean => {
+      if (row.finished_at === null && !ENDED.includes(row.state)) {
+        return false;
+      }
+      mount(said);
+      ended(row);
+      return true;
+    };
+    try {
+      const row = await send<DeploymentRow>(path + "/cancel", null);
+      if (stale(mine) || over(row)) {
+        return;
+      }
+      mount(
+        said,
+        CANCELLABLE.includes(row.state)
+          ? "Cancel asked. The step that goes on is stopped, and the deployment then ends as cancelled."
+          : "It is too late to cancel it: it is " + stateWords(row.state) + ".",
+      );
+    } catch (e) {
+      // It may have ended meanwhile, and then there is nothing to refuse.
+      const row = await call<DeploymentRow>(path).catch(() => null);
+      if (stale(mine) || (row !== null && over(row))) {
+        return;
+      }
+      mount(said, ...failureParts(e));
+      if (step === "asked") {
+        show();
+      }
+    }
+  };
+  const yes = on(h("button", { type: "button" }, "Cancel the deployment"), {
+    click: () => {
+      void ask();
+    },
+  });
+  // Takes the question away; the keyboard does not fall out of the page.
+  const close = (words: string): void => {
+    const held = place.contains(document.activeElement);
+    mount(place);
+    mount(said, words);
+    if (held) {
+      focusNode(said);
+    }
+  };
+  return {
+    box: h("div", null, place, said),
+    now(state, migrated) {
+      at = { state, migrated };
+      if (step === "ask" && CANCELLABLE.includes(state)) {
+        const asked = cancelQuestion(state, migrated);
+        if (question.textContent !== asked) {
+          mount(question, asked);
+        }
+      } else if (step === "ask") {
+        step = "none";
+        close("It is too late to cancel it: it is " + stateWords(state) + ".");
+      } else if (step !== "asked" && (step === "offer") !== CANCELLABLE.includes(state)) {
+        const held = place.contains(document.activeElement);
+        show();
+        if (held) {
+          focusNode(said);
+        }
+      }
+    },
+    over() {
+      const said = step === "ask" || place.contains(document.activeElement);
+      step = "asked";
+      close(said ? "It has ended: there is nothing to cancel." : "");
+    },
+  };
+}
+
+// One deployment: its state, its phases and its log, followed until it ends.
+async function deploymentTab(mine: number, body: HTMLElement, space: SpaceRow, name: string, id: string): Promise<void> {
   if (stale(mine)) {
     return;
   }
   const back = link(route("spaces", name, "deployments"), "All deployments");
   const phases = h("ol", { class: "phases" });
   const log = h("pre", { class: "log tall", role: "region", tabindex: "0", "aria-label": "Deployment log" });
-  const result = h("p", { "aria-live": "polite" }, "Following the log.");
-  mount(body, back, h("h2", null, "Deployment"), result, h("h3", null, "Phases"), phases, h("h3", null, "Log"), log);
+  const state = h("p", null);
+  const result = h("div", { class: "result", "aria-live": "polite" }, "Following the log.");
+  let over = false;
+  const end = (row: { state: string; error?: { message?: string } | null | undefined }): void => {
+    over = true;
+    mount(state, stateMark(row.state));
+    mount(result, ...endParts(row.state, row.error));
+  };
+  const cancel = canceller(mine, id, (row) => {
+    end(row);
+    focusNode(result);
+  });
+  mount(body, back, h("h2", null, "Deployment"), state, result, cancel.box, h("h3", null, "Phases"), phases, h("h3", null, "Log"), log);
+  // The log says each phase, but not that the deployment waits for its turn or
+  // that it is over; without this answer nothing is offered.
+  const row = await call<DeploymentRow>("/api/v1/deployments/" + encodeURIComponent(id)).catch(() => null);
+  if (stale(mine)) {
+    return;
+  }
+  const offers = row !== null && can(space, "space.deploy");
+  if (row !== null) {
+    over = row.finished_at !== null || ENDED.includes(row.state);
+    mount(state, stateMark(row.state));
+    if (offers && !over) {
+      cancel.now(row.state, false);
+    }
+  }
   const controller = new AbortController();
   stopCurrent = () => controller.abort();
   const lines = logView(log, MAX_LINES, null);
+  let migrated = false;
   try {
     await follow(
       "/api/v1/deployments/" + encodeURIComponent(id) + "/log?follow=true",
@@ -1003,12 +1183,20 @@ async function deploymentTab(mine: number, body: HTMLElement, name: string, id: 
           return;
         }
         if (frame.event === "phase" && data.name !== undefined) {
-          add(phases, h("li", null, words(data.name) + ": " + words(data.status ?? "")));
+          add(phases, h("li", null, stepWords(data.name) + ": " + words(data.status ?? "")));
+          migrated = migrated || (data.name === "migrate" && data.status === "succeeded");
+          if (!over && data.status === "started") {
+            const now = STATE_OF_PHASE.get(data.name) ?? data.name;
+            mount(state, stateMark(now));
+            if (offers) {
+              cancel.now(now, migrated);
+            }
+          }
         } else if (frame.event === "line" && typeof data.text === "string") {
           lines.push(lineText(data.text));
         } else if (frame.event === "result") {
-          const why = data.error?.message ? " " + visible(cut(data.error.message, 400)) : "";
-          mount(result, "Ended: " + words(data.state ?? "") + "." + why);
+          end({ state: data.state ?? "", error: data.error });
+          cancel.over();
         }
       },
     );

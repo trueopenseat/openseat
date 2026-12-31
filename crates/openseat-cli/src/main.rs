@@ -1,5 +1,6 @@
 //! The openseat command-line client.
 
+mod answers;
 mod bundle;
 mod client;
 mod cmd;

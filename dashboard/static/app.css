@@ -206,6 +206,10 @@ dd { margin: 0; overflow-wrap: anywhere; }
 .problem ul { list-style: disc; padding-left: 18px; }
 .empty, .note, #note, #tab p { overflow-wrap: anywhere; }
 details { margin: 12px 0; background: var(--os-app-card); border: 1px solid var(--os-app-line); border-radius: 14px; padding: 10px 18px; }
+details.message { margin: 8px 0 0; padding: 8px 14px; color: var(--os-app-ink); }
+details.message > .log { margin: 8px 0 4px; }
+.card.ask { padding: 14px 18px; margin: 8px 0; }
+.card.ask p + p { margin-top: 12px; }
 summary { cursor: pointer; font-weight: 560; min-height: 24px; }
 .instance { margin: 12px 0; padding: 0 18px 4px; font-size: 14px; background: var(--os-app-card); border: 1px solid var(--os-app-line); border-radius: 12px; }
 .instance dl { padding: 12px 0; }

@@ -3194,6 +3194,10 @@ fn built() -> serde_json::Value {
         "profile": "release"})
 }
 
+fn mix() -> serde_json::Value {
+    serde_json::json!({"kind": "elixir_mix", "lockfile": "mix.lock"})
+}
+
 /// Stores a version of the space for each plan and interpreter version, each
 /// deployed by the account, and makes the last one the active one.
 async fn versions(
@@ -3257,12 +3261,16 @@ async fn a_version_says_built_or_uploaded() {
         (plan_with(built()), Some("1.97.0")),
         (plan_with(uploaded()), Some("")),
         (plan_with(unchecked), Some("")),
+        (plan_with(mix()), Some("1.18.4 (Erlang/OTP 27.3.4)")),
+        // As it was stored before both were, and not at all.
+        (plan_with(mix()), Some("1.18.4")),
+        (plan_with(mix()), None),
     ];
     versions(&fixture, "sales", "admin", of).await;
     let said = get(&fixture, &fixture.admin, "/api/v1/spaces/sales/versions").await;
     let said = said.json();
     // Newest first.
-    let item = |number: usize| &said["items"][4 - number];
+    let item = |number: usize| &said["items"][7 - number];
     assert!(item(1).get("program").is_none(), "{said}");
     assert_eq!(item(1)["interpreter_version"], "3.13.1");
     assert_eq!(
@@ -3273,6 +3281,15 @@ async fn a_version_says_built_or_uploaded() {
     // There is none, and no empty text stands for it.
     assert!(item(3)["interpreter_version"].is_null(), "{said}");
     assert!(item(4).get("program").is_none(), "{said}");
+    let elixir = |elixir: Option<&str>, otp: Option<&str>| serde_json::json!({"kind": "elixir", "elixir": elixir, "otp": otp});
+    assert_eq!(item(5)["program"], elixir(Some("1.18.4"), Some("27.3.4")));
+    // For a client that knows no such program.
+    assert_eq!(
+        item(5)["interpreter_version"],
+        "1.18.4 (Erlang/OTP 27.3.4)"
+    );
+    assert_eq!(item(6)["program"], elixir(Some("1.18.4"), None));
+    assert_eq!(item(7)["program"], elixir(None, None));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

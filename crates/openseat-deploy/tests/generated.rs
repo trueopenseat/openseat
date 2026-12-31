@@ -145,6 +145,19 @@ async fn ready(hub: &Hub, space: &Space, old: Option<&InstanceId>) -> InstanceId
     hub.instances(space.id, InstanceState::Ready)[0].clone()
 }
 
+/// What `versions` shows of the toolchain; nothing else keeps the version of
+/// Erlang/OTP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_version_keeps_the_versions_of_elixir_and_erlang() {
+    let hub = hub().await;
+    let space = deployed(&hub, "hello").await;
+    let versions = hub.store.list_versions(space.id).await.unwrap();
+    assert_eq!(
+        versions[0].interpreter_version.as_deref(),
+        Some("1.18.4 (Erlang/OTP 27)")
+    );
+}
+
 /// The variable of the one ready instance.
 async fn given(hub: &Hub, space: &Space) -> Option<String> {
     let instance = ready(hub, space, None).await;

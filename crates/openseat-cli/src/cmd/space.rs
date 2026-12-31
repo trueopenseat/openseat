@@ -3,6 +3,7 @@
 
 use super::schedule::{changed_line, schedule_if_any};
 use super::{Ctx, parse_word, prompt_secret, space_name, wait_change};
+use crate::answers::{self, Version};
 use crate::bundle::human_size;
 use crate::client::{Auth, Client, Payload};
 use crate::output::{self, Failure, Result, opt, table, word};
@@ -13,14 +14,14 @@ use openseat_types::api::logs::{
     EventsQuery, LogLine, LogLines, LogsQuery, SpaceEvent, events_path, logs_path,
 };
 use openseat_types::api::secrets::{
-    DeleteSecretQuery, PutSecret, SecretBatch, SecretSummary, secret_path, secrets_path,
+    DeleteSecretQuery, PutSecret, SecretBatch, SecretList, secret_path, secrets_path,
 };
 use openseat_types::api::spaces::{
     self, Space, SpaceKind, SpaceListQuery, SpaceState, SpaceSummary, SpaceUpdated, StateDetail,
     UpdateSpace, space_path,
 };
 use openseat_types::api::versions::{
-    ActivateVersion, Program, Version, activate_path, versions_path,
+    ActivateVersion, Program, activate_path, versions_path,
 };
 use openseat_types::api::{Method, Page, PageQuery, PrincipalKind, SseFrame, Timestamp};
 use openseat_types::error::ErrorCode;
@@ -330,6 +331,17 @@ pub(super) fn program_text(program: &Program) -> String {
             let start: String = sha256.chars().take(12).collect();
             format!("uploaded, sha256 {start}…, {}", human_size(*size))
         }
+        Program::Elixir { elixir: None, .. } => {
+            "built, Elixir of a version that is not known".to_owned()
+        }
+        Program::Elixir {
+            elixir: Some(elixir),
+            otp: None,
+        } => format!("built, Elixir {elixir}"),
+        Program::Elixir {
+            elixir: Some(elixir),
+            otp: Some(otp),
+        } => format!("built, Elixir {elixir}, Erlang/OTP {otp}"),
         Program::Unknown => "of a kind that this `openseat` does not know".to_owned(),
     };
     output::clean(&text)
@@ -349,7 +361,7 @@ fn newest_warnings(client: &Client, name: &SpaceName) -> Vec<String> {
         .to_query()
     );
     client
-        .get::<Page<openseat_types::api::deployments::Deployment>>(&path)
+        .get::<Page<answers::Deployment>>(&path)
         .ok()
         .and_then(|page| page.items.into_iter().next())
         .map(|deployment| deployment.warnings)
@@ -644,7 +656,7 @@ pub fn versions(ctx: &Ctx, args: SpaceArg) -> Result<()> {
                         .as_ref()
                         .map(|s| crate::output::clean(&s.commit))
                         .unwrap_or_default(),
-                    v.trigger.as_str().to_owned(),
+                    output::clean(&v.trigger),
                     backend,
                 ];
                 if programs {
@@ -1143,24 +1155,42 @@ pub fn secrets(ctx: &Ctx, args: SecretsArgs) -> Result<()> {
     match args.command {
         SecretsCommand::List(space) => {
             let name = space.name()?;
-            let page: Page<SecretSummary> = ctx.client()?.list_all(|after| {
-                format!(
-                    "{}{}",
-                    secrets_path(&name),
-                    PageQuery {
-                        limit: Some(200),
-                        after
-                    }
-                    .to_query()
-                )
-            })?;
-            ctx.out.emit(&page, || {
-                let rows: Vec<_> = page
+            let mut list = SecretList {
+                items: Vec::new(),
+                next: None,
+                provided_by_hub: Vec::new(),
+            };
+            ctx.client()?.each_page(
+                |after| {
+                    format!(
+                        "{}{}",
+                        secrets_path(&name),
+                        PageQuery {
+                            limit: Some(200),
+                            after
+                        }
+                        .to_query()
+                    )
+                },
+                |page: SecretList| {
+                    list.items.extend(page.items);
+                    // The same on every page.
+                    list.provided_by_hub = page.provided_by_hub;
+                    page.next
+                },
+            )?;
+            ctx.out.emit(&list, || {
+                let rows: Vec<_> = list
                     .items
                     .iter()
                     .map(|s| vec![s.name.clone(), s.updated_at.to_string()])
                     .collect();
                 table(&["NAME", "UPDATED"], &rows);
+                // No row of the table: it is no secret that can be set anew
+                // or removed.
+                for name in &list.provided_by_hub {
+                    println!("`{}` is provided by the Hub", output::clean(name));
+                }
             });
             Ok(())
         }

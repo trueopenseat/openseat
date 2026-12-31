@@ -37,6 +37,16 @@ pub enum Program {
         /// when it is not known.
         toolchain: Option<String>,
     },
+    /// The Hub built it with Mix, as a release that holds Erlang. An older
+    /// program reads it as [`Program::Unknown`].
+    Elixir {
+        /// The version of Elixir, for example `1.18.4`; `null` when it is
+        /// not known.
+        elixir: Option<String>,
+        /// The version of Erlang/OTP, for example `27.3.4`; `null` when it
+        /// is not known.
+        otp: Option<String>,
+    },
     /// The publisher uploaded it: the Hub did not build it, and says what
     /// it read from the file.
     Uploaded {
@@ -66,7 +76,9 @@ pub struct Version {
     pub bundle_id: BundleId,
     /// Whether this is the version the space serves.
     pub active: bool,
-    /// The interpreter it runs with, for example `3.12.4`.
+    /// The interpreter it runs with, for example `3.12.4`, or the toolchain
+    /// its program was built with. For Elixir it names both versions, as
+    /// `1.18.4 (Erlang/OTP 27.3.4)`; [`Program::Elixir`] has each by itself.
     pub interpreter_version: Option<String>,
     /// The repository, ref and commit of a version deployed from a source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,6 +214,13 @@ mod tests {
                 "kind": "uploaded", "sha256": "ab".repeat(32), "size": 4_194_304,
                 "arch": "x86_64", "linking": "dynamic", "glibc": "2.34"
             })),
+        );
+        round_trip(
+            &version(Some(Program::Elixir {
+                elixir: Some("1.18.4".into()),
+                otp: None,
+            })),
+            with(json!({"kind": "elixir", "elixir": "1.18.4", "otp": null})),
         );
         // A static program needs no glibc, and says so.
         round_trip(

@@ -2,13 +2,15 @@
 //! document, follow it, and look at the runs and outputs of a space.
 
 use super::{Ctx, space_name};
+use crate::answers::{Run, RunEnd, RunEvent, state_word, trigger_text};
 use crate::client::Client;
-use crate::output::{self, Failure, Result, opt, table, word};
+use crate::output::{self, Failure, Result, opt, table};
 use openseat_types::api::deployments::DeploymentLogQuery;
 use openseat_types::api::runs::{
-    CreateRun, Output, OutputsQuery, Run, RunLogEvent, RunResultEvent, RunState, cancel_path,
-    cli_exit_code, log_path, outputs_path, run_path, runs_path,
+    CreateRun, Output, OutputsQuery, RunState, cancel_path, cli_exit_code, log_path, outputs_path,
+    run_path, runs_path,
 };
+use openseat_types::api::roles::Answered;
 use openseat_types::api::{Method, Page, PageQuery};
 use openseat_types::id::{RunId, SpaceName};
 use serde_json::{Map, Value as Json};
@@ -118,14 +120,16 @@ pub enum RunsCommand {
 
 /// How a run that is over ended, as a failure of the command when it did
 /// not succeed. The command's exit code is the run's.
-fn ended(run_id: RunId, result: &RunResultEvent) -> Result<()> {
-    if result.state == RunState::Succeeded {
+fn ended(run_id: RunId, result: &RunEnd) -> Result<()> {
+    if result.state == Answered::Known(RunState::Succeeded) {
         return Ok(());
     }
-    let code = cli_exit_code(result.state, result.exit_code);
-    let mut message = format!("run {run_id} {}", state_text(result.state));
-    if let Some(reason) = result.reason {
-        message.push_str(&format!(" ({reason})"));
+    // An end of a later release is no success this program knows.
+    let state = result.state.known().unwrap_or(RunState::Failed);
+    let code = cli_exit_code(state, result.exit_code);
+    let mut message = format!("run {run_id} {}", state_text(&result.state));
+    if let Some(reason) = &result.reason {
+        message.push_str(&format!(" ({})", output::clean(reason)));
     }
     if let Some(text) = &result.message {
         message.push_str(&format!(": {}", output::clean(text)));
@@ -137,8 +141,11 @@ fn ended(run_id: RunId, result: &RunResultEvent) -> Result<()> {
     })
 }
 
-fn state_text(state: RunState) -> &'static str {
-    match state {
+fn state_text(state: &Answered<RunState>) -> String {
+    let Answered::Known(known) = state else {
+        return format!("ended as `{}`", state_word(state));
+    };
+    match known {
         RunState::Queued => "is queued",
         RunState::Running => "is running",
         RunState::Succeeded => "succeeded",
@@ -147,12 +154,13 @@ fn state_text(state: RunState) -> &'static str {
         RunState::Cancelled => "was cancelled",
         RunState::Lost => "was lost",
     }
+    .to_owned()
 }
 
-fn result_of(run: &Run) -> RunResultEvent {
-    RunResultEvent {
-        state: run.state,
-        reason: run.reason,
+fn result_of(run: &Run) -> RunEnd {
+    RunEnd {
+        state: run.state.clone(),
+        reason: run.reason.clone(),
         exit_code: run.exit_code,
         message: run.message.clone(),
     }
@@ -161,7 +169,7 @@ fn result_of(run: &Run) -> RunResultEvent {
 /// Follows a run's log to its `result` event, printing each line once.
 /// The server resumes after the id of the last line it sent, so a broken
 /// connection loses nothing and repeats nothing.
-fn follow_log(client: &Client, id: RunId, json: bool) -> Result<RunResultEvent> {
+fn follow_log(client: &Client, id: RunId, json: bool) -> Result<RunEnd> {
     let path = format!(
         "{}{}",
         log_path(id),
@@ -174,20 +182,20 @@ fn follow_log(client: &Client, id: RunId, json: bool) -> Result<RunResultEvent> 
             Ok(mut stream) => {
                 failed_connects = 0;
                 while let Ok(Some(frame)) = stream.next_frame() {
-                    let Ok(Some(event)) = RunLogEvent::from_frame(&frame) else {
+                    let Some(event) = RunEvent::from_frame(&frame) else {
                         // An event type of a later release: skipped.
                         continue;
                     };
                     match event {
-                        RunLogEvent::Result(result) => return Ok(result),
-                        RunLogEvent::Line(line) => {
+                        RunEvent::Result(result) => return Ok(result),
+                        RunEvent::Line { text, sent } => {
                             if frame.id.is_some() {
                                 last_id = frame.id.clone();
                             }
                             if json {
-                                println!("{}", serde_json::to_string(&line).unwrap_or_default());
+                                println!("{}", sent);
                             } else {
-                                println!("{}", output::clean(&line.text));
+                                println!("{}", output::clean(&text));
                             }
                         }
                     }
@@ -318,7 +326,7 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> Result<()> {
             println!(
                 "Run {} of {of} is {}. Follow it with `openseat runs log {} --follow`.",
                 run.id,
-                word(&run.state),
+                state_word(&run.state),
                 run.id
             );
         });
@@ -336,7 +344,7 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> Result<()> {
     loop {
         std::thread::sleep(WAIT_POLL);
         match client.get::<Run>(&run_path(run.id)) {
-            Ok(now) if now.state.is_terminal() => {
+            Ok(now) if now.is_over() => {
                 return finish(ctx, &client, now.id, &result_of(&now));
             }
             Ok(_) => failed = 0,
@@ -355,7 +363,7 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> Result<()> {
 
 /// Reports a run that has ended: its record with `--json`, a sentence
 /// otherwise, and the run's exit code as the command's.
-fn finish(ctx: &Ctx, client: &Client, id: RunId, result: &RunResultEvent) -> Result<()> {
+fn finish(ctx: &Ctx, client: &Client, id: RunId, result: &RunEnd) -> Result<()> {
     let record = client.get::<Run>(&run_path(id)).ok();
     if ctx.out.json
         && let Some(record) = &record
@@ -379,9 +387,9 @@ fn finish(ctx: &Ctx, client: &Client, id: RunId, result: &RunResultEvent) -> Res
 fn print_run(run: &Run) {
     println!("run:       {}", run.id);
     println!("space:     {}", run.space);
-    println!("state:     {}", word(&run.state));
+    println!("state:     {}", state_word(&run.state));
     println!("version:   {}", opt(run.version.as_ref()));
-    println!("trigger:   {}", word(&run.trigger));
+    println!("trigger:   {}", trigger_text(&run.trigger));
     if let Some(variant) = &run.variant {
         println!("variant:   {}", output::clean(variant));
     }
@@ -409,8 +417,8 @@ fn print_run(run: &Run) {
         }
     }
     println!("exit code: {}", opt(run.exit_code.as_ref()));
-    if let Some(reason) = run.reason {
-        println!("reason:    {reason}");
+    if let Some(reason) = &run.reason {
+        println!("reason:    {}", output::clean(reason));
     }
     if let Some(message) = &run.message {
         println!("message:   {}", output::clean(message));
@@ -450,13 +458,13 @@ fn list(ctx: &Ctx, name: &SpaceName, limit: Option<u32>) -> Result<()> {
             .map(|run| {
                 vec![
                     run.id.to_string(),
-                    word(&run.state),
+                    state_word(&run.state),
                     opt(run.version.as_ref()),
-                    word(&run.trigger),
+                    trigger_text(&run.trigger),
                     variant_shown(run.variant.as_deref()),
                     run.attempt.to_string(),
                     opt(run.exit_code.as_ref()),
-                    run.reason.map(|r| r.to_string()).unwrap_or_default(),
+                    run.reason.clone().unwrap_or_default(),
                     run.created_at.to_string(),
                 ]
             })
@@ -540,14 +548,28 @@ pub fn runs(ctx: &Ctx, args: RunsArgs) -> Result<()> {
         RunsCommand::Cancel { id } => {
             let client = ctx.client()?;
             let run: Run = client.call_empty(Method::Post, &cancel_path(id))?;
-            ctx.out.emit(&run, || match run.state {
-                RunState::Cancelled => println!("Run {id} is cancelled."),
-                RunState::Running => {
-                    println!(
+            ctx.out.emit(&run, || {
+                match run.state {
+                    Answered::Known(RunState::Cancelled) => println!("Run {id} is cancelled."),
+                    Answered::Known(RunState::Running) => println!(
                         "Run {id} is being stopped; it is `cancelled` when its processes are gone."
+                    ),
+                    Answered::Known(_) => {
+                        println!("Run {id} had ended already: it {}.", state_text(&run.state));
+                        return;
+                    }
+                    Answered::Unknown(_) => {
+                        println!("Run {id} is now `{}`.", state_word(&run.state));
+                    }
+                }
+                // One that never began changed nothing.
+                if run.is_migration() && run.started_at.is_some() {
+                    println!(
+                        "It is the migration of a deployment, which does not go on without it. A \
+                         part of the changes may already be in the database, and the Hub does not \
+                         undo them."
                     );
                 }
-                state => println!("Run {id} had ended already: it {}.", state_text(state)),
             });
             Ok(())
         }
@@ -560,11 +582,11 @@ pub fn runs(ctx: &Ctx, args: RunsArgs) -> Result<()> {
             }
             let mut stream = client.stream(&log_path(id), None)?;
             while let Ok(Some(frame)) = stream.next_frame() {
-                if let Ok(Some(RunLogEvent::Line(line))) = RunLogEvent::from_frame(&frame) {
+                if let Some(RunEvent::Line { text, sent }) = RunEvent::from_frame(&frame) {
                     if ctx.out.json {
-                        println!("{}", serde_json::to_string(&line).unwrap_or_default());
+                        println!("{}", sent);
                     } else {
-                        println!("{}", output::clean(&line.text));
+                        println!("{}", output::clean(&text));
                     }
                 }
             }

@@ -34,8 +34,8 @@ function valueText(value: unknown): string {
 }
 
 // The runs of a deployment, its migration too, and of a rollback are steps of
-// it: to end one is to make the deployment fail, which the dashboard's token
-// may not do (it may cancel a deployment on its own screen).
+// it: none is cancelled by itself. A deployment is cancelled as a whole, on its
+// own screen.
 function mayCancel(run: RunRow): boolean {
   return (run.state === "queued" || run.state === "running") && run.trigger !== "deploy" && run.trigger !== "rollback" && run.trigger !== "migrate";
 }
@@ -69,7 +69,7 @@ async function runsTab(mine: number, body: HTMLElement, space: SpaceRow, name: s
             rows.map((r) => [
               when(r.created_at),
               stateMark(r.state),
-              words(r.trigger),
+              stepWords(r.trigger),
               r.version === null ? "" : String(r.version),
               r.requested_by === null ? "" : bdi(r.requested_by),
               r.variant ? bdi(r.variant) : "",
@@ -217,7 +217,7 @@ async function runTab(mine: number, body: HTMLElement, space: SpaceRow, name: st
   const back = link(route("spaces", name, "runs"), "All runs");
   const facts = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
   const message = h("p", { "aria-live": "polite" });
-  const result = h("p", { "aria-live": "polite" }, "Following the log.");
+  const result = h("div", { class: "result", "aria-live": "polite" }, "Following the log.");
   const log = h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": "Run log" });
   mount(body, back, h("h2", null, "Run"), facts, message, h("h3", null, "Log"), result, log);
   const draw = (run: RunRow): void => {
@@ -225,7 +225,7 @@ async function runTab(mine: number, body: HTMLElement, space: SpaceRow, name: st
       h("dt", null, "State"),
       h("dd", null, stateMark(run.state)),
       h("dt", null, "How"),
-      h("dd", null, words(run.trigger) + (run.attempt > 1 ? ", attempt " + String(run.attempt) : "")),
+      h("dd", null, stepWords(run.trigger) + (run.attempt > 1 ? ", attempt " + String(run.attempt) : "")),
       h("dt", null, "Version"),
       h("dd", null, run.version === null ? "None yet" : String(run.version)),
       h("dt", null, "Asked by"),
@@ -246,9 +246,10 @@ async function runTab(mine: number, body: HTMLElement, space: SpaceRow, name: st
       rows.push(h("dt", null, "Exit code"), h("dd", null, String(run.exit_code)));
     }
     if (run.reason) {
+      const { line, whole } = messageParts(run.message ?? "");
       rows.push(
         h("dt", null, "Why it did not succeed"),
-        h("dd", null, bdi(run.reason), run.message ? " " : null, run.message ? bdi(run.message) : null),
+        h("dd", null, bdi(run.reason), line === "" ? null : " ", line === "" ? null : h("bdi", null, line), whole),
       );
     }
     const params = run.params ? Object.keys(run.params).sort() : [];
@@ -287,7 +288,9 @@ async function runTab(mine: number, body: HTMLElement, space: SpaceRow, name: st
               },
             }),
           )
-        : null,
+        : (run.trigger === "migrate" || run.trigger === "deploy") && (run.state === "queued" || run.state === "running")
+          ? h("p", null, "It is a step of a deployment and ends with it. ", link(route("spaces", name, "deployments"), "See the deployments"), ".")
+          : null,
     );
   };
   const read = async (): Promise<void> => {
@@ -320,8 +323,7 @@ async function runTab(mine: number, body: HTMLElement, space: SpaceRow, name: st
       if (frame.event === "line" && typeof data.text === "string") {
         lines.push((data.stream === undefined ? "" : words(data.stream) + " ") + lineText(data.text));
       } else if (frame.event === "result") {
-        const why = data.message ? " " + visible(cut(data.message, 400)) : "";
-        mount(result, "Ended: " + words(data.state ?? "") + "." + why);
+        mount(result, ...endParts(data.state ?? "", { message: data.message ?? "" }));
         void read();
       }
     });
