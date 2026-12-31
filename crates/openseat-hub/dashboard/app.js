@@ -335,6 +335,9 @@ const STATE_OF_PHASE = new Map([
 function stateWords(state) {
     return state === "migrating" ? "migrating the database" : words(state);
 }
+function tooLateWords(state) {
+    return "It is too late to cancel it: it is " + stateWords(state) + ".";
+}
 function stepWords(name) {
     return name === "migrate" ? "database migration" : words(name);
 }
@@ -947,12 +950,13 @@ function messageParts(message) {
     const text = message.replace(/\r\n/g, "\n").trimEnd();
     const first = text.split("\n", 1)[0] ?? "";
     const line = visible(cut(first, SHORT_MESSAGE));
-    if (cut(text, SHORT_MESSAGE) === text && first === text) {
+    const short = cut(text, SHORT_MESSAGE) === text;
+    if (short && first === text) {
         return { line, whole: null };
     }
     const shown = cut(text, WHOLE_MESSAGE);
     const lines = shown.split("\n").map(visible).join("\n");
-    const whole = h("details", { class: "message", open: cut(text, SHORT_MESSAGE) === text }, h("summary", null, "The whole message"), h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": "The whole message" }, lines), shown === text ? null : h("p", null, "The message is longer: only its beginning is shown."));
+    const whole = h("details", { class: "message", open: short }, h("summary", null, "The whole message"), h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": "The whole message" }, lines), shown === text ? null : h("p", null, "The message is longer: only its beginning is shown."));
     return { line, whole };
 }
 function failureParts(e) {
@@ -1482,6 +1486,9 @@ async function deploymentsTab(mine, body, space, name) {
         }
     }
 }
+function isOver(row) {
+    return row.finished_at !== null || ENDED.includes(row.state);
+}
 function endParts(state, error) {
     const { line, whole } = messageParts(error?.message ?? "");
     return ["Ended: " + stateWords(state) + "." + (line === "" ? "" : " " + line), whole];
@@ -1489,7 +1496,7 @@ function endParts(state, error) {
 function canceller(mine, id, ended) {
     const path = "/api/v1/deployments/" + encodeURIComponent(id);
     const place = h("div", null);
-    const said = h("p", { "aria-live": "polite" });
+    const said = h("div", { "aria-live": "polite" });
     const question = h("p", { "aria-live": "polite" });
     let at = { state: "", migrated: false };
     let step = "none";
@@ -1520,7 +1527,7 @@ function canceller(mine, id, ended) {
         mount(said, "Asking the Hub to cancel it.");
         focusNode(said);
         const over = (row) => {
-            if (row.finished_at === null && !ENDED.includes(row.state)) {
+            if (!isOver(row)) {
                 return false;
             }
             mount(said);
@@ -1534,7 +1541,7 @@ function canceller(mine, id, ended) {
             }
             mount(said, CANCELLABLE.includes(row.state)
                 ? "Cancel asked. The step that goes on is stopped, and the deployment then ends as cancelled."
-                : "It is too late to cancel it: it is " + stateWords(row.state) + ".");
+                : tooLateWords(row.state));
         }
         catch (e) {
             const row = await call(path).catch(() => null);
@@ -1572,7 +1579,7 @@ function canceller(mine, id, ended) {
             }
             else if (step === "ask") {
                 step = "none";
-                close("It is too late to cancel it: it is " + stateWords(state) + ".");
+                close(tooLateWords(state));
             }
             else if (step !== "asked" && (step === "offer") !== CANCELLABLE.includes(state)) {
                 const held = place.contains(document.activeElement);
@@ -1583,9 +1590,9 @@ function canceller(mine, id, ended) {
             }
         },
         over() {
-            const said = step === "ask" || place.contains(document.activeElement);
+            const held = step === "ask" || place.contains(document.activeElement);
             step = "asked";
-            close(said ? "It has ended: there is nothing to cancel." : "");
+            close(held ? "It has ended: there is nothing to cancel." : "");
         },
     };
 }
@@ -1615,7 +1622,7 @@ async function deploymentTab(mine, body, space, name, id) {
     }
     const offers = row !== null && can(space, "space.deploy");
     if (row !== null) {
-        over = row.finished_at !== null || ENDED.includes(row.state);
+        over = isOver(row);
         mount(state, stateMark(row.state));
         if (offers && !over) {
             cancel.now(row.state, false);

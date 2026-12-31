@@ -110,6 +110,10 @@ function stateWords(state: string): string {
   return state === "migrating" ? "migrating the database" : words(state);
 }
 
+function tooLateWords(state: string): string {
+  return "It is too late to cancel it: it is " + stateWords(state) + ".";
+}
+
 // A phase of a deployment, and what started a run, in words: the Hub's own
 // but for a migration.
 function stepWords(name: string): string {
