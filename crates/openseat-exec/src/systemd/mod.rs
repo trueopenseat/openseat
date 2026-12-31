@@ -3170,6 +3170,7 @@ mod tests {
             disk_limit: None,
             watch: None,
             rust: None,
+            elixir: None,
         }
     }
 

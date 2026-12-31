@@ -54,6 +54,7 @@ pub fn job(inputs: &BuildInputs<'_>) -> Result<BuildJob> {
         disk_limit: None,
         watch: None,
         rust: None,
+        elixir: None,
         build_id: inputs.spec.build_id,
         kind: inputs.spec.kind,
         environment_key: inputs.spec.key.clone(),
