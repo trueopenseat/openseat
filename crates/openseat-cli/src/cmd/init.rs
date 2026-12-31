@@ -684,7 +684,7 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
     };
 
     let socket = bundle::is_elixir_type(&content_type)
-        .then(|| mix::advice(&tree))
+        .then(|| mix::advice(dir, &tree))
         .flatten();
 
     let mut summary = serde_json::json!({
@@ -695,6 +695,8 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
     });
     if let Some(advice) = &socket {
         summary["socket_lines"] = advice.lines.as_str().into();
+        let note = format!("{}\n{}", advice.before, advice.after);
+        summary["socket_note"] = note.trim_end().into();
     }
     ctx.out.emit(&summary, || {
         for note in &foreign.notes {

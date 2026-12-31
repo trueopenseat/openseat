@@ -449,10 +449,13 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
             .unwrap_or_default();
         eprintln!("Left out target/{except}: Cargo builds there.");
     }
-    if !tree.mix_made.is_empty() {
+    if let Some((last, others)) = tree.mix_made.split_last() {
+        let others = match others {
+            [] => String::new(),
+            others => format!("{} and ", others.join(", ")),
+        };
         eprintln!(
-            "Left out {}/ at the top: the Hub makes them for an Elixir build.",
-            tree.mix_made.join("/ and ")
+            "Left out {others}{last}: the Hub's build of an Elixir project uses none of these."
         );
     }
     for path in &tree.secrets {

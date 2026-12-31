@@ -28,9 +28,14 @@ const CARGO_MANIFEST: &str = "Cargo.toml";
 const CARGO_LOCK: &str = "Cargo.lock";
 const CARGO_TARGET: &str = "target";
 
-/// The directories at the top of an Elixir project that Mix fills. The Hub
-/// makes both itself and copies neither from a bundle (elixir-apps §5).
-const MIX_MADE: &[&str] = &["_build", "deps"];
+/// The directories at the top of an Elixir project that are never sent: the
+/// two that Mix fills, which the Hub makes itself and copies from no bundle
+/// (elixir-apps §5), and what the editors' language server keeps.
+const MIX_MADE: &[&str] = &["_build", "deps", ".elixir_ls"];
+
+/// What Erlang leaves when it crashes, anywhere in an Elixir project. It
+/// holds the memory of the program, secrets included, and is never sent.
+const ERLANG_DUMP: &str = "erl_crash.dump";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -66,9 +71,9 @@ pub struct Tree {
     /// Whether the project is a Rust project with a `Cargo.toml` and has a directory `target/` at the
     /// top, which is then left out, but for the program the project names.
     pub cargo_target: bool,
-    /// The directories at the top that were left out because the space is an
-    /// Elixir application and the Hub makes them itself.
-    pub mix_made: Vec<&'static str>,
+    /// What was left out because the space is an Elixir application, by its
+    /// name: directories at the top with a `/`, and [`ERLANG_DUMP`].
+    pub mix_made: Vec<String>,
 }
 
 impl Tree {
@@ -158,8 +163,8 @@ impl<'a> RustProject<'a> {
     }
 }
 
-/// Whether a space of this type is an Elixir application, whose `deps/` and
-/// `_build/` at the top are left out.
+/// Whether a space of this type is an Elixir application. Only for these are
+/// [`MIX_MADE`] and [`ERLANG_DUMP`] left out.
 pub fn is_elixir_type(content_type: &str) -> bool {
     content_type == "elixir"
 }
@@ -168,7 +173,7 @@ pub fn is_elixir_type(content_type: &str) -> bool {
 /// [`walk`], with the rules of its type.
 pub fn walk_project(root: &Path, file: &ProjectFile) -> Result<Tree> {
     if is_elixir_type(&file.space.content_type) {
-        walk_leaving(root, None, MIX_MADE)
+        walk_leaving(root, None, MIX_MADE, Some(ERLANG_DUMP))
     } else {
         walk_with(root, RustProject::of(file))
     }
@@ -179,14 +184,16 @@ pub fn walk_project(root: &Path, file: &ProjectFile) -> Result<Tree> {
 /// project names is sent whatever its size and whatever an ignore rule says.
 /// The server judges its size by `rust.binary_max_size`.
 fn walk_with(root: &Path, rust: Option<RustProject<'_>>) -> Result<Tree> {
-    walk_leaving(root, rust, &[])
+    walk_leaving(root, rust, &[], None)
 }
 
-/// As [`walk_with`], without these directories at the top.
+/// As [`walk_with`], without the directories `made` at the top and without
+/// files of the name `dump`.
 fn walk_leaving(
     root: &Path,
     rust: Option<RustProject<'_>>,
     made: &'static [&'static str],
+    dump: Option<&str>,
 ) -> Result<Tree> {
     let fail = |what: String| Failure::usage(format!("cannot read the project directory: {what}"));
     let root = root
@@ -238,8 +245,8 @@ fn walk_leaving(
         cargo_target: is_cargo && root.join(CARGO_TARGET).is_dir(),
         mix_made: made
             .iter()
-            .copied()
             .filter(|name| root.join(name).is_dir())
+            .map(|name| format!("{name}/"))
             .collect(),
         ..Tree::default()
     };
@@ -259,6 +266,12 @@ fn walk_leaving(
             .map_err(|e| fail(format!("{}: {e}", path.display())))?;
         let name = entry.file_name().to_string_lossy();
         if meta.is_dir() {
+            continue;
+        }
+        if let Some(dump) = dump.filter(|dump| name == *dump) {
+            if !tree.mix_made.iter().any(|made| made == dump) {
+                tree.mix_made.push(dump.to_owned());
+            }
             continue;
         }
         if looks_secret(&name) {

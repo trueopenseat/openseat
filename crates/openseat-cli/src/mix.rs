@@ -3,11 +3,13 @@
 //! files are read as text and never changed; `mix.exs` and the others are
 //! programs, and nothing here runs or evaluates them.
 
-use crate::bundle::{Kind, Tree};
+use crate::bundle::{IGNORE_FILE, Kind, Tree};
 use openseat_types::plan::{ELIXIR_SOCKET_LINES, MIX_LOCKFILE};
+use std::path::Path;
 
 const CONFIG: &str = "config/config.exs";
 const RUNTIME: &str = "config/runtime.exs";
+const RELEASES: &str = "config/releases.exs";
 
 /// A larger file is not read.
 const MAX_FILE: u64 = 1024 * 1024;
@@ -33,32 +35,66 @@ pub struct Advice {
     pub after: String,
 }
 
-/// What to tell a project of the type `elixir`. `None` when it names
-/// `OPENSEAT_SOCKET` already.
-pub fn advice(tree: &Tree) -> Option<Advice> {
-    let runtime = code(tree, RUNTIME);
-    let names_socket = |text: &str| text.contains("OPENSEAT_SOCKET");
-    if runtime.as_deref().is_some_and(names_socket)
-        || tree
-            .entries
-            .iter()
-            .filter(|e| is_own_module(&e.rel))
-            .any(|e| code(tree, &e.rel).as_deref().is_some_and(names_socket))
-    {
-        return None;
-    }
-    // Without a lockfile that can be read, Phoenix is the usual case.
-    let lock = code(tree, MIX_LOCKFILE);
-    match lock {
-        Some(lock) if !has_entry(&lock, "phoenix") => Some(for_plug(&lock)),
-        _ => Some(for_phoenix(tree, runtime.as_deref())),
+/// The file with the settings a release reads at each start.
+enum Settings {
+    /// This file of the bundle.
+    Sent(&'static str),
+    /// `config/runtime.exs` is there, and an ignore rule leaves it out.
+    LeftOut,
+    Missing,
+}
+
+impl Settings {
+    /// As Mix chooses: `config/releases.exs`, the older name, counts only
+    /// while there is no `config/runtime.exs`.
+    fn of(dir: &Path, tree: &Tree) -> Settings {
+        if let Some(sent) = [RUNTIME, RELEASES].into_iter().find(|name| tree.has(name)) {
+            Settings::Sent(sent)
+        } else if dir.join(RUNTIME).is_file() {
+            Settings::LeftOut
+        } else {
+            Settings::Missing
+        }
     }
 }
 
-fn for_phoenix(tree: &Tree, runtime: Option<&str>) -> Advice {
+/// What to tell a project of the type `elixir`. `None` when its settings read
+/// `OPENSEAT_SOCKET` already.
+pub fn advice(dir: &Path, tree: &Tree) -> Option<Advice> {
+    let settings = Settings::of(dir, tree);
+    let text = match &settings {
+        Settings::Sent(name) => code(tree, name),
+        Settings::LeftOut => text_of(&dir.join(RUNTIME)),
+        Settings::Missing => None,
+    };
+    let names_socket = |text: &str| text.contains("\"OPENSEAT_SOCKET\"");
+    if matches!(settings, Settings::Sent(_)) && text.as_deref().is_some_and(names_socket) {
+        return None;
+    }
+    let in_a_module = tree
+        .entries
+        .iter()
+        .filter(|e| is_own_module(&e.rel))
+        .any(|e| code(tree, &e.rel).as_deref().is_some_and(names_socket));
+    // Without a lockfile that can be read, Phoenix is the usual case.
+    let lock = code(tree, MIX_LOCKFILE);
+    let mut advice = match lock {
+        Some(lock) if !has_entry(&lock, "phoenix") => for_plug(&lock),
+        _ => for_phoenix(tree, &settings, text.as_deref()),
+    };
+    if in_a_module {
+        advice.before = format!(
+            "A module of the project names `OPENSEAT_SOCKET`. If it already listens there, change nothing.\n{}",
+            advice.before
+        );
+    }
+    Some(advice)
+}
+
+fn for_phoenix(tree: &Tree, settings: &Settings, text: Option<&str>) -> Advice {
     let mut lines = ELIXIR_SOCKET_LINES.to_owned();
     // Phoenix writes this for a project, but not for an umbrella project.
-    let address = !runtime.is_some_and(|text| text.contains("PHX_HOST"));
+    let address = !text.is_some_and(|text| text.contains("\"PHX_HOST\""));
     if address {
         lines = lines.replace(
             "    server: true\n",
@@ -83,16 +119,18 @@ fn for_phoenix(tree: &Tree, runtime: Option<&str>) -> Advice {
             "LiveView needs the line with `url`: without it, it refuses the visitors' WebSocket.\n",
         );
     }
-    let before = if tree.has(RUNTIME) {
-        format!(
-            "The application has to listen on the socket the Hub names. Add these lines at the end of {RUNTIME}:"
-        )
-    } else {
-        format!(
-            "The application has to listen on the socket the Hub names. There is no {RUNTIME} in the bundle: \
-             make one that begins with `import Config`, and add these lines:"
-        )
+    let place = match settings {
+        Settings::Sent(name) => format!("Add these lines at the end of {name}:"),
+        Settings::LeftOut => format!(
+            "{RUNTIME} is left out by an ignore rule, and the application would start without its settings: \
+             remove the rule from .gitignore or {IGNORE_FILE}. If the file does not have these lines yet, \
+             add them at its end:"
+        ),
+        Settings::Missing => format!(
+            "There is no {RUNTIME}: make one that begins with `import Config`, and add these lines:"
+        ),
     };
+    let before = format!("The application has to listen on the socket the Hub names. {place}");
     Advice {
         before,
         lines,
@@ -128,20 +166,28 @@ listen =
 }
 
 /// Whether a file is a module of the project itself, and not of a package or
-/// of what Mix made. Of the `.exs` files only `config/runtime.exs` is read
-/// where the application runs.
+/// of what Mix made.
 fn is_own_module(rel: &str) -> bool {
     rel.ends_with(".ex") && !rel.starts_with("deps/") && !rel.starts_with("_build/")
 }
 
-/// The text of a file of the bundle without the lines that are comments.
-/// `None` when it is not there, is a link, is large or is no text.
+/// [`text_of`] a file of the bundle, if it is there and no link.
 fn code(tree: &Tree, rel: &str) -> Option<String> {
     let entry = tree.entries.iter().find(|e| e.rel == rel)?;
-    if !matches!(entry.kind, Kind::File { size } if size <= MAX_FILE) {
+    match entry.kind {
+        Kind::File { .. } => text_of(&entry.path),
+        Kind::Link { .. } => None,
+    }
+}
+
+/// The text of a file without the lines that are comments. `None` when it is
+/// a link, is large or is no text.
+fn text_of(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_FILE {
         return None;
     }
-    let text = std::fs::read_to_string(&entry.path).ok()?;
+    let text = std::fs::read_to_string(path).ok()?;
     let lines = text.lines().filter(|l| !l.trim_start().starts_with('#'));
     Some(lines.collect::<Vec<_>>().join("\n"))
 }
@@ -209,7 +255,7 @@ fn endpoint_of(statement: &str) -> Option<(&str, &str)> {
         && module
             .split('.')
             .all(|part| word(part, char::is_ascii_uppercase))
-        && module.rsplit('.').next() == Some("Endpoint");
+        && module.ends_with("Endpoint");
     plain.then_some((app, module))
 }
 
@@ -233,6 +279,10 @@ mod tests {
                 shop,
             ),
             ("config :s1_X, Endpoint, a: 1", Some(("s1_X", "Endpoint"))),
+            (
+                "config :shop, ShopWeb.AdminEndpoint, a: 1",
+                Some(("shop", "ShopWeb.AdminEndpoint")),
+            ),
             ("", None),
             ("config", None),
             ("config :shop", None),

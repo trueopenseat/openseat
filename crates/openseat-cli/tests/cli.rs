@@ -945,6 +945,9 @@ fn init_offers_elixir_and_prints_the_lines() {
     let ran = init_elixir(&home, &dir, &["--json"]);
     let value: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
     assert_eq!(value["socket_lines"], SHOP_LINES.trim_start());
+    let note = value["socket_note"].as_str().unwrap();
+    assert!(note.contains("at the end of config/runtime.exs"), "{note}");
+    assert!(!note.contains("example"), "{note}");
     // Another type has nothing of it.
     let ran = run(
         home.command()
@@ -973,6 +976,133 @@ fn init_says_nothing_where_the_lines_are_there() {
     fs::write(dir.join("config/runtime.exs"), comment).unwrap();
     let ran = init_elixir(&home, &dir, &[]);
     assert!(ran.stdout.contains(SHOP_LINES), "{}", ran.stdout);
+    let trailing = format!("{SHOP_RUNTIME}x = 1 # not OPENSEAT_SOCKET yet\n");
+    fs::write(dir.join("config/runtime.exs"), trailing).unwrap();
+    let ran = init_elixir(&home, &dir, &[]);
+    assert!(ran.stdout.contains(SHOP_LINES), "{}", ran.stdout);
+}
+
+const IN_A_MODULE: &str = "A module of the project names `OPENSEAT_SOCKET`. \
+                           If it already listens there, change nothing.";
+
+/// That a module names the variable does not say that it listens there.
+#[test]
+fn init_prints_the_lines_where_only_a_module_names_the_socket() {
+    let home = Home::new();
+    let module =
+        "defmodule Shop.Health do\n  def at, do: System.get_env(\"OPENSEAT_SOCKET\")\nend\n";
+    let files = [
+        ("config/config.exs", SHOP_CONFIG),
+        ("config/runtime.exs", SHOP_RUNTIME),
+        ("lib/shop/health.ex", module),
+    ];
+    let dir = mix_project(&home, "shop", &["phoenix"], &files);
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    let said = out.find(IN_A_MODULE).unwrap_or_else(|| panic!("{out}"));
+    assert!(said < out.find(SHOP_LINES).unwrap(), "{out}");
+    assert!(!out.contains("health"), "{out}");
+
+    // A module of a package says nothing about the project.
+    fs::create_dir_all(dir.join("deps/x/lib")).unwrap();
+    fs::rename(dir.join("lib/shop/health.ex"), dir.join("deps/x/lib/x.ex")).unwrap();
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    assert!(!out.contains(IN_A_MODULE), "{out}");
+    assert!(out.contains(SHOP_LINES), "{out}");
+}
+
+/// Mix reads `config/releases.exs` only while there is no
+/// `config/runtime.exs`: making one would drop the project's settings.
+#[test]
+fn init_names_releases_exs_where_the_release_reads_that() {
+    let home = Home::new();
+    let files = [
+        ("config/config.exs", SHOP_CONFIG),
+        ("config/releases.exs", SHOP_RUNTIME),
+    ];
+    let dir = mix_project(&home, "shop", &["phoenix"], &files);
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    // It reads `PHX_HOST`, so the lines are without the address.
+    assert!(out.contains(SHOP_LINES), "{out}");
+    assert!(out.contains("at the end of config/releases.exs"), "{out}");
+    assert!(!out.contains("runtime.exs"), "{out}");
+
+    let with = format!("{SHOP_RUNTIME}{SHOP_LINES}");
+    fs::write(dir.join("config/releases.exs"), &with).unwrap();
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    assert!(!out.contains("OPENSEAT_SOCKET"), "{out}");
+
+    // With both, Mix reads `runtime.exs` alone.
+    fs::write(dir.join("config/runtime.exs"), SHOP_RUNTIME).unwrap();
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    assert!(out.contains(SHOP_LINES), "{out}");
+    assert!(out.contains("at the end of config/runtime.exs"), "{out}");
+}
+
+#[test]
+fn init_says_when_runtime_exs_is_left_out() {
+    let home = Home::new();
+    let files = [
+        ("config/config.exs", SHOP_CONFIG),
+        ("config/runtime.exs", SHOP_RUNTIME),
+        (".gitignore", "/config/runtime.exs\n"),
+    ];
+    let dir = mix_project(&home, "shop", &["phoenix"], &files);
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    assert!(
+        out.contains("config/runtime.exs is left out by an ignore rule"),
+        "{out}"
+    );
+    assert!(!out.contains("make one"), "{out}");
+    assert!(out.contains(SHOP_LINES), "{out}");
+}
+
+/// Files that are not read: nothing of them is taken, and nothing fails.
+#[test]
+fn init_takes_nothing_from_a_settings_file_it_cannot_read() {
+    let home = Home::new();
+    let outside = home.project("outside");
+    let with = format!("{SHOP_CONFIG}{SHOP_RUNTIME}{SHOP_LINES}");
+    fs::write(outside.join("x.exs"), &with).unwrap();
+    let large = format!("{with}# {}\n", "x".repeat(1024 * 1024));
+    let odd = [with.as_bytes(), b"# \xff\xfe\n"].concat();
+    type Write<'a> = &'a dyn Fn(&Path);
+    let writes: [(&str, Write); 3] = [
+        ("large", &|to| fs::write(to, &large).unwrap()),
+        ("not UTF-8", &|to| fs::write(to, &odd).unwrap()),
+        #[cfg(unix)]
+        ("a link", &|to| {
+            std::os::unix::fs::symlink(outside.join("x.exs"), to).unwrap()
+        }),
+        #[cfg(not(unix))]
+        ("large", &|to| fs::write(to, &large).unwrap()),
+    ];
+    for (case, write) in writes {
+        for name in ["config/config.exs", "config/runtime.exs"] {
+            let dir = home.project("shop");
+            fs::create_dir_all(dir.join("config")).unwrap();
+            fs::write(dir.join("mix.lock"), "%{\n  \"phoenix\": {},\n}\n").unwrap();
+            for (path, text) in [
+                ("config/config.exs", SHOP_CONFIG),
+                ("config/runtime.exs", SHOP_RUNTIME),
+            ] {
+                let path = dir.join(path);
+                let _ = fs::remove_file(&path);
+                if path == dir.join(name) {
+                    write(&path);
+                } else {
+                    fs::write(&path, text).unwrap();
+                }
+            }
+            let out = init_elixir(&home, &dir, &[]).stdout;
+            assert!(out.contains("OPENSEAT_SOCKET"), "{case}, {name}: {out}");
+            let names_shown = name != "config/config.exs";
+            assert_eq!(
+                out.contains("ShopWeb"),
+                names_shown,
+                "{case}, {name}: {out}"
+            );
+        }
+    }
 }
 
 /// Names that are not there, or are not plain names, are never printed.
@@ -992,6 +1122,7 @@ fn init_prints_example_names_where_the_project_shows_none() {
         Some(long.as_str()),
         // Two of them: which one is served is not known.
         Some("config :shop, ShopWeb.Endpoint, a: 1\nconfig :shop, AdminWeb.Endpoint, a: 1\n"),
+        Some("config :shop, ShopWeb.Endpoint, a: 1\nconfig :shop, ShopWeb.AdminEndpoint, a: 1\n"),
     ];
     for config in odd {
         let home = Home::new();
@@ -1068,16 +1199,24 @@ fn init_prints_other_lines_for_a_plug_project() {
         );
         assert!(!out.contains("Endpoint"), "{package}: {out}");
 
-        // Its code may read the variable anywhere.
+        // Its code may do that already.
         let code = "defmodule Shop do\n  def at, do: System.get_env(\"OPENSEAT_SOCKET\")\nend\n";
         fs::write(dir.join("lib/shop.ex"), code).unwrap();
         let out = init_elixir(&home, &dir, &[]).stdout;
-        assert!(!out.contains("socket"), "{package}: {out}");
-        // But a package that Mix downloaded says nothing about the project.
-        fs::create_dir_all(dir.join("deps/x/lib")).unwrap();
-        fs::rename(dir.join("lib/shop.ex"), dir.join("deps/x/lib/x.ex")).unwrap();
-        let out = init_elixir(&home, &dir, &[]).stdout;
+        assert!(out.contains(IN_A_MODULE), "{package}: {out}");
         assert!(out.contains(child), "{package}: {out}");
+        let ran = init_elixir(&home, &dir, &["--json"]);
+        let value: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+        let note = value["socket_note"].as_str().unwrap();
+        for part in [IN_A_MODULE, "starts its web server", "`Hello.Router`"] {
+            assert!(note.contains(part), "{package}: {note}");
+        }
+        // Its settings may read the variable instead.
+        let settings = "import Config\nconfig :shop, socket: System.get_env(\"OPENSEAT_SOCKET\")\n";
+        fs::create_dir_all(dir.join("config")).unwrap();
+        fs::write(dir.join("config/runtime.exs"), settings).unwrap();
+        let out = init_elixir(&home, &dir, &[]).stdout;
+        assert!(!out.contains("socket"), "{package}: {out}");
     }
 }
 
@@ -1437,11 +1576,12 @@ fn an_elixir_upload_leaves_out_deps_and_build() {
         // It cannot bring back what the server leaves out too, but it can
         // send the finished assets that Phoenix's own rules leave out.
         (".openseatignore", "*.md\n!deps/\n!/priv/static/assets/\n"),
-        (
-            ".gitignore",
-            "/_build/\n/priv/static/assets/\nerl_crash.dump\n",
-        ),
+        (".gitignore", "/_build/\n/priv/static/assets/\n"),
+        // A crash dump may hold secrets.
         ("erl_crash.dump", "x"),
+        ("apps/a/erl_crash.dump", "x"),
+        (".elixir_ls/build/x", "x"),
+        ("apps/a/.elixir_ls/x", "x"),
     ];
     let dir = mix_project(&home, "shop", &["phoenix"], &files);
     let write = |content_type: &str| {
@@ -1455,6 +1595,7 @@ fn an_elixir_upload_leaves_out_deps_and_build() {
     let elixir = [
         ".gitignore",
         ".openseatignore",
+        "apps/a/.elixir_ls/x",
         "apps/a/_build/x",
         "apps/a/priv/deps/x",
         "mix.exs",
@@ -1464,7 +1605,8 @@ fn an_elixir_upload_leaves_out_deps_and_build() {
     ];
     assert_eq!(archive_names(&bytes), elixir);
     assert!(
-        ran.stderr.contains("Left out _build/ and deps/ at the top"),
+        ran.stderr
+            .contains("Left out _build/, deps/, .elixir_ls/ and erl_crash.dump: "),
         "{ran:#?}"
     );
 
@@ -1474,7 +1616,12 @@ fn an_elixir_upload_leaves_out_deps_and_build() {
     let (ran, bytes) = bundle_to(&home, &dir, "two.tar.gz");
     let ran = ran.expect(0);
     let names = archive_names(&bytes);
-    for name in ["deps/phoenix/mix.exs", "_build/prod/lib/x.beam"] {
+    for name in [
+        "deps/phoenix/mix.exs",
+        "_build/prod/lib/x.beam",
+        ".elixir_ls/build/x",
+        "erl_crash.dump",
+    ] {
         assert!(names.contains(&name.to_owned()), "{names:?}");
     }
     assert!(!ran.stderr.contains("Left out _build"), "{ran:#?}");
@@ -1496,7 +1643,7 @@ fn an_elixir_upload_leaves_out_a_link_to_the_packages_too() {
         archive_names(&bytes),
         ["mix.exs", "mix.lock", "openseat.toml"]
     );
-    assert!(ran.stderr.contains("Left out deps/ at the top"), "{ran:#?}");
+    assert!(ran.stderr.contains("Left out deps/: "), "{ran:#?}");
 }
 
 #[test]

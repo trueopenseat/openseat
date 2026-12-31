@@ -445,17 +445,23 @@ children = [{Bandit, [plug: Hello.Router] ++ listen}]
 With Plug.Cowboy the last line is
 `children = [{Plug.Cowboy, scheme: :http, plug: Hello.Router, options: listen}]`.
 
+An older project may have `config/releases.exs` and no `config/runtime.exs`.
+Add the lines at the end of that file, and do not make a `config/runtime.exs`
+beside it: Mix then reads only the new file, and the release loses its
+settings.
+
 `openseat init` prints the lines a project needs, and does not change the
 project's files. When an instance is not ready in time, the message of the
 failed deployment shows the lines for Phoenix again.
 
-**What is sent and what is built.** `openseat deploy` leaves out `deps/` and
-`_build/` at the top. In a deployment from Git, files that are in the
-repository there count towards the limits of a bundle, and the build does not
-copy them. All else that no ignore rule names is sent and copied, so name what
-only your machine needs in `.gitignore` or `.openseatignore`, such as
-`node_modules/`, `.elixir_ls/` and `erl_crash.dump`; a crash dump may hold
-secrets. A link in the bundle is refused. Phoenix's `.gitignore` names
+**What is sent and what is built.** `openseat deploy` leaves out `deps/`,
+`_build/` and `.elixir_ls/` at the top, and `erl_crash.dump` in any directory,
+because a crash dump may hold secrets. A deployment from Git takes what is in
+the repository: `deps/` and `_build/` count towards the limits of a bundle and
+the build does not copy them, but it copies the other two, so do not commit
+them. All else that no ignore rule names is sent and copied, so name what only
+your machine needs, such as `node_modules/`, in `.gitignore` or
+`.openseatignore`. A link in the bundle is refused. Phoenix's `.gitignore` names
 `priv/static/assets/`, because the build makes the assets. A project that sets
 `assets = ""` and brings finished ones adds `!/priv/static/assets/` and
 `!/priv/static/cache_manifest.json` to `.openseatignore`.
