@@ -31,8 +31,9 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 - `openseat deploy` shows the phase of a migration as "migrating the database",
   and `openseat runs` its run as "database migration", as the dashboard does.
-  After Ctrl-C, `openseat deploy` also says that the deployment can be
-  cancelled in the dashboard.
+  After Ctrl-C, `openseat deploy` also says how to cancel the deployment.
+- `openseat deploy --cancel <ID>` cancels a deployment until its version is
+  being activated.
 - The dashboard can cancel a deployment, on its own screen, for who holds
   `space.deploy`. It asks first, and says during a migration that a part of
   the changes may already be in the database.

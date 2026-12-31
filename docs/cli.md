@@ -155,6 +155,7 @@ openseat deploy --galaxy analytics
 | `--wait` | Queue behind a deployment in progress instead of being refused with `deploy.in_progress`. |
 | `--detach` | Start the deployment and return without following it. |
 | `--follow <ID>` | Follow a deployment that was started before, by its id. |
+| `--cancel <ID>` | Cancel a deployment, by its id, and return. Not with the other options. |
 | `-o`, `--output <FILE>` | Write the bundle to a file and stop. Nothing is sent. |
 | `--keep-settings` | Keep the space's settings as they are; only the version changes, and the project file's settings are not used. An owner's deployment with it approves the version only, not the settings (see [hub-socket.md](./hub-socket.md)). Not with `--from-source` or `--output`. |
 | `--galaxy <GALAXY>` | Make the space in this [galaxy](./galaxies.md) if it does not exist yet; needs `galaxy.spaces.create` there. A space that exists elsewhere is refused with exit code 2 before anything is uploaded; [`openseat spaces move`](#openseat-spaces) moves it. Not with `--from-source`, `--follow` or `--output`. |
@@ -168,10 +169,17 @@ project's migration, has the phase `migrate` before `start`, shown as
 `migrate   ...     (migrating the database)`.
 
 Ctrl-C stops the following, not the deployment: the message says how to
-follow it again. The command line does not cancel a deployment; the
-dashboard does, on the deployment's own screen, until the new version is
-being activated. A migration that was cancelled may have changed the
-database in part, and the Hub does not undo that.
+follow it again and how to cancel it.
+
+`openseat deploy --cancel <ID>` stops a deployment until its new version is
+being activated, as the dashboard does on the deployment's own screen. It
+needs `space.deploy`, asks nothing, and does not wait: a deployment that the
+command calls "being stopped" is `cancelled` when the step under way has
+ended. If it is too late, or the deployment has ended already, the command
+says so and changes nothing. It ends with exit code 0 in each of these
+cases; for a script, `--json` prints the deployment with its `state`. A
+migration that was cancelled may have changed the database in part, and the
+Hub does not undo that.
 
 A Hub newer than this `openseat` may use a state, a phase or an error code
 that this one does not know. It is shown by its name, and the command goes
