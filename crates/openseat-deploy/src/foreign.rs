@@ -57,8 +57,8 @@ pub const MAX_HELD_PER_SPACE: usize = 8;
 /// writing it.
 pub(crate) const UNNAMED_KEPT: Duration = Duration::from_secs(5 * 60);
 
-/// How old an unfinished upload or conversion under `held/` must be before
-/// the sweep deletes it.
+/// How old an unfinished upload or conversion under `held/` must be, at
+/// least, before the sweep deletes it.
 const TEMP_KEPT: Duration = Duration::from_secs(60 * 60);
 
 /// The most a converter may add, in bytes, all files together.
@@ -690,9 +690,10 @@ impl<S: Store + 'static> Deployer<S> {
     /// Deletes what a crash left under `held/`: archives that no row
     /// names, once older than `unnamed_age` (an upload names its file a
     /// moment after writing it), and unfinished uploads and conversions an
-    /// hour old. Returns how many.
+    /// hour old, or older than a conversion may last. Returns how many.
     pub(crate) async fn sweep_held(&self, unnamed_age: Duration) -> Result<u64> {
         let _holding = self.inner.holding.lock().await;
+        let temp_age = temp_age(&self.inner.config.timeouts);
         let named: HashSet<(String, String)> = self
             .inner
             .store
@@ -725,7 +726,14 @@ impl<S: Store + 'static> Deployer<S> {
             }
         }
         tokio::task::spawn_blocking(move || {
-            sweep(&root, &named, &elsewhere, SystemTime::now(), unnamed_age)
+            sweep(
+                &root,
+                &named,
+                &elsewhere,
+                SystemTime::now(),
+                unnamed_age,
+                temp_age,
+            )
         })
         .await
         .map_err(|e| internal(format!("the sweep of held archives failed: {e}")))
@@ -1032,6 +1040,12 @@ impl<S: Store + 'static> Deployer<S> {
     }
 }
 
+/// How old an unfinished conversion is before nothing can still work on it:
+/// one has the time of a plan and of a restore.
+fn temp_age(timeouts: &crate::config::StepTimeouts) -> Duration {
+    TEMP_KEPT.max(timeouts.plan + timeouts.restore + UNNAMED_KEPT)
+}
+
 /// The work of [`Deployer::sweep_held`] under `root`. Blocking.
 fn sweep(
     root: &Path,
@@ -1039,6 +1053,7 @@ fn sweep(
     elsewhere: &HashSet<String>,
     now: SystemTime,
     unnamed_age: Duration,
+    temp_age: Duration,
 ) -> u64 {
     let older_than = |meta: &fs::Metadata, age: Duration| {
         meta.modified()
@@ -1064,7 +1079,7 @@ fn sweep(
                 continue;
             };
             let gone = if name.starts_with(TEMP_PREFIX) {
-                older_than(&meta, TEMP_KEPT) && remove_tree(&entry.path()).is_ok()
+                older_than(&meta, temp_age) && remove_tree(&entry.path()).is_ok()
             } else {
                 meta.is_file()
                     && !named.contains(&(space_name.clone(), name))
@@ -1413,6 +1428,14 @@ mod tests {
             .iter()
             .map(|f| (f.path.clone(), facts.read(&f.path, 1 << 20).unwrap()))
             .collect()
+    }
+
+    #[test]
+    fn a_conversion_that_may_still_run_is_not_swept() {
+        let mut timeouts = crate::config::StepTimeouts::default();
+        assert_eq!(temp_age(&timeouts), TEMP_KEPT);
+        timeouts.restore = Duration::from_secs(3 * 60 * 60);
+        assert!(temp_age(&timeouts) > timeouts.plan + timeouts.restore);
     }
 
     #[test]

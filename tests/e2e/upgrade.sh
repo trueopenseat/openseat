@@ -174,6 +174,22 @@ if [ -d "$old_source/crates/openseat-shim" ]; then source_has_shim=1; else sourc
 if [ "$old_has_shim" = 0 ]; then
     say "$old_version has no shim: the upgrade must bring it"
 fi
+# The program of Elixir builds, by the same rule.
+has_mix() { # has_mix PACKAGE: prints 1 if the package has openseat-mix, else 0
+    if dpkg-deb -c "$1" | awk '$NF == "./usr/lib/openseat/openseat-mix" { found = 1 } END { exit !found }'; then
+        echo 1
+    else
+        echo 0
+    fi
+}
+old_has_mix=$(has_mix "$old_package")
+[ "$(has_mix "$new_package")" = 1 ] || fail "$new_package has no /usr/lib/openseat/openseat-mix"
+if [ -d "$old_source/crates/openseat-mix" ]; then source_has_mix=1; else source_has_mix=0; fi
+[ "$old_has_mix" = "$source_has_mix" ] ||
+    fail "$old_package does not match its source $old_source: openseat-mix in the package: $old_has_mix, in the source: $source_has_mix"
+if [ "$old_has_mix" = 0 ]; then
+    say "$old_version has no openseat-mix: the upgrade must bring it"
+fi
 # The helper's program, which others than root may read in a package from
 # before mode 0711 (GX-29).
 readable_helper() { # readable_helper PACKAGE: prints 1 if they may, else 0
@@ -197,6 +213,7 @@ step "1. Install $old_version, start it, deploy (tests/e2e/install.sh --keep)"
 
 OPENSEAT_E2E_WORK=$work/install OPENSEAT_E2E_WITHOUT_PAM=$((1 - old_has_pam)) \
     OPENSEAT_E2E_WITHOUT_SHIM=$((1 - old_has_shim)) \
+    OPENSEAT_E2E_WITHOUT_MIX=$((1 - old_has_mix)) \
     OPENSEAT_E2E_READABLE_HELPER=$old_readable_helper \
     OPENSEAT_E2E_WITHOUT_PAGES=$old_without_pages \
     "$repo/tests/e2e/install.sh" --keep "$old_dist"
@@ -344,6 +361,8 @@ expect_path /usr/lib/openseat/openseat-pam root:root 755
 expect_path /usr/lib/openseat/openseat-helper root:root 711
 if [ "$old_has_shim" = 0 ]; then say "the upgrade brought the shim"; fi
 expect_path /usr/lib/openseat/shim root:root 755
+if [ "$old_has_mix" = 0 ]; then say "the upgrade brought openseat-mix"; fi
+expect_path /usr/lib/openseat/openseat-mix root:root 755
 expect_path /usr/lib/systemd/system/openseat-pam.socket root:root 644
 expect_path /usr/lib/systemd/system/openseat-pam@.service root:root 644
 expect_path /etc/pam.d/openseat root:root 644

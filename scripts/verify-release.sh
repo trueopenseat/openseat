@@ -27,6 +27,9 @@
 #      allow, it names x86_64 and aarch64 alone, no rule is written with
 #      the singular "name" (which the check would not see), and no rule
 #      lets a user namespace be made. This needs dpkg-deb.
+#   6. In the package, the program that fetches the packages of Elixir
+#      builds (/usr/lib/openseat/openseat-mix) is root's, mode 0755. This
+#      needs dpkg-deb.
 #   Where dpkg-deb or jq is missing, the check that needs it is said and
 #   skipped. The pin proves that the packaged filter is the file of the
 #   tree this script comes from; that this file is what seccomp.sh makes
@@ -59,7 +62,7 @@ while [ $# -gt 0 ]; do
         shift
         ;;
     -h | --help)
-        sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
     -*) die "unknown option '$1'; see --help" ;;
@@ -179,6 +182,20 @@ check_seccomp() {
     fi
 }
 
+# check_mix PACKAGE: openseat-mix is in the package, root's, mode 0755.
+check_mix() {
+    local package=$1 line
+    if ! command -v dpkg-deb >/dev/null; then
+        echo "$package: openseat-mix is not checked: dpkg-deb is not on this machine"
+        return
+    fi
+    line=$(dpkg-deb -c "$package" </dev/null | awk '$NF == "./usr/lib/openseat/openseat-mix" { print $1, $2 }')
+    [ -n "$line" ] || die "$package has no /usr/lib/openseat/openseat-mix"
+    [ "$line" = "-rwxr-xr-x root/root" ] ||
+        die "/usr/lib/openseat/openseat-mix in $package is $line, not root's with mode 0755"
+    echo "$package: openseat-mix is root's, mode 0755"
+}
+
 fingerprint=
 # signed_by_key FILE: FILE.asc is a good signature of FILE by the key.
 signed_by_key() {
@@ -215,7 +232,7 @@ while read -r sum name; do
         [ "$beside" = "$sum" ] || die "$name.sha256 does not say what the signed SHA256SUMS says; it was changed"
     fi
     echo "$name: signed by the key, checksum as listed"
-    case "$name" in *.deb) check_shim "$name"; check_seccomp "$name" ;; esac
+    case "$name" in *.deb) check_shim "$name"; check_seccomp "$name"; check_mix "$name" ;; esac
     checked=$((checked + 1))
 done <SHA256SUMS
 [ "$checked" -gt 0 ] || die "none of the files SHA256SUMS lists is in $dir"

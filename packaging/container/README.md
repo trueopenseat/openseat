@@ -18,6 +18,7 @@ the Hub's start log and every page it serves say the same.
 | The client | `openseat`, the same release |
 | Interpreters | The distribution's Python 3.12. No R |
 | uv | The version the package ships, checked against its pinned checksum |
+| openseat-mix | `/usr/lib/openseat/openseat-mix`, the same release: it fetches the packages of Elixir builds. No Elixir |
 | Configuration | `/etc/openseat/hub.toml`, from `hub.toml` here: owned by root, read-only to the Hub's user |
 | Data | The volume `/var/lib/openseat`: the database and the keys, the environments and the applications' files |
 

@@ -755,7 +755,7 @@ pub struct EffectiveRustBuilds {
 }
 
 impl RustBuildsConfig {
-    fn is_default(&self) -> bool {
+    pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
 
@@ -3569,6 +3569,13 @@ fn is_numbers(version: &str, count: std::ops::RangeInclusive<usize>) -> bool {
             .all(|p| !p.is_empty() && p.len() <= 6 && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// A version that [`is_numbers`] accepts, as numbers: `1.18`, `1.18.0` and
+/// `1.018` are the same.
+fn as_numbers(version: &str) -> [u32; 3] {
+    let mut parts = version.split('.').map(|p| p.parse().unwrap_or(u32::MAX));
+    std::array::from_fn(|_| parts.next().unwrap_or(0))
+}
+
 /// Whether a build unit can be shown `path` as it is written: absolute,
 /// below `/`, without `.`, `..`, a trailing `/`, a `:` (which separates
 /// paths) or a control character.
@@ -4793,7 +4800,7 @@ impl HubConfig {
             "must be a URL that begins with https://, with a host name, an optional port and path, no user name or password, no `?` or `#`, and no `/` at the end",
         )?;
         let key = "elixir.tools";
-        let mut seen: Vec<(ElixirToolName, &str)> = Vec::new();
+        let mut seen: Vec<(ElixirToolName, [u32; 3])> = Vec::new();
         for tool in &self.elixir.tools {
             let (name, version) = (tool.name, tool.version.as_str());
             ensure(
@@ -4805,11 +4812,11 @@ impl HubConfig {
                 ),
             )?;
             ensure(
-                !seen.contains(&(name, version)),
+                !seen.contains(&(name, as_numbers(version))),
                 key,
                 &format!("the version `{version}` of `{name}` is listed twice"),
             )?;
-            seen.push((name, version));
+            seen.push((name, as_numbers(version)));
             ensure(
                 is_plain_path(&tool.path),
                 key,
@@ -4823,7 +4830,7 @@ impl HubConfig {
 
     fn validate_elixir_toolchains(&self) -> Check {
         let key = "interpreters.elixir";
-        let mut versions: Vec<&str> = Vec::new();
+        let mut versions: Vec<[u32; 3]> = Vec::new();
         for entry in &self.interpreters.elixir {
             let version = entry.version.as_str();
             ensure(
@@ -4835,11 +4842,11 @@ impl HubConfig {
                 ),
             )?;
             ensure(
-                !versions.contains(&version),
+                !versions.contains(&as_numbers(version)),
                 key,
                 &format!("the version `{version}` is listed twice"),
             )?;
-            versions.push(version);
+            versions.push(as_numbers(version));
             for (name, path) in [
                 ("path", &entry.path),
                 ("erlang", &entry.erlang),
@@ -8152,6 +8159,18 @@ path = "/usr/bin/python3.12"
             key,
             "listed twice",
         );
+        // The same numbers in another writing are the same version.
+        for (one, other) in [("1.18", "1.18.0"), ("1.18.04", "1.18.4")] {
+            refused(
+                &format!(
+                    "{}{}",
+                    entry(one, ELIXIR, ERLANG, MIX),
+                    table(other, ELIXIR, ERLANG, MIX)
+                ),
+                key,
+                "listed twice",
+            );
+        }
         refused(
             &good.replace(&format!("mix_home = \"{MIX}\"\n"), ""),
             "mix_home",
@@ -8190,6 +8209,11 @@ path = "/usr/bin/python3.12"
         assert_eq!(HubConfig::parse(&written).unwrap(), config);
         refused(
             &format!("{two}{}", tool("esbuild", "0.25.4", "/opt/other")),
+            "elixir.tools",
+            "listed twice",
+        );
+        refused(
+            &format!("{two}{}", tool("esbuild", "0.025.4", "/opt/other")),
             "elixir.tools",
             "listed twice",
         );

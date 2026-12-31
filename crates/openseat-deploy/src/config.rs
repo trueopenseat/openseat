@@ -132,8 +132,9 @@ pub struct StepTimeouts {
     pub queue: Duration,
     pub plan: Duration,
     /// The whole restore; one build is also limited by `builds.timeout`, or
-    /// by its kind's own key. Longer than the longer of `builds.timeout` and,
-    /// where Elixir is set up, `builds.elixir.timeout`.
+    /// by its kind's own key. Longer than the longest of `builds.timeout`
+    /// and, where Rust or Elixir is set up, `builds.rust.timeout` and
+    /// `builds.elixir.timeout`.
     pub restore: Duration,
     /// Added to the space's `startup_timeout` for the start phase. The
     /// dispatcher applies `startup_timeout` itself; this is what remains
@@ -457,16 +458,20 @@ impl DeployConfig {
     }
 }
 
-/// How long a build may take. An Elixir build counts where one can be: a Hub
-/// that sets nothing of Elixir waits as long as it did before.
+/// How long a build may take. A Rust or an Elixir build counts where its
+/// toolchain is listed or its table is not the default: a Hub that sets
+/// nothing of either waits for `builds.timeout`.
 fn longest_build(config: &HubConfig) -> Duration {
-    let all = config.builds.timeout.as_std();
-    let elixir = &config.builds.elixir;
-    if config.interpreters.elixir.is_empty() && elixir.is_default() {
-        all
-    } else {
-        all.max(elixir.timeout.as_std())
+    let (rust, elixir) = (&config.builds.rust, &config.builds.elixir);
+    let listed = &config.interpreters;
+    let mut longest = config.builds.timeout;
+    if !listed.rust.is_empty() || !rust.is_default() {
+        longest = longest.max(rust.timeout);
     }
+    if !listed.elixir.is_empty() || !elixir.is_default() {
+        longest = longest.max(elixir.timeout);
+    }
+    longest.as_std()
 }
 
 /// The groups for the volumes of each backend that has a range, by its
@@ -500,6 +505,7 @@ fn host_dirs(config: &HubConfig) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openseat_types::config::{ElixirInterpreter, Interpreter};
 
     /// Each backend that has a range for the groups of its volumes, by its
     /// name: a `podman` entry has the default, and `systemd` has none until
@@ -625,7 +631,6 @@ mod tests {
 
     #[test]
     fn the_restore_step_waits_as_long_as_an_elixir_build_may_take() {
-        use openseat_types::config::ElixirInterpreter;
         let restore = |hub: &HubConfig| DeployConfig::from_hub(hub, "node-1").timeouts.restore;
         let minutes = |n: u64| Duration::from_secs(n * 60);
         let mut hub = HubConfig::default();
@@ -647,6 +652,27 @@ mod tests {
             mix_home: "/opt/mix".into(),
         });
         assert_eq!(restore(&plain), minutes(35));
+    }
+
+    #[test]
+    fn the_restore_step_waits_as_long_as_a_rust_build_may_take() {
+        let restore = |hub: &HubConfig| DeployConfig::from_hub(hub, "node-1").timeouts.restore;
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+        // Without Rust, as before.
+        let mut hub = HubConfig::default();
+        assert_eq!(restore(&hub), minutes(35));
+        // With a toolchain listed, the hour that `builds.rust.timeout` is.
+        hub.interpreters.rust.push(Interpreter {
+            version: "1.97.0".into(),
+            path: "/opt/rust/1.97.0/bin/cargo".into(),
+        });
+        assert_eq!(restore(&hub), minutes(65));
+        hub.builds.timeout = "4h".parse().unwrap();
+        assert_eq!(restore(&hub), minutes(245));
+        // A table that is not the default counts without one.
+        let mut table = HubConfig::default();
+        table.builds.rust.timeout = "3h".parse().unwrap();
+        assert_eq!(restore(&table), minutes(185));
     }
 
     #[test]
