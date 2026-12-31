@@ -1423,7 +1423,7 @@ async function versionsTab(mine, body, space, name) {
         const change = can(space, "space.deploy");
         mount(body, h("h2", null, "Versions"), rows.length === 0
             ? emptyState("No version yet.", ...deployLineFor(space))
-            : table(["Number", "Serving", "Made", "How", "Source", "Interpreter or toolchain", "Action"], rows.map((v) => [
+            : table(["Number", "Serving", "Made", "How", "Source", "Program", "Action"], rows.map((v) => [
                 String(v.number),
                 v.active ? "Serving" : "",
                 when(v.created_at),

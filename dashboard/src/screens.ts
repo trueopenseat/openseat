@@ -929,7 +929,7 @@ async function versionsTab(mine: number, body: HTMLElement, space: SpaceRow, nam
       rows.length === 0
         ? emptyState("No version yet.", ...deployLineFor(space))
         : table(
-            ["Number", "Serving", "Made", "How", "Source", "Interpreter or toolchain", "Action"],
+            ["Number", "Serving", "Made", "How", "Source", "Program", "Action"],
             rows.map((v) => [
               String(v.number),
               v.active ? "Serving" : "",

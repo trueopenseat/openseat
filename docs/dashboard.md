@@ -190,7 +190,7 @@ still shown and Clear still works, and nothing is sent.
 
 The versions the space keeps, newest first: number, whether it serves, when
 it was made, how (a request, a followed source, a rebuild), its source and
-its interpreter or toolchain ("Rust 1.97.0", "Elixir 1.18.4, Erlang/OTP
+its program: the interpreter's version, or what it was built with ("Rust 1.97.0", "Elixir 1.18.4, Erlang/OTP
 27.3.4", "An uploaded program"). A person with `space.deploy` has **Roll back** on each version that
 does not serve and that this release can read. A rollback is a review of
 the first strength ([reviews.md](reviews.md)) unless it brings back a strong
