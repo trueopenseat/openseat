@@ -239,7 +239,7 @@ async fn a_reload_replaces_the_set_and_answers_with_every_file() {
         ]})
     );
     assert!(fixture.app.registry.get("flask").is_none());
-    assert_eq!(fixture.app.registry.list().len(), 13);
+    assert_eq!(fixture.app.registry.list().len(), 14);
 }
 
 #[tokio::test(flavor = "multi_thread")]

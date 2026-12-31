@@ -379,14 +379,14 @@ fn the_list_of_types_is_stable() {
     assert_eq!(list[1]["kind"], "service");
     assert_eq!(list[1]["slot_unit"], "request");
     assert_eq!(
-        list[0]["settings"][0],
+        list[1]["settings"][0],
         json!({
             "name": "entrypoint", "type": "string", "default": "main:app",
             "doc": "module:object of the ASGI application",
         })
     );
     assert_eq!(
-        list[0]["settings"][1],
+        list[1]["settings"][1],
         json!({"name": "python", "type": "version", "default": null, "doc": null})
     );
 }

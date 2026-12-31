@@ -761,6 +761,62 @@ fn init_writes_the_type_the_server_finds_for_a_cargo_project() {
     }
 }
 
+/// The type is found by what `mix.lock` names, so its text is sent. Mix has a
+/// lockfile of its own, and `mix.exs` is a program that nobody has to read.
+#[test]
+fn init_writes_the_type_the_server_finds_for_an_elixir_project() {
+    let mock = Mock::start(|r| {
+        r.is("POST", "/api/v1/content-types/detect").then(|| {
+            let request: DetectRequest = r.json();
+            assert!(!request.contents.contains_key("mix.exs"));
+            assert!(request.files.iter().any(|f| f.path == "mix.exs"));
+            let mut matches = Vec::new();
+            if request
+                .contents
+                .get("mix.lock")
+                .is_some_and(|text| text.contains("\"phoenix\":"))
+            {
+                matches.push(DetectMatch {
+                    content_type: "elixir".into(),
+                    reason: "mix.lock names phoenix".into(),
+                    priority: 0,
+                });
+            }
+            Reply::Json(
+                200,
+                serde_json::to_value(DetectResponse { matches }).unwrap(),
+            )
+        })
+    });
+    let home = Home::new();
+    let dir = home.project("hello");
+    fs::write(dir.join("mix.exs"), "defmodule Hello.MixProject do\nend\n").unwrap();
+    let init = || run(home.signed_in(&mock).arg("init").current_dir(&dir), "");
+    // One that names no web library is told what is looked for.
+    fs::write(dir.join("mix.lock"), "%{\n}\n").unwrap();
+    let ran = init().expect(2);
+    assert!(
+        ran.stderr
+            .contains("an Elixir project a mix.lock that names phoenix, bandit or plug_cowboy"),
+        "{ran:#?}"
+    );
+
+    fs::write(
+        dir.join("mix.lock"),
+        "%{\n  \"phoenix\": {:hex, :phoenix, \"1.8.19\"},\n}\n",
+    )
+    .unwrap();
+    // Of a tool the project uses: no Python lockfile is offered.
+    fs::write(dir.join("requirements.txt"), "mkdocs\n").unwrap();
+    let ran = init().expect(0);
+    assert!(ran.stdout.contains("mix.lock names phoenix"), "{ran:#?}");
+    assert_eq!(ran.stderr, "");
+    let text = fs::read_to_string(dir.join("openseat.toml")).unwrap();
+    let file = ProjectFile::parse(&text).unwrap();
+    assert_eq!(file.space.content_type, "elixir");
+    assert!(file.runtime.is_empty(), "{text}");
+}
+
 /// A server older than the types for Rust finds nothing in a Cargo project,
 /// which has the manifest already.
 #[test]
