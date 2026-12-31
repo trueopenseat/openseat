@@ -157,7 +157,7 @@ fn failed(error: Error, began: bool, serves: bool) -> Error {
     } else {
         "No version of this space is active yet."
     };
-    let why = &error.message;
+    let why = error.message.trim_end().trim_end_matches('.');
     let mut detail = error.detail.clone();
     let (code, message) = match error.code {
         ErrorCode::DeployCancelled if began => (
@@ -183,7 +183,8 @@ fn failed(error: Error, began: bool, serves: bool) -> Error {
         // The Hub's fault and not the bundle's. The mark keeps following
         // from trying the commit again by itself.
         ErrorCode::RunLost => {
-            if let Some(serde_json::Value::Object(detail)) = &mut detail {
+            let detail = detail.get_or_insert_with(|| serde_json::json!({}));
+            if let Some(detail) = detail.as_object_mut() {
                 detail.insert(OF_A_MIGRATION.to_owned(), true.into());
             }
             (
