@@ -349,9 +349,12 @@ fn entries(dir: &Path) -> Vec<(PathBuf, std::fs::Metadata)> {
     found
 }
 
-/// What a tree is: kind and mode, size, times and content of each entry.
-/// The time of the last change of an entry cannot be set back.
-fn tree(dir: &Path) -> BTreeMap<PathBuf, (u32, u64, i128, i128, String)> {
+/// Kind and mode, size, times and content of an entry. The time of its last
+/// change, the second of the two, cannot be set back.
+type Entry = (u32, u64, i128, i128, String);
+
+/// What a tree is, entry by entry.
+fn tree(dir: &Path) -> BTreeMap<PathBuf, Entry> {
     entries(dir)
         .into_iter()
         .map(|(path, meta)| {

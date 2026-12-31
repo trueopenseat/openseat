@@ -25,6 +25,9 @@ pub const PASSWORD: &str = "a password of the test";
 /// A time before every `updated_at` a test gives a space.
 pub const T0: i64 = 1_700_000_000_000;
 
+/// Makes the backend of a Hub from its configuration.
+pub type MakeBackend<'a> = dyn Fn(&HubConfig) -> Arc<dyn KindBackend> + 'a;
+
 pub struct PlainHub {
     pub runtime: tokio::runtime::Runtime,
     pub dir: tempfile::TempDir,
@@ -68,19 +71,11 @@ impl PlainHub {
 
     /// As [`Self::start_in`], on the backend `make` returns for the
     /// configuration: for a test that must set what no configuration can.
-    pub fn start_on(
-        content: &str,
-        extra: &str,
-        make: &dyn Fn(&HubConfig) -> Arc<dyn KindBackend>,
-    ) -> PlainHub {
+    pub fn start_on(content: &str, extra: &str, make: &MakeBackend<'_>) -> PlainHub {
         Self::start_as(content, extra, Some(make))
     }
 
-    fn start_as(
-        content: &str,
-        extra: &str,
-        make: Option<&dyn Fn(&HubConfig) -> Arc<dyn KindBackend>>,
-    ) -> PlainHub {
+    fn start_as(content: &str, extra: &str, make: Option<&MakeBackend<'_>>) -> PlainHub {
         // The kind of an entry whose backend is given to the Hub.
         let kind = if make.is_some() { "test" } else { "process" };
         let runtime = tokio::runtime::Builder::new_multi_thread()
