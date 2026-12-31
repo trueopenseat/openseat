@@ -307,6 +307,7 @@ def plan(ctx):
         launch = launch(command = ["{env}/bin/openseat-release", "start"], listen = unix_socket()),
         readiness = http_get(path = "/", expect_status = [200], interval = "500ms"),
         routing = routing(websocket = True),
+        defaults = capacity(slots_per_instance = 5),
     )
 "#;
 
