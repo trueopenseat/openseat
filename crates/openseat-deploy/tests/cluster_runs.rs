@@ -1109,3 +1109,77 @@ async fn a_run_that_waits_for_a_draining_node_fails_with_node_draining() {
         }
     }
 }
+
+/// [EL5] A deployment among two nodes migrates once: when the node that
+/// deploys holds the space, and when the other one does, which then takes
+/// the run (C102).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_runs_once_with_two_nodes() {
+    use openseat_types::api::runs::RunTrigger;
+    let host = Hub::host(elixir::registry()).await;
+    let settings = elixir::settings(host.dir.path());
+    let runs = RunLimits::default;
+    let one = Hub::on_with_settings(host, member("node-1", runs()), settings.clone());
+    let two = Hub::on_with_settings(one.host.clone(), member("node-2", runs()), settings);
+    one.deployer.start_runner();
+    two.deployer.start_runner();
+    if matches!(
+        *one.host.at,
+        openseat_store::testing_postgres::StoreAt::Sqlite(_)
+    ) {
+        eprintln!("skipped: SQLite admits one member; the test needs OPENSEAT_TEST_POSTGRES");
+        return;
+    }
+    join_beside(&one, "node-2", 2).await;
+    one.fake.set_run_behaviour(RunBehaviour::succeeds(&[]));
+    let space = one
+        .deployer
+        .ensure_space(&"shop".parse().unwrap(), "elixir", None, None, one.user)
+        .await
+        .unwrap()
+        .0;
+    let project = elixir::project("shop", "[capacity]\nnodes = \"one\"\n");
+    for (n, holder) in ["node-1", "node-2"].into_iter().enumerate() {
+        let holder = NodeId(holder.to_owned());
+        if let Some(named) = one.store.holder_of(space.id).await.unwrap() {
+            one.store.free_space(space.id, &named).await.unwrap();
+        }
+        assert_eq!(
+            one.store.hold_space(space.id, &holder).await.unwrap(),
+            Some(holder.clone())
+        );
+        let text = format!("version {n}");
+        let begun = one
+            .begin(space.id, &elixir::files(&project, &text, "migrate"))
+            .await;
+        one.until("the migration to end", || async {
+            tick(&one).await;
+            tick(&two).await;
+            let of_space = one.store.list_runs(space.id, None, 50).await.unwrap();
+            of_space.len() > n && of_space.iter().all(|run| run.state.is_terminal())
+        })
+        .await;
+        one.until("the deployment to end", || async {
+            tick(&one).await;
+            tick(&two).await;
+            one.deployment(begun.id).await.state.is_terminal()
+        })
+        .await;
+        let of_space = one.store.list_runs(space.id, None, 50).await.unwrap();
+        assert_eq!(of_space.len(), n + 1, "{of_space:?}");
+        let run = &of_space[0];
+        assert_eq!(
+            (run.trigger, run.state, run.node_id.as_str()),
+            (RunTrigger::Migrate, RunState::Succeeded, holder.as_str())
+        );
+        assert_eq!(one.fake.run_specs().len(), n + 1, "one start for each");
+        let ended = one.finish(begun.id).await;
+        assert_eq!(
+            ended.state,
+            openseat_store::model::DeploymentState::Succeeded,
+            "{:?}",
+            one.deployer.deployment_error(&ended)
+        );
+        assert_eq!(ended.run_id, Some(run.id));
+    }
+}

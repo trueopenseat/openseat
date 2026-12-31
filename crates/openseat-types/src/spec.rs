@@ -697,6 +697,18 @@ mod tests {
         }
     }
 
+    /// A deployment runs `before_start` and no instance is started with it
+    /// (EL5).
+    #[test]
+    fn a_change_of_before_start_alone_does_not_change_the_hash() {
+        let base = Parts::new().hash();
+        let mut parts = Parts::new();
+        for command in ["Hello.Release.migrate", "Hello.Release.other"] {
+            parts.plan.before_start = Some(vec!["eval".into(), command.into()]);
+            assert_eq!(parts.hash(), base, "{command}");
+        }
+    }
+
     fn recorded_instance() -> InstanceSpec {
         let instance: InstanceId = "abcdefgh2345".parse().unwrap();
         let space: SpaceId = "0193a5b0-0000-7000-8000-0000000000a1".parse().unwrap();

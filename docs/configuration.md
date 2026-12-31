@@ -657,7 +657,7 @@ listed is taken. If none fits, the deployment fails with
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `migrate_timeout` | duration | `"10m"` | How long the function that changes a project's database may run; at least `"1s"`. This release runs none yet. |
+| `migrate_timeout` | duration | `"10m"` | How long the function that changes a project's database may run; at least `"1s"`. A deployment runs that function once, before the first instance of the new version starts. It never runs longer than `limits.run_timeout`, also when this value is larger. |
 
 ### `[[elixir.tools]]`
 

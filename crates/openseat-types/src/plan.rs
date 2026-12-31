@@ -1370,6 +1370,44 @@ mod tests {
     }
 
     #[test]
+    fn before_start_is_stored_only_when_set_and_only_elixir_has_it() {
+        let mut plan = fastapi_plan();
+        assert!(
+            !serde_json::to_string(&plan)
+                .unwrap()
+                .contains("before_start")
+        );
+        plan.before_start = Some(vec!["{env}/bin/x".into(), "eval".into()]);
+        let error = plan.validate().unwrap_err();
+        assert!(error.message.contains("elixir_mix()"), "{}", error.message);
+
+        plan.environment = EnvironmentPlan::ElixirMix {
+            lockfile: MIX_LOCKFILE.into(),
+            elixir: None,
+            tool_versions: None,
+            release: None,
+            assets: None,
+        };
+        plan.validate().unwrap();
+        let text = serde_json::to_string(&plan).unwrap();
+        assert!(
+            text.contains(r#""before_start":["{env}/bin/x","eval"]"#),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<Plan>(&text).unwrap(), plan);
+
+        // It listens on nothing, so it has no socket.
+        for bad in [
+            vec![],
+            vec![String::new()],
+            vec!["a".into(), "{socket}".into()],
+        ] {
+            plan.before_start = Some(bad.clone());
+            assert!(plan.validate().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn a_mix_name_cannot_read_as_an_option_or_as_two_words() {
         for what in ["release", "assets"] {
             for bad in [
@@ -1718,7 +1756,6 @@ mod tests {
     pub(crate) fn quarto_plan() -> JobPlan {
         JobPlan {
             build: Vec::new(),
-            before_start: None,
             kind: JobMark::Job,
             plan_version: PLAN_VERSION,
             environment: Some(EnvironmentPlan::RRenv {

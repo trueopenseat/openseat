@@ -148,7 +148,9 @@ openseat deploy --galaxy analytics
 
 The first deployment creates the space. The phases are `upload`, `plan`,
 `restore`, `start` and `activate`. If a deployment fails, the version that
-was active stays active and the space keeps serving what it served.
+was active stays active and the space keeps serving what it served. A
+version that has a command to run before it starts, such as an Elixir
+project's migration, has the phase `migrate` before `start`.
 
 For a document the `start` phase is the render: its log is printed, and a
 render that fails makes the deployment fail with the run's reason, such as

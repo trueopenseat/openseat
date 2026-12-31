@@ -728,6 +728,35 @@ runs under way (`openseat runs cancel`), then deploy again. It is checked
 again right before the build: an instance that a request starts meanwhile
 waits for the build, and has the deployment refused the same way.
 
+### `deploy.migration_failed`
+
+HTTP none. Fault: bundle.
+
+The version has a function that changes the project's database, its
+migration, and that function did not succeed. The Hub runs it once in each
+deployment, after the environment is ready and before the first instance of
+the new version starts. The message gives the exit code. The function's
+output is in the log of the deployment.
+
+The previous version is still active. A part of the changes may already be
+in the database, and the Hub does not undo them. Correct the migration and
+deploy again: the next deployment runs the function again, so it must be able
+to go on from there.
+
+### `deploy.migration_timeout`
+
+HTTP none. Fault: bundle.
+
+The migration of the new version took longer than the operator lets it run
+(`elixir.migrate_timeout`, 10 minutes by default, and never longer than
+`limits.run_timeout`). The Hub asked it to end, and ended it by force where
+it did not do so within 10 seconds.
+
+The previous version is still active. A part of the changes may already be
+in the database, and the Hub does not undo them. Make the migration shorter,
+for example by splitting it over two deployments, or ask the operator for
+more time. Then deploy again.
+
 ### `deploy.unchecked_replace`
 
 HTTP none. Fault: hub.

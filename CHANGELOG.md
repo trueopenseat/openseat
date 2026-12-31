@@ -11,6 +11,17 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Elixir builds
 
+- A deployment can run a command of the new version once, before that
+  version's first instance starts. It is for the function that changes an
+  Elixir project's database. The version before serves meanwhile and stays
+  active when the command fails (`deploy.migration_failed`) or takes longer
+  than `elixir.migrate_timeout` (`deploy.migration_timeout`). A rollback, a
+  rebuild, a restart and a change of settings or secrets do not run it. The
+  deployment has the new state `migrating` and the new phase `migrate`, and
+  the run has the new trigger `migrate`. No content type uses it yet.
+- On the `process` backend, a run past its time limit is now asked to end
+  (`SIGTERM`) and has 10 seconds before it is ended by force, as on the
+  `systemd` backend. It was ended by force at once.
 - The package and the image hold a new program,
   `/usr/lib/openseat/openseat-mix`. It will fetch the packages of an Elixir
   build, check them against `mix.lock` and unpack them inside the build's

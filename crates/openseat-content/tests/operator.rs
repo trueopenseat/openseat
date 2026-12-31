@@ -1493,3 +1493,66 @@ fn registry_job_plan() -> VersionPlan {
         )
         .unwrap()
 }
+
+/// A migration is not undone by a rollback, so only the type that the Hub
+/// ships may ask for one (EL5): not another built-in type, and not an
+/// operator's definition.
+#[test]
+fn only_the_built_in_type_elixir_may_give_before_start() {
+    let text = |name: &str| {
+        format!(
+            r#"content_type(name = "{name}", api_version = 1, definition_version = "1.0.0",
+    kind = "service")
+def detect(bundle):
+    return None
+def plan(ctx):
+    return service_plan(
+        environment = elixir_mix(lockfile = "mix.lock"),
+        launch = launch(command = ["{{env}}/bin/x", "{{socket}}"], listen = unix_socket()),
+        readiness = http_get("/"),
+        routing = routing(websocket = True),
+        before_start = ["{{env}}/bin/x", "eval"],
+    )
+"#
+        )
+    };
+    let bundle = MemoryBundle::new().with_file("mix.lock", "%{}");
+    let plan = |registry: &Registry, name: &str| {
+        registry.plan(name, &bundle, &runtime(&[]), &space(), &platform())
+    };
+
+    let elixir = text("elixir");
+    let other = text("other");
+    let ours = Registry::load(
+        &[
+            openseat_content::DefinitionSource::new("elixir.star", &elixir),
+            openseat_content::DefinitionSource::new("other.star", &other),
+        ],
+        Limits::default(),
+    )
+    .unwrap();
+    let given = plan(&ours, "elixir").unwrap().into_service();
+    assert_eq!(
+        given.before_start,
+        Some(vec!["{env}/bin/x".to_owned(), "eval".to_owned()])
+    );
+    let refused = plan(&ours, "other").unwrap_err();
+    assert_eq!(refused.code, ErrorCode::PlanScriptError);
+    assert!(
+        refused
+            .message
+            .ends_with("before_start in service_plan() is only for the built-in type `elixir`"),
+        "{}",
+        refused.message
+    );
+
+    let registry = Registry::builtin().unwrap();
+    replace(&registry, &[("operators.star", &text("operators"))]);
+    let refused = plan(&registry, "operators").unwrap_err();
+    assert_eq!(refused.code, ErrorCode::PlanScriptError);
+    assert!(
+        refused.message.contains("before_start"),
+        "{}",
+        refused.message
+    );
+}
