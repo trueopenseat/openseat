@@ -22,6 +22,7 @@ use openseat_types::helper_protocol::UnitState;
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 /// Why instances with network access cannot run on this host, or `None`
@@ -182,9 +183,18 @@ pub fn prepare_dir(dir: &Path) -> Result<(), String> {
         .map_err(|e| say("set the mode of", e))?;
     // A host without the file has no resolver; instances then have none.
     let host = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    write_resolv_conf(dir, &unit::resolv_conf_text(&host))
+}
+
+/// Replaces the resolver configuration in one step, for units that start
+/// meanwhile. One at a time: two would share the new file's name, and one
+/// would find it gone.
+fn write_resolv_conf(dir: &Path, text: &str) -> Result<(), String> {
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let file = dir.join(unit::RESOLV_CONF_NAME);
     let fresh = dir.join(".resolv.conf.new");
-    std::fs::write(&fresh, unit::resolv_conf_text(&host))
+    std::fs::write(&fresh, text)
         .and_then(|()| std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o644)))
         .and_then(|()| std::fs::rename(&fresh, &file))
         .map_err(|e| format!("cannot write `{}`: {e}", file.display()))
@@ -590,5 +600,24 @@ mod pasta_tests {
         // A directory of that name is not the program.
         assert!(pasta_missing(Path::new("/usr")).is_some());
         assert_eq!(pasta_missing(Path::new("/proc/self/exe")), None);
+    }
+
+    #[test]
+    fn units_that_start_at_the_same_time_all_write_the_resolver_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..200 {
+                        write_resolv_conf(dir.path(), "nameserver 192.0.2.1\n").unwrap();
+                    }
+                });
+            }
+        });
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [unit::RESOLV_CONF_NAME]);
     }
 }
