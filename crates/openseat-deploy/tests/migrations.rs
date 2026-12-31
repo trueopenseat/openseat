@@ -1481,12 +1481,9 @@ async fn the_lines_of_the_socket_end_the_message_after_a_migration() {
         "{said}"
     );
     let (before, _) = said.split_once("\n\n").unwrap();
-    for part in [
-        "No version of this space is active yet. The migration of this deployment succeeded, \
-         and its changes stay in the database. An Elixir application must listen",
-    ] {
-        assert!(before.contains(part), "{said}");
-    }
+    let then = "No version of this space is active yet. The migration of this deployment \
+                succeeded, and its changes stay in the database. An Elixir application must listen";
+    assert!(before.contains(then), "{said}");
     assert!(!said.contains("previous version"), "{said}");
 }
 
