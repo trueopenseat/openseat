@@ -3,7 +3,7 @@
 
 use crate::error::{Error, Result};
 use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -22,6 +22,18 @@ pub fn random_token() -> Result<String> {
     let mut bytes = Zeroizing::new([0u8; TOKEN_BYTES]);
     fill_random(bytes.as_mut())?;
     Ok(URL_SAFE_NO_PAD.encode(bytes.as_ref()))
+}
+
+/// The random bytes in a value of [`random_key_base`].
+const KEY_BASE_BYTES: usize = 48;
+
+/// A new `SECRET_KEY_BASE` for a Phoenix application: 48 random bytes as 64
+/// characters of base64, the least that Phoenix takes. The value is wiped
+/// when dropped.
+pub fn random_key_base() -> Result<Zeroizing<String>> {
+    let mut bytes = Zeroizing::new([0u8; KEY_BASE_BYTES]);
+    fill_random(bytes.as_mut())?;
+    Ok(Zeroizing::new(STANDARD.encode(bytes.as_ref())))
 }
 
 /// The characters of a token of Posit Connect's form.
@@ -90,6 +102,17 @@ mod tests {
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         );
         assert_eq!(URL_SAFE_NO_PAD.decode(&t).unwrap().len(), TOKEN_BYTES);
+    }
+
+    #[test]
+    fn a_key_base_is_48_random_bytes_in_64_characters() {
+        let mut seen = HashSet::new();
+        for _ in 0..1000 {
+            let value = random_key_base().unwrap();
+            assert_eq!(value.len(), 64);
+            assert_eq!(STANDARD.decode(value.as_bytes()).unwrap().len(), 48);
+            assert!(seen.insert(value.to_string()));
+        }
     }
 
     #[test]

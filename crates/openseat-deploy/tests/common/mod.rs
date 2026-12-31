@@ -1095,7 +1095,7 @@ impl Hub {
 
     /// A Hub process whose set has the host's backend, named `default`,
     /// and `others` beside it. It takes nothing for left to adopt.
-    fn on_set(
+    pub fn on_set(
         host: Host,
         config: DeployConfig,
         settings: BuildSettings,

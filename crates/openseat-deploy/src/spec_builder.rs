@@ -31,9 +31,9 @@ type Env = BTreeMap<String, String>;
 /// its environment.
 const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
-/// The five sources of an instance's environment, in the order of the
-/// core specification, section 9: where two set one name, the earlier
-/// field wins.
+/// The sources of an instance's environment, in the order of the core
+/// specification, section 9, with the values the Hub made between the fourth
+/// and the fifth: where two set one name, the earlier field wins.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EnvSources {
     /// 1. What the Hub provides, and what the environment kind needs.
@@ -44,6 +44,9 @@ pub struct EnvSources {
     pub plain: Env,
     /// 4. The plan's variables, set by the content type.
     pub plan: Env,
+    /// The values the Hub made for the space
+    /// ([`crate::Deployer::generated_env`]).
+    pub generated: Env,
     /// 5. The operator's defaults for every instance.
     pub server_defaults: Env,
 }
@@ -55,6 +58,7 @@ impl EnvSources {
         let mut env = Env::new();
         for source in [
             &self.server_defaults,
+            &self.generated,
             &self.plan,
             &self.plain,
             &self.secrets,
@@ -95,6 +99,11 @@ pub struct SpecInputs {
     /// The secrets, opened.
     pub secrets: Env,
     pub secrets_revision: u64,
+    /// The values the Hub made for the space, opened
+    /// ([`crate::Deployer::generated_env`]). They are no part of the spec's
+    /// hash: one never changes, and giving way to a secret or a variable, or
+    /// coming back, is a change of those, which the hash covers.
+    pub generated: Env,
     /// The image id the version runs on (stage 4.3, `versions.image_id`).
     /// The spec and its hash take it from here alike (C125(4)).
     pub image: Option<String>,
@@ -324,8 +333,8 @@ struct Template {
     command: Vec<String>,
     workdir: String,
     plan_env: Env,
-    /// Sources 1, 2, 3 and 5; the plan's variables are added per instance,
-    /// because they may name the socket.
+    /// All but the plan's variables, which are added per instance, because
+    /// they may name the socket.
     sources: EnvSources,
     bundle_path: PathBuf,
     env_path: PathBuf,
@@ -494,6 +503,7 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
             secrets: inputs.secrets,
             plain: effective.env.clone(),
             plan: Env::new(),
+            generated: inputs.generated,
             server_defaults,
         },
         bundle_path: inputs.bundle_path,
@@ -561,6 +571,8 @@ pub struct RunInputs {
     pub interpreter_path: Option<PathBuf>,
     /// The secrets, opened.
     pub secrets: Env,
+    /// As [`SpecInputs::generated`].
+    pub generated: Env,
     /// The values of the version's parameters, complete (stage 3d). Empty
     /// for a version that declares none.
     pub params: ParamValues,
@@ -577,7 +589,7 @@ pub struct RunInputs {
 }
 
 /// The spec of one run: the plan's command with its placeholders
-/// replaced, and the environment from the same five sources as an
+/// replaced, and the environment from the same sources as an
 /// instance's.
 ///
 /// Errors: `plan.tool_unavailable` for a tool the plan names and the
@@ -715,6 +727,7 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         secrets: inputs.secrets,
         plain: inputs.settings.env.clone(),
         plan: plan_env,
+        generated: inputs.generated,
         server_defaults,
     };
     Ok(RunSpec {
@@ -927,6 +940,7 @@ mod tests {
             space_data_path: "/data/spaces/s/data".into(),
             secrets: Env::new(),
             secrets_revision: 0,
+            generated: Env::new(),
             image: None,
             volumes: Vec::new(),
         }
@@ -1337,6 +1351,7 @@ mod tests {
                 env_path: Some("/data/envs/abab".into()),
                 interpreter_path: Some(interpreter.into()),
                 secrets: Env::new(),
+                generated: Env::new(),
                 params: Default::default(),
                 variant: String::new(),
                 image: None,
@@ -1723,6 +1738,7 @@ mod tests {
                 env_path: Some("/data/envs/abab".into()),
                 interpreter_path: Some(toolchain.into()),
                 secrets: Env::new(),
+                generated: Env::new(),
                 params: Default::default(),
                 variant: String::new(),
                 image: None,
