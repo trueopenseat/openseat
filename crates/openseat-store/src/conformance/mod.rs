@@ -173,14 +173,36 @@ where
     .await;
 }
 
-/// The cases of the values the Hub makes for spaces, for [`run`]: apart as
-/// [`run_volumes`] is.
-async fn run_generated<S, F, Fut>(open: &F)
+/// The cases of reading and writing most kinds of row, for [`run`]: apart
+/// for the reason of [`run_volumes`].
+async fn run_rows<S, F, Fut>(open: &F)
 where
     S: Store + Clone + 'static,
     F: Fn() -> Fut,
     Fut: Future<Output = S>,
 {
+    boxed(crud::groups_and_identities, &open().await).await;
+    boxed(crud::groups_of_a_source, &open().await).await;
+    boxed(crud::the_last_identity_takes_its_groups, &open().await).await;
+    boxed(crud::provider_records, &open().await).await;
+    boxed(crud::device_codes, &open().await).await;
+    boxed(crud::device_code_starts, &open().await).await;
+    boxed(crud::tokens, &open().await).await;
+    boxed(crud::login_attempts, &open().await).await;
+    boxed(crud::reserved_login_attempts, &open().await).await;
+    boxed(crud::sessions, &open().await).await;
+    boxed(crud::dashboard_tokens, &open().await).await;
+    boxed(crud::reviews, &open().await).await;
+    boxed(crud::access_rules, &open().await).await;
+    boxed(crud::secrets, &open().await).await;
+    boxed(crud::bundles_and_deployments, &open().await).await;
+    boxed(crud::changes, &open().await).await;
+    boxed(crud::versions, &open().await).await;
+    boxed(crud::serving_uploaded, &open().await).await;
+    boxed(crud::served_trees, &open().await).await;
+    boxed(crud::typeless_spaces_and_external_names, &open().await).await;
+    boxed(crud::foreign_bundles, &open().await).await;
+    boxed(crud::secrets_changed_together, &open().await).await;
     boxed(generated::a_generated_value_is_stored_once, &open().await).await;
     boxed(generated::a_value_made_at_once_is_one, &open().await).await;
 }
@@ -340,30 +362,8 @@ where
     .await;
     boxed(races::an_offer_is_accepted_once, &open().await).await;
     Box::pin(run_volumes(&open)).await;
-    Box::pin(run_generated(&open)).await;
     boxed(roles::a_space_s_access_is_written_together, &open().await).await;
-    boxed(crud::groups_and_identities, &open().await).await;
-    boxed(crud::groups_of_a_source, &open().await).await;
-    boxed(crud::the_last_identity_takes_its_groups, &open().await).await;
-    boxed(crud::provider_records, &open().await).await;
-    boxed(crud::device_codes, &open().await).await;
-    boxed(crud::device_code_starts, &open().await).await;
-    boxed(crud::tokens, &open().await).await;
-    boxed(crud::login_attempts, &open().await).await;
-    boxed(crud::reserved_login_attempts, &open().await).await;
-    boxed(crud::sessions, &open().await).await;
-    boxed(crud::dashboard_tokens, &open().await).await;
-    boxed(crud::reviews, &open().await).await;
-    boxed(crud::access_rules, &open().await).await;
-    boxed(crud::secrets, &open().await).await;
-    boxed(crud::bundles_and_deployments, &open().await).await;
-    boxed(crud::changes, &open().await).await;
-    boxed(crud::versions, &open().await).await;
-    boxed(crud::serving_uploaded, &open().await).await;
-    boxed(crud::served_trees, &open().await).await;
-    boxed(crud::typeless_spaces_and_external_names, &open().await).await;
-    boxed(crud::foreign_bundles, &open().await).await;
-    boxed(crud::secrets_changed_together, &open().await).await;
+    Box::pin(run_rows(&open)).await;
     boxed(runs::runs, &open().await).await;
     boxed(runs::a_runs_values_are_kept, &open().await).await;
     boxed(runs::outputs_and_the_pointer, &open().await).await;
