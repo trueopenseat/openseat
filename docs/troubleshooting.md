@@ -677,6 +677,14 @@ HTTP 409. Fault: caller.
 The space has a deployment or change in progress. Wait for it to end, or run
 `openseat deploy --wait` to queue behind it.
 
+A deployment ends with this code when its migration waited for too long to
+start. The message says for what: a free place for a run
+(`limits.concurrent_runs`), or an earlier migration of the space that may
+still be running, because two never run at the same time. Nothing was run and
+the database was not changed by it. Deploy again later. When the message
+names an earlier migration, that one ends at the latest a few minutes after
+`elixir.migrate_timeout`.
+
 An upload of a foreign bundle gets this code when the space already holds
 8 uploaded archives: one per person who uploaded, and those that
 deployments still wait for. Wait for those deployments to end, or for the
@@ -709,15 +717,34 @@ The Hub refused the archive. The detail says why:
 HTTP none. Fault: hub.
 
 The Hub stopped while the deployment or change was in progress. Nothing was
-activated; the version that was active is still active. Deploy again.
+activated; the version that was active is still active. A space that had no
+active version has none yet. Deploy again.
+
+If the deployment had reached its migration (the phase `migrate` in its log),
+a part of the changes may already be in the database, and the Hub does not
+undo them. The Hub that takes over stops a migration that is still running.
+The next deployment runs the migration again. A commit of a followed source
+is deployed again without a request, and migrates again.
 
 ### `deploy.cancelled`
 
 HTTP none. Fault: caller.
 
 The deployment was cancelled before it ended, for example because the space
-was deleted while it ran. Nothing was activated. Deploy again if you still
-want it.
+was deleted while it ran. Nothing was activated: the previous version is
+still active, and a space that had no active version has none yet. Deploy
+again if you still want it.
+
+Once the deployment had reached its migration, the message says how far that
+had come:
+
+*   **"cancelled before its migration started"**: the database was not
+    changed by it.
+*   **"cancelled during its migration"**: a part of the changes may already
+    be in the database, and the Hub does not undo them. The next deployment
+    runs the migration again.
+*   **"The migration of this deployment succeeded"**: its changes stay in the
+    database.
 
 It is also refused when its environment was built for another platform and
 must be built again in its place, but instances or runs on this node still
@@ -738,9 +765,10 @@ deployment, after the environment is ready and before the first instance of
 the new version starts. The message gives the exit code. The function's
 output is in the log of the deployment.
 
-The previous version is still active. A part of the changes may already be
-in the database, and the Hub does not undo them. Correct the migration and
-deploy again: the next deployment runs the function again, so it must be able
+The previous version is still active, or the space has no active version yet
+if this was its first deployment. A part of the changes may already be in the
+database, and the Hub does not undo them. Correct the migration and deploy
+again: the next deployment runs the function again, so it must be able
 to go on from there.
 
 ### `deploy.migration_timeout`
@@ -750,9 +778,11 @@ HTTP none. Fault: bundle.
 The migration of the new version took longer than the operator lets it run
 (`elixir.migrate_timeout`, 10 minutes by default, and never longer than
 `limits.run_timeout`). The Hub asked it to end, and ended it by force where
-it did not do so within 10 seconds.
+it did not do so within 10 seconds. The message names the one of the two keys
+that applied.
 
-The previous version is still active. A part of the changes may already be
+The previous version is still active, or the space has no active version yet
+if this was its first deployment. A part of the changes may already be
 in the database, and the Hub does not undo them. Make the migration shorter,
 for example by splitting it over two deployments, or ask the operator for
 more time. Then deploy again.
@@ -1423,6 +1453,13 @@ may still be going on that node, or may have ended with nothing to say
 how, so it is not tried again, whatever `retries` says. Look at what it
 changed, then start it again with `openseat run <space>`. When the node
 comes back it stops the run and removes what is left of it.
+
+A deployment ends with this code when the run of its migration was lost. The
+Hub does not know how far the migration came. A part of the changes may
+already be in the database, and the Hub does not undo them. The migration is
+not tried again by itself, also when the deployment came from a followed
+source. Look at the database, then deploy again: that runs the migration
+again.
 
 The message "the run was stopped by a signal, and the Hub did not stop
 it" means that the run's unit was ended by a terminating signal that

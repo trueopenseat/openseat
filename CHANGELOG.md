@@ -18,10 +18,15 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   than `elixir.migrate_timeout` (`deploy.migration_timeout`). A rollback, a
   rebuild, a restart and a change of settings or secrets do not run it. The
   deployment has the new state `migrating` and the new phase `migrate`, and
-  the run has the new trigger `migrate`.
+  the run has the new trigger `migrate`. A migration runs only while its
+  deployment does, on every node, and two migrations of one space never run
+  at the same time. One that waits says so in the deployment's log.
 - On the `process` backend, a run past its time limit is now asked to end
   (`SIGTERM`) and has 10 seconds before it is ended by force, as on the
   `systemd` backend. It was ended by force at once.
+- The last output of a run is no longer lost from a deployment's log when it
+  comes just before the end of the run or has no line end. This is so for the
+  render of a deployment too.
 - A build that is cancelled, or stopped by the deployment's time limit, no
   longer leaves its scratch directory until the Hub starts again. This is so
   for every kind of environment.

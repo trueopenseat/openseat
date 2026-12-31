@@ -461,6 +461,25 @@ see [`deploy.migration_failed`](./troubleshooting.md#deploymigration_failed).
 A part of the changes may then be in the database, and the next deployment
 runs the function again. The migrations of Ecto go on where they stopped.
 
+The Hub makes no copy of the database before the migration. Make your own copy
+before a change that removes or rewrites data. Change the database in two
+deployments: the first one adds what the new version needs, and a later one
+removes what no version uses any more. Then the version before works during
+the migration, and after a rollback.
+
+Two migrations of one space never run at the same time. A migration that has
+to wait, for an earlier one or for a free place for a run, says so in the
+deployment's log. If it waits too long, the deployment fails and nothing was
+run. If the deployment is cancelled, or its Hub stops, the migration is
+stopped too.
+
+When the Hub stops during the deployment of a commit that the space
+[follows](./deploy-from-git.md), it deploys that commit again without a request, and
+the migration runs again. Ecto keeps a list of the migrations that ran, so it
+runs only the others. A function of your own must be able to run twice. After
+a migration that failed, took too long or was lost, the commit is not tried
+again.
+
 A rollback, a restart, a rebuild and a change of settings or secrets do not
 run it. A rollback does not undo what it changed.
 
