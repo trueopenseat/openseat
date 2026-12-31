@@ -102,8 +102,9 @@ def _names_task(text, task):
     if "." in task:
         return False
     for before in [" ", "\t", "\n", "[", ","]:
-        if "%s%s: " % (before, task) in text:
-            return True
+        for after in [" ", "\t", "\n", "\r"]:
+            if before + task + ":" + after in text:
+                return True
     return False
 
 def _assets(ctx):
@@ -128,16 +129,31 @@ def _assets(ctx):
         _invalid("`[runtime] assets` is `%s`, and no `mix.exs` of the project names that task; add it to `aliases`, or set `assets = \"\"` to build none" % task)
     return None
 
+def _has_entry(text, name):
+    # Whether a mix.lock has an entry for the package. Mix writes `%{`, then
+    # each entry on a line of its own that begins with the quoted name, and
+    # `}`; it never writes a lock on one line. Of a lock that a person put on
+    # one line only the first entry is seen. A comment is no entry, and the
+    # dependencies of a package are written as atoms.
+    key = "\"%s\":" % name
+    if key not in text:
+        return False
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("%{"):
+            line = line[2:].strip()
+        if line.startswith(key):
+            return True
+    return False
+
 def detect(bundle):
     if not bundle.has("mix.exs"):
         return None
     text = bundle.text("mix.lock")
     if text == None:
         return None
-    # An entry begins with its quoted name. The dependencies of a package
-    # are written as atoms, so they are not taken for entries.
     for name in _LIBRARIES:
-        if "\"%s\":" % name in text:
+        if _has_entry(text, name):
             return match(reason = "mix.lock names " + name, priority = 0)
     return None
 

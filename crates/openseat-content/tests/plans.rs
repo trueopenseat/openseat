@@ -1637,6 +1637,20 @@ fn elixir_is_detected_by_its_web_library() {
         let found = detected_types(&with_lock(locked(names)));
         assert!(found.is_empty(), "{names:?}: {found:?}");
     }
+    // An entry begins its line, or stands behind the `%{` that does: a
+    // comment, or a text inside another entry, is none.
+    for (lock, found) in [
+        ("%{\n\t\"phoenix\": {:hex}\n}\n", true),
+        ("%{\r\n  \"phoenix\": {:hex},\r\n}\r\n", true),
+        ("%{\"phoenix\": {:hex}}", true),
+        ("  %{ \"phoenix\": {:hex}}", true),
+        ("%{\n  # \"phoenix\": {:hex},\n}\n", false),
+        ("# %{\"phoenix\": {:hex}}\n%{\n}\n", false),
+        ("%{\n  \"jason\": {:hex}, # \"phoenix\": {:hex}\n}\n", false),
+    ] {
+        let types = detected_types(&with_lock(lock.to_owned()));
+        assert_eq!(types == ["elixir"], found, "{lock}");
+    }
     // Both files are at the root.
     for (exs, lock) in [("mix.exs", "x/mix.lock"), ("x/mix.exs", "mix.lock")] {
         let bundle = MemoryBundle::new()
@@ -1792,6 +1806,9 @@ fn assets_are_built_only_where_mix_exs_names_the_task() {
         ("      [build_web: [\"x\"]]", "build_web"),
         ("      \"build_web\": [\"x\"]", "build_web"),
         ("      a: 1,build_web: 2", "build_web"),
+        ("      build_web:\n        [\"x\"]", "build_web"),
+        ("      build_web:\r\n        [\"x\"]", "build_web"),
+        ("      build_web:\t[\"x\"]", "build_web"),
     ] {
         let bundle = elixir_project(aliases, &[]);
         assert_eq!(
