@@ -2198,9 +2198,9 @@ fn a_deployment_in_progress_is_refused_unless_wait_is_given() {
     assert!(ran.stderr.contains("deploy.cancelled"), "{ran:#?}");
 }
 
-#[cfg(unix)]
 /// What `openseat deploy` says when Ctrl-C ends it. The first connection to
 /// the log gives these frames and ends; the next one stays open and silent.
+#[cfg(unix)]
 fn interrupted(first: Vec<SseFrame>) -> String {
     use std::io::Read;
     use std::process::Stdio;
@@ -2249,6 +2249,7 @@ fn interrupted(first: Vec<SseFrame>) -> String {
     stderr
 }
 
+#[cfg(unix)]
 #[test]
 fn interrupting_deploy_leaves_the_deployment_running_and_says_how_to_follow() {
     let events = vec![phase(Phase::Migrate, PhaseStatus::Started)];
@@ -2269,6 +2270,7 @@ fn interrupting_deploy_leaves_the_deployment_running_and_says_how_to_follow() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn interrupting_a_migration_warns_after_a_status_it_does_not_know() {
     let status = |name: &str, status: &str| {
