@@ -557,8 +557,14 @@ async fn a_space_that_never_started_gets_out_with_a_secret_too() {
     let ended = hub.finish(begun.id).await;
     let error = hub.deployer.deployment_error(&ended).unwrap();
     assert!(error.message.contains(NAME), "{}", error.message);
-    hub.succeeded(&set(&hub, &space, OWN, false).await).await;
-    deploy(&hub, &space, "", "# one\n").await;
+    // A plain variable does it too, on a Hub that refuses secrets.
+    let plain = format!("[launch]\nenv = {{ {NAME} = \"plain\" }}\n");
+    deploy(&hub, &space, &plain, "# one\n").await;
+    assert_eq!(given(&hub, &space).await.unwrap(), "plain");
+    let old = ready(&hub, &space, None).await;
+    let change = set(&hub, &space, OWN, false).await;
+    assert_eq!(after(&hub, &space, &old, &change).await.unwrap(), OWN);
+    deploy(&hub, &space, "", "# two\n").await;
     assert_eq!(given(&hub, &space).await.unwrap(), OWN);
 }
 
