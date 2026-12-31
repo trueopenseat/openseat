@@ -351,6 +351,13 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Changes
 
+- The configuration lists Elixir toolchains (`[[interpreters.elixir]]`), the
+  tools that build a project's assets (`[[elixir.tools]]`), the Hex repository
+  (`repositories.hex`), the limits of a build (`[builds.elixir]`) and
+  `elixir.migrate_timeout`. `openseat-hub check` examines what is listed, and
+  `openseat-hub detect-interpreters` finds Elixir in `/usr` and `/opt`. Nothing
+  is built with them yet. In a cluster, upgrade every node before you set one:
+  an older Hub or helper refuses a file with a key it does not know.
 - Galaxies: a group of spaces that belongs to a team, with members and
   roles of its own ([docs/galaxies.md](docs/galaxies.md)). An administrator
   makes one with `openseat galaxy create`. `openseat deploy --galaxy` makes

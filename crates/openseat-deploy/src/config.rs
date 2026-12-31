@@ -131,7 +131,9 @@ pub struct StepTimeouts {
     /// Waiting for another deployment of the space, with `--wait`.
     pub queue: Duration,
     pub plan: Duration,
-    /// The whole restore; one build is also limited by `builds.timeout`.
+    /// The whole restore; one build is also limited by `builds.timeout`, or
+    /// by its kind's own key. Longer than the longer of `builds.timeout` and,
+    /// where Elixir is set up, `builds.elixir.timeout`.
     pub restore: Duration,
     /// Added to the space's `startup_timeout` for the start phase. The
     /// dispatcher applies `startup_timeout` itself; this is what remains
@@ -362,7 +364,7 @@ impl DeployConfig {
         };
         let host = openseat_exec::env::Platform::detect();
         let timeouts = StepTimeouts {
-            restore: config.builds.timeout.as_std() + Duration::from_secs(5 * 60),
+            restore: longest_build(config) + Duration::from_secs(5 * 60),
             ..StepTimeouts::default()
         };
         Self {
@@ -446,6 +448,18 @@ impl DeployConfig {
                 ..VolumeRules::in_dir(config.volumes_dir())
             },
         }
+    }
+}
+
+/// How long a build may take. An Elixir build counts where one can be: a Hub
+/// that sets nothing of Elixir waits as long as it did before.
+fn longest_build(config: &HubConfig) -> Duration {
+    let all = config.builds.timeout.as_std();
+    let elixir = &config.builds.elixir;
+    if config.interpreters.elixir.is_empty() && elixir.is_default() {
+        all
+    } else {
+        all.max(elixir.timeout.as_std())
     }
 }
 
@@ -601,6 +615,32 @@ mod tests {
                 base_path: String::new(),
             }
         );
+    }
+
+    #[test]
+    fn the_restore_step_waits_as_long_as_an_elixir_build_may_take() {
+        use openseat_types::config::ElixirInterpreter;
+        let restore = |hub: &HubConfig| DeployConfig::from_hub(hub, "node-1").timeouts.restore;
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+        let mut hub = HubConfig::default();
+        hub.builds.elixir.timeout = "3h".parse().unwrap();
+        assert!(restore(&hub) > minutes(180));
+        // The longer of the two counts.
+        hub.builds.timeout = "4h".parse().unwrap();
+        assert!(restore(&hub) > minutes(240));
+        // A Hub without Elixir waits as it did, also with a shorter
+        // `builds.timeout` than an Elixir build's default.
+        let mut plain = HubConfig::default();
+        assert_eq!(restore(&plain), minutes(35));
+        plain.builds.timeout = "10m".parse().unwrap();
+        assert_eq!(restore(&plain), minutes(15));
+        plain.interpreters.elixir.push(ElixirInterpreter {
+            version: "1.18.4".into(),
+            path: "/opt/elixir/bin/elixir".into(),
+            erlang: "/opt/erlang".into(),
+            mix_home: "/opt/mix".into(),
+        });
+        assert_eq!(restore(&plain), minutes(35));
     }
 
     #[test]

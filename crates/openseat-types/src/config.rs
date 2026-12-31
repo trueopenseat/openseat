@@ -687,6 +687,10 @@ pub struct BuildsConfig {
     /// while every key has its default.
     #[serde(skip_serializing_if = "RustBuildsConfig::is_default")]
     pub rust: RustBuildsConfig,
+    /// The limits of an Elixir build; not written while every key has its
+    /// default.
+    #[serde(skip_serializing_if = "ElixirBuildsConfig::is_default")]
+    pub elixir: ElixirBuildsConfig,
 }
 
 impl Default for BuildsConfig {
@@ -697,6 +701,7 @@ impl Default for BuildsConfig {
             memory: ByteSize::from_gib(8),
             timeout: Duration::from_mins(30),
             rust: RustBuildsConfig::default(),
+            elixir: ElixirBuildsConfig::default(),
         }
     }
 }
@@ -766,6 +771,45 @@ impl RustBuildsConfig {
     }
 }
 
+/// The least memory an Elixir build may be given: 256 MiB.
+pub const ELIXIR_MEMORY_FLOOR: u64 = 256 << 20;
+
+/// The `[builds.elixir]` table: the limits of an Elixir build (EL-19). None
+/// of them is read from `[builds]`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ElixirBuildsConfig {
+    /// How long a build may take: one deadline for the fetch and the
+    /// compile together.
+    pub timeout: Duration,
+    pub memory: ByteSize,
+    #[serde(deserialize_with = "crate::units::float::deserialize")]
+    pub cpu: f64,
+    /// The most a build may write to its scratch directory and its
+    /// environment together.
+    pub disk: ByteSize,
+    /// How many Elixir builds run at once.
+    pub concurrent: u32,
+}
+
+impl Default for ElixirBuildsConfig {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_mins(30),
+            memory: ByteSize::from_gib(4),
+            cpu: 4.0,
+            disk: ByteSize::from_gib(10),
+            concurrent: 1,
+        }
+    }
+}
+
+impl ElixirBuildsConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Reads an optional number the way `builds.cpu` is read.
 fn optional_cpu<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
     struct Number(f64);
@@ -808,6 +852,68 @@ impl RustConfig {
     }
 }
 
+/// The `[elixir]` table: what the operator sets for Elixir applications
+/// besides the toolchains and the limits of a build.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ElixirConfig {
+    /// How long the function of `[runtime] migrate` may run.
+    pub migrate_timeout: Duration,
+    /// The asset tools the operator installed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ElixirTool>,
+}
+
+impl Default for ElixirConfig {
+    fn default() -> Self {
+        Self {
+            migrate_timeout: Duration::from_mins(10),
+            tools: Vec::new(),
+        }
+    }
+}
+
+impl ElixirConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// One entry of `[[elixir.tools]]`: a program that builds a project's
+/// assets, which the project would otherwise download (EL-9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ElixirTool {
+    pub name: ElixirToolName,
+    /// For example `4.3.3`. It is part of the name a project looks for.
+    pub version: String,
+    /// The program itself.
+    pub path: PathBuf,
+}
+
+/// The asset tools a Phoenix project uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ElixirToolName {
+    Esbuild,
+    Tailwind,
+}
+
+impl ElixirToolName {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ElixirToolName::Esbuild => "esbuild",
+            ElixirToolName::Tailwind => "tailwind",
+        }
+    }
+}
+
+impl fmt::Display for ElixirToolName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The `[repositories]` table.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -828,6 +934,11 @@ pub struct RepositoriesConfig {
     /// Further Cargo registries a Rust build may use, besides `cargo`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cargo_registries: Vec<CargoRegistryConfig>,
+    /// The Hex repository of an Elixir build: an `https://` URL without a
+    /// `/` at the end. Its host must be in `allowed_hosts` for an Elixir
+    /// build to use it; that is checked when a build is planned.
+    #[serde(skip_serializing_if = "is_default_hex_repository")]
+    pub hex: String,
 }
 
 /// One entry of `[[repositories.cargo_registries]]`: a private Cargo
@@ -852,6 +963,13 @@ pub const DEFAULT_CARGO_REPOSITORY: &str = "sparse+https://index.crates.io/";
 /// The hosts of crates.io: its index and its downloads.
 pub const CRATES_IO_HOSTS: [&str; 2] = ["index.crates.io", "static.crates.io"];
 
+/// The Hex repository an Elixir build uses when none is named.
+pub const DEFAULT_HEX_REPOSITORY: &str = "https://repo.hex.pm";
+
+fn is_default_hex_repository(value: &String) -> bool {
+    value == DEFAULT_HEX_REPOSITORY
+}
+
 fn is_default_cargo_repository(value: &String) -> bool {
     value == DEFAULT_CARGO_REPOSITORY
 }
@@ -864,6 +982,7 @@ impl Default for RepositoriesConfig {
             r_platform: "noble".to_owned(),
             cargo: DEFAULT_CARGO_REPOSITORY.to_owned(),
             cargo_registries: Vec::new(),
+            hex: DEFAULT_HEX_REPOSITORY.to_owned(),
         }
     }
 }
@@ -878,6 +997,21 @@ pub struct Interpreter {
     pub path: PathBuf,
 }
 
+/// One installed Elixir with the Erlang, Hex and Rebar it is used with: an
+/// entry of `[[interpreters.elixir]]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ElixirInterpreter {
+    /// For example `1.18.4`.
+    pub version: String,
+    /// The `elixir` program, with `mix` beside it.
+    pub path: PathBuf,
+    /// The directory with `bin/erl`.
+    pub erlang: PathBuf,
+    /// The `MIX_HOME` with Hex and Rebar.
+    pub mix_home: PathBuf,
+}
+
 /// The `[interpreters]` table.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -888,6 +1022,8 @@ pub struct InterpretersConfig {
     /// beside it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rust: Vec<Interpreter>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub elixir: Vec<ElixirInterpreter>,
 }
 
 /// The `[tools]` table.
@@ -3208,6 +3344,9 @@ pub struct HubConfig {
     /// Off without the table. Not written out at its defaults.
     #[serde(skip_serializing_if = "RustConfig::is_default")]
     pub rust: RustConfig,
+    /// Not written out at its defaults.
+    #[serde(skip_serializing_if = "ElixirConfig::is_default")]
+    pub elixir: ElixirConfig,
     pub repositories: RepositoriesConfig,
     pub interpreters: InterpretersConfig,
     pub tools: ToolsConfig,
@@ -3273,6 +3412,7 @@ impl Default for HubConfig {
             defaults: DefaultsConfig::default(),
             builds: BuildsConfig::default(),
             rust: RustConfig::default(),
+            elixir: ElixirConfig::default(),
             repositories: RepositoriesConfig::default(),
             interpreters: InterpretersConfig::default(),
             tools: ToolsConfig::default(),
@@ -3414,6 +3554,31 @@ pub fn is_rust_version(version: &str) -> bool {
         && parts
             .iter()
             .all(|p| !p.is_empty() && p.len() <= 4 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// An Elixir version in `[[interpreters.elixir]]`: `1.18` or `1.18.4`.
+pub fn is_elixir_version(version: &str) -> bool {
+    is_numbers(version, 2..=3)
+}
+
+/// Whether `version` is so many numbers separated by dots.
+fn is_numbers(version: &str, count: std::ops::RangeInclusive<usize>) -> bool {
+    count.contains(&version.split('.').count())
+        && version
+            .split('.')
+            .all(|p| !p.is_empty() && p.len() <= 6 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether a build unit can be shown `path` as it is written: absolute,
+/// below `/`, without `.`, `..`, a trailing `/`, a `:` (which separates
+/// paths) or a control character.
+fn is_plain_path(path: &Path) -> bool {
+    path.to_str().is_some_and(|text| {
+        text.strip_prefix('/').is_some_and(|rest| {
+            rest.split('/')
+                .all(|part| !part.is_empty() && part != "." && part != "..")
+        }) && !text.chars().any(|c| c.is_control() || c == ':')
+    })
 }
 
 type Check = Result<(), ConfigError>;
@@ -4465,6 +4630,7 @@ impl HubConfig {
         if let Some(cpu) = r.cpu {
             positive_cpu("builds.rust.cpu", cpu)?;
         }
+        self.validate_elixir()?;
         // The default may be more than a small `limits.bundle_size`: such a
         // configuration, valid before this table was, stays valid (G-6). A
         // bundle over its own limit is refused first in any case.
@@ -4587,6 +4753,118 @@ impl HubConfig {
         self.validate_cargo_registries()
     }
 
+    fn validate_elixir(&self) -> Check {
+        let b = &self.builds.elixir;
+        ensure(
+            b.concurrent >= 1,
+            "builds.elixir.concurrent",
+            "must be at least 1",
+        )?;
+        ensure(
+            b.concurrent <= self.builds.concurrent,
+            "builds.elixir.concurrent",
+            "must not be greater than builds.concurrent, which is every build at once",
+        )?;
+        ensure(
+            b.disk >= ByteSize::from_gib(1),
+            "builds.elixir.disk",
+            "must be at least 1GiB",
+        )?;
+        ensure(
+            b.timeout >= Duration::from_mins(1),
+            "builds.elixir.timeout",
+            "must be at least 1m",
+        )?;
+        ensure(
+            b.memory.as_bytes() >= ELIXIR_MEMORY_FLOOR,
+            "builds.elixir.memory",
+            "must be at least 256MiB",
+        )?;
+        positive_cpu("builds.elixir.cpu", b.cpu)?;
+        ensure(
+            self.elixir.migrate_timeout >= Duration::from_secs(1),
+            "elixir.migrate_timeout",
+            "must be at least 1s",
+        )?;
+        let hex = &self.repositories.hex;
+        ensure(
+            https_url_host(hex).is_some() && !hex.ends_with('/') && !hex.contains(['?', '#']),
+            "repositories.hex",
+            "must be a URL that begins with https://, with a host name, an optional port and path, no user name or password, no `?` or `#`, and no `/` at the end",
+        )?;
+        let key = "elixir.tools";
+        let mut seen: Vec<(ElixirToolName, &str)> = Vec::new();
+        for tool in &self.elixir.tools {
+            let (name, version) = (tool.name, tool.version.as_str());
+            ensure(
+                is_numbers(version, 3..=3),
+                key,
+                &format!(
+                    "the version `{}` of `{name}` must be three numbers separated by dots, for example \"4.3.3\"",
+                    version.escape_default()
+                ),
+            )?;
+            ensure(
+                !seen.contains(&(name, version)),
+                key,
+                &format!("the version `{version}` of `{name}` is listed twice"),
+            )?;
+            seen.push((name, version));
+            ensure(
+                is_plain_path(&tool.path),
+                key,
+                &format!(
+                    "the `path` of `{name}` {version} must be a plain absolute path to the program: no `.` or `..` part, no `/` at the end, no `:` and no control character"
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_elixir_toolchains(&self) -> Check {
+        let key = "interpreters.elixir";
+        let mut versions: Vec<&str> = Vec::new();
+        for entry in &self.interpreters.elixir {
+            let version = entry.version.as_str();
+            ensure(
+                is_elixir_version(version),
+                key,
+                &format!(
+                    "the version `{}` must be a release such as \"1.18\" or \"1.18.4\"",
+                    version.escape_default()
+                ),
+            )?;
+            ensure(
+                !versions.contains(&version),
+                key,
+                &format!("the version `{version}` is listed twice"),
+            )?;
+            versions.push(version);
+            for (name, path) in [
+                ("path", &entry.path),
+                ("erlang", &entry.erlang),
+                ("mix_home", &entry.mix_home),
+            ] {
+                ensure(
+                    is_plain_path(path),
+                    key,
+                    &format!(
+                        "the `{name}` of version `{version}` must be a plain absolute path: no `.` or `..` part, no `/` at the end, no `:` and no control character"
+                    ),
+                )?;
+            }
+            ensure(
+                entry.path.file_name().is_some_and(|n| n == "elixir"),
+                key,
+                &format!(
+                    "the `path` of version `{version}`, `{}`, must name the program `elixir`",
+                    entry.path.display()
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
     fn validate_cargo_registries(&self) -> Check {
         let r = &self.repositories;
         let mut seen: Vec<(&str, &str)> = Vec::new();
@@ -4675,10 +4953,12 @@ impl HubConfig {
             .filter(|b| !b.kind.is_test())
             .all(|b| in_images(&b))
             && self.backends.iter().any(|b| in_images(&b));
-        if i.python.is_empty() && i.r.is_empty() && i.rust.is_empty() && !only_images {
+        let none =
+            i.python.is_empty() && i.r.is_empty() && i.rust.is_empty() && i.elixir.is_empty();
+        if none && !only_images {
             return Err(fail(
                 "interpreters",
-                "at least one interpreter is required; add an [[interpreters.python]], [[interpreters.r]] or [[interpreters.rust]] entry with `version` and `path` (`openseat-hub detect-interpreters` prints a starting list)",
+                "at least one interpreter is required; add an [[interpreters.python]], [[interpreters.r]], [[interpreters.rust]] or [[interpreters.elixir]] entry with `version` and `path` (`openseat-hub detect-interpreters` prints a starting list)",
             ));
         }
         for (key, list) in [("interpreters.python", &i.python), ("interpreters.r", &i.r)] {
@@ -4737,7 +5017,7 @@ impl HubConfig {
                 ),
             )?;
         }
-        Ok(())
+        self.validate_elixir_toolchains()
     }
 
     fn validate_rest(&self) -> Check {
@@ -7705,6 +7985,272 @@ path = "/usr/bin/python3.12"
         .unwrap();
     }
 
+    /// `tests/data/hub-default.toml` is what the release before Elixir wrote
+    /// for the defaults. An older node or helper refuses a key it does not
+    /// know, so nothing of Elixir may be in the text until it is set.
+    #[test]
+    fn a_configuration_without_elixir_is_written_as_before() {
+        let pinned = include_str!("../tests/data/hub-default.toml");
+        assert_eq!(toml::to_string(&HubConfig::default()).unwrap(), pinned);
+        // With the required keys set, only their lines differ.
+        let minimal = pinned
+            .replace("hub_host = \"\"", "hub_host = \"hub.example.com\"")
+            .replace(
+                "mode = \"subdomain\"\n",
+                "mode = \"subdomain\"\ndomain = \"example-apps.com\"\n",
+            )
+            .replace(
+                "python = []\nr = []\n",
+                "r = []\n\n[[interpreters.python]]\nversion = \"3.12\"\n\
+                 path = \"/usr/bin/python3.12\"\n",
+            );
+        let config = HubConfig::parse(MINIMAL).unwrap();
+        assert_eq!(toml::to_string(&config).unwrap(), minimal);
+        // The defaults written out in the file are no difference.
+        let spelled = HubConfig::parse(&format!(
+            "{MINIMAL}\n[elixir]\nmigrate_timeout = \"10m\"\n\
+             [repositories]\nhex = \"https://repo.hex.pm\"\n\
+             [builds.elixir]\ntimeout = \"30m\"\nmemory = \"4GiB\"\ncpu = 4\n\
+             disk = \"10GiB\"\nconcurrent = 1\n"
+        ))
+        .unwrap();
+        assert_eq!(toml::to_string(&spelled).unwrap(), minimal);
+        assert_eq!(
+            serde_json::to_string(&config.interpreters).unwrap(),
+            r#"{"python":[{"version":"3.12","path":"/usr/bin/python3.12"}],"r":[]}"#
+        );
+    }
+
+    /// The commented tables of the example can be used as they stand, and
+    /// show the defaults.
+    #[test]
+    fn the_example_shows_the_elixir_tables() {
+        let from = EXAMPLE.find("#   [[interpreters.elixir]]").unwrap();
+        let tables: String = EXAMPLE[from..]
+            .lines()
+            .take_while(|line| line.starts_with('#'))
+            .map(|line| line.trim_start_matches(['#', ' ']).to_owned() + "\n")
+            .collect();
+        let config = HubConfig::parse(&format!("{MINIMAL}\n{tables}")).unwrap();
+        assert_eq!(config.interpreters.elixir.len(), 1);
+        assert_eq!(config.elixir.tools.len(), 1);
+        assert_eq!(config.elixir.migrate_timeout, Duration::from_mins(10));
+        assert!(config.builds.elixir.is_default());
+        assert!(EXAMPLE.contains(&format!("#   hex = \"{DEFAULT_HEX_REPOSITORY}\"")));
+    }
+
+    #[test]
+    fn elixir_limits_have_their_own_defaults() {
+        let gib = ByteSize::from_gib;
+        let defaults = ElixirBuildsConfig {
+            timeout: Duration::from_mins(30),
+            memory: gib(4),
+            cpu: 4.0,
+            disk: gib(10),
+            concurrent: 1,
+        };
+        assert_eq!(HubConfig::parse(MINIMAL).unwrap().builds.elixir, defaults);
+        // They are not read from `[builds]`, and are no fault of a Hub that
+        // gives every build little.
+        let other = with(
+            "builds",
+            "memory = \"128MiB\"\ncpu = 1\ntimeout = \"5m\"\nconcurrent = 1",
+        );
+        assert_eq!(HubConfig::parse(&other).unwrap().builds.elixir, defaults);
+        // What is set is written back, and read again.
+        let own = HubConfig::parse(&with(
+            "builds.elixir",
+            "timeout = \"3h\"\nmemory = \"6GiB\"\ncpu = 2.5\ndisk = \"1GiB\"\nconcurrent = 2",
+        ))
+        .unwrap();
+        assert_eq!(
+            own.builds.elixir,
+            ElixirBuildsConfig {
+                timeout: Duration::from_mins(180),
+                memory: gib(6),
+                cpu: 2.5,
+                disk: gib(1),
+                concurrent: 2,
+            }
+        );
+        let written = toml::to_string(&own).unwrap();
+        assert_eq!(HubConfig::parse(&written).unwrap(), own);
+        for (line, key) in [
+            ("concurrent = 0", "builds.elixir.concurrent"),
+            ("concurrent = 3", "builds.elixir.concurrent"),
+            ("memory = \"128MiB\"", "builds.elixir.memory"),
+            ("disk = \"512MiB\"", "builds.elixir.disk"),
+            ("timeout = \"30s\"", "builds.elixir.timeout"),
+            ("cpu = 0", "builds.elixir.cpu"),
+            ("cpu = nan", "builds.elixir.cpu"),
+            ("flags = 1", "unknown field"),
+        ] {
+            let error = error_of(&with("builds.elixir", line));
+            assert!(error.contains(key), "{line}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_elixir_toolchain_entry_is_checked_when_the_file_is_read() {
+        const ELIXIR: &str = "/opt/elixir/1.18.4/bin/elixir";
+        const ERLANG: &str = "/opt/erlang/27.3.4";
+        const MIX: &str = "/opt/elixir/mix-1.18";
+        let table = |version: &str, path: &str, erlang: &str, mix_home: &str| {
+            format!(
+                "\n[[interpreters.elixir]]\nversion = \"{version}\"\npath = \"{path}\"\n\
+                 erlang = \"{erlang}\"\nmix_home = \"{mix_home}\"\n"
+            )
+        };
+        let entry = |version: &str, path: &str, erlang: &str, mix_home: &str| {
+            format!("{MINIMAL}{}", table(version, path, erlang, mix_home))
+        };
+        let good = entry("1.18.4", ELIXIR, ERLANG, MIX);
+        let config = HubConfig::parse(&good).unwrap();
+        assert_eq!(
+            config.interpreters.elixir,
+            [ElixirInterpreter {
+                version: "1.18.4".into(),
+                path: ELIXIR.into(),
+                erlang: ERLANG.into(),
+                mix_home: MIX.into(),
+            }]
+        );
+        let written = toml::to_string(&config).unwrap();
+        assert_eq!(HubConfig::parse(&written).unwrap(), config);
+        HubConfig::parse(&entry("1.18", "/usr/bin/elixir", "/usr", MIX)).unwrap();
+        // One Elixir toolchain alone is enough.
+        let none = MINIMAL.split("[[interpreters.python]]").next().unwrap();
+        HubConfig::parse(&format!("{none}{}", table("1.18.4", ELIXIR, ERLANG, MIX))).unwrap();
+
+        let key = "interpreters.elixir";
+        for bad in [
+            "",
+            "1",
+            "latest",
+            "1.18.4-otp-27",
+            "1.18.4.1",
+            "1..4",
+            "1.18.",
+        ] {
+            refused(&entry(bad, ELIXIR, ERLANG, MIX), key, "version");
+        }
+        for (path, erlang, mix_home, part) in [
+            ("/opt/elixir/bin/mix", ERLANG, MIX, "`elixir`"),
+            ("bin/elixir", ERLANG, MIX, "`path`"),
+            ("/opt/a/../b/bin/elixir", ERLANG, MIX, "`path`"),
+            (ELIXIR, "erlang", MIX, "`erlang`"),
+            (ELIXIR, "/opt/erlang:/opt/x", MIX, "`erlang`"),
+            (ELIXIR, "/", MIX, "`erlang`"),
+            (ELIXIR, ERLANG, "~/.mix", "`mix_home`"),
+            (ELIXIR, ERLANG, "/opt/mix/", "`mix_home`"),
+            (ELIXIR, ERLANG, "/opt/mix\\n", "`mix_home`"),
+        ] {
+            refused(&entry("1.18.4", path, erlang, mix_home), key, part);
+        }
+        refused(
+            &format!("{good}{}", table("1.18.4", ELIXIR, ERLANG, MIX)),
+            key,
+            "listed twice",
+        );
+        refused(
+            &good.replace(&format!("mix_home = \"{MIX}\"\n"), ""),
+            "mix_home",
+            "missing field",
+        );
+    }
+
+    #[test]
+    fn the_elixir_table_and_the_hex_repository_are_checked() {
+        let config = HubConfig::parse(MINIMAL).unwrap();
+        assert!(config.elixir.is_default());
+        assert_eq!(config.elixir.migrate_timeout, Duration::from_mins(10));
+        assert_eq!(config.repositories.hex, "https://repo.hex.pm");
+        let tool = |name: &str, version: &str, path: &str| {
+            format!(
+                "\n[[elixir.tools]]\nname = \"{name}\"\nversion = \"{version}\"\npath = \"{path}\"\n"
+            )
+        };
+        let two = format!(
+            "{MINIMAL}{}{}{}",
+            tool("tailwind", "4.3.3", "/opt/tools/tailwindcss-4.3.3"),
+            tool("tailwind", "3.4.17", "/opt/tools/tailwindcss-3.4.17"),
+            tool("esbuild", "0.25.4", "/opt/tools/esbuild"),
+        );
+        let config = HubConfig::parse(&two).unwrap();
+        assert_eq!(config.elixir.tools.len(), 3);
+        assert_eq!(
+            config.elixir.tools[0],
+            ElixirTool {
+                name: ElixirToolName::Tailwind,
+                version: "4.3.3".into(),
+                path: "/opt/tools/tailwindcss-4.3.3".into(),
+            }
+        );
+        let written = toml::to_string(&config).unwrap();
+        assert_eq!(HubConfig::parse(&written).unwrap(), config);
+        refused(
+            &format!("{two}{}", tool("esbuild", "0.25.4", "/opt/other")),
+            "elixir.tools",
+            "listed twice",
+        );
+        refused(
+            &format!("{MINIMAL}{}", tool("sass", "1.0.0", "/opt/sass")),
+            "sass",
+            "unknown variant",
+        );
+        // The version becomes part of a file's name.
+        for bad in ["", "4", "4.3", "../4.3.3", "v4.3.3", "4.3.3/x", "latest"] {
+            refused(
+                &format!("{MINIMAL}{}", tool("tailwind", bad, "/opt/tw")),
+                "elixir.tools",
+                "version",
+            );
+        }
+        for bad in ["tailwindcss", "/opt/../tw", "/"] {
+            refused(
+                &format!("{MINIMAL}{}", tool("tailwind", "4.3.3", bad)),
+                "elixir.tools",
+                "`path`",
+            );
+        }
+        refused(
+            &with("elixir", "migrate_timeout = \"0s\""),
+            "elixir.migrate_timeout",
+            "at least 1s",
+        );
+        refused(
+            &with("elixir", "migrate = true"),
+            "migrate",
+            "unknown field",
+        );
+
+        for good in [
+            "https://hex.example.test",
+            "https://hex.example.test:8443/a/b",
+        ] {
+            let set = HubConfig::parse(&with("repositories", &format!("hex = \"{good}\"")));
+            let written = toml::to_string(&set.unwrap()).unwrap();
+            assert!(written.contains(&format!("hex = \"{good}\"")), "{written}");
+        }
+        for bad in [
+            "",
+            "http://repo.hex.pm",
+            "https://",
+            "https://user:pw@hex.example.test",
+            "https://hex.example.test/",
+            "https://hex.example.test?a=b",
+            "https://hex.example.test/#a",
+            "https://hex.example.test/a b",
+            "https://hex.example.test:x",
+        ] {
+            refused(
+                &with("repositories", &format!("hex = \"{bad}\"")),
+                "repositories.hex",
+                "https://",
+            );
+        }
+    }
+
     #[test]
     fn a_configuration_without_rust_keys_serialises_as_before() {
         let config = HubConfig::parse(MINIMAL).unwrap();
@@ -9122,7 +9668,7 @@ volume_quota = "200GiB"
             "client_secret_file",
             "tls_client_key",
         ];
-        const NOT_CREDENTIALS: [&str; 15] = [
+        const NOT_CREDENTIALS: [&str; 17] = [
             "tls_cert",
             "cert",
             "ca_file",
@@ -9143,6 +9689,9 @@ volume_quota = "200GiB"
             "runtime_dir",
             // What spaces keep in their volumes (GX-67).
             "volumes_dir",
+            // An Elixir toolchain's Erlang, and its Hex and Rebar.
+            "erlang",
+            "mix_home",
         ];
         let example = include_str!("../hub.example.toml");
         let mut seen = Vec::new();

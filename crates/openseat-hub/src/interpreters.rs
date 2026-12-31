@@ -1,8 +1,9 @@
-//! `openseat-hub detect-interpreters`: finds the Python and R
+//! `openseat-hub detect-interpreters`: finds the Python, R, Rust and Elixir
 //! installations of the host and prints them as configuration to paste.
 //! The Hub never scans at start: the operator decides what is listed.
 
-use openseat_exec::env::toolchain;
+use openseat_exec::env::{elixir_toolchain, toolchain};
+use openseat_types::config::ElixirInterpreter;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -240,25 +241,224 @@ fn trusted_library(root: &Path, me: u32) -> std::result::Result<(), String> {
 /// Whether `real`, a real path, and every directory above it is owned by
 /// root or `me` and cannot be written by the group or others.
 fn trusted(real: &Path, me: u32) -> std::result::Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
     let mut at: Option<&Path> = Some(real);
     while let Some(entry) = at {
         let meta =
             std::fs::metadata(entry).map_err(|e| format!("{}: {}", entry.display(), e.kind()))?;
-        if meta.uid() != 0 && meta.uid() != me {
-            return Err(format!("`{}` belongs to another user", entry.display()));
-        }
-        let writable = meta.mode() & 0o022 != 0;
-        let sticky_dir = meta.is_dir() && meta.mode() & 0o1000 != 0;
-        if writable && !sticky_dir {
-            return Err(format!(
-                "`{}` can be written by its group or others",
-                entry.display()
-            ));
-        }
+        only_ours(entry, &meta, me)?;
         at = entry.parent();
     }
     Ok(())
+}
+
+/// Whether one entry is owned by root or `me` and cannot be written by the
+/// group or others.
+fn only_ours(entry: &Path, meta: &std::fs::Metadata, me: u32) -> std::result::Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    if meta.uid() != 0 && meta.uid() != me {
+        return Err(format!("`{}` belongs to another user", entry.display()));
+    }
+    let writable = meta.mode() & 0o022 != 0;
+    let sticky_dir = meta.is_dir() && meta.mode() & 0o1000 != 0;
+    if writable && !sticky_dir {
+        return Err(format!(
+            "`{}` can be written by its group or others",
+            entry.display()
+        ));
+    }
+    Ok(())
+}
+
+/// [`trusted`], and the same of everything in the directory `real`. A link
+/// in it is looked at where it points; one that points nowhere runs nothing.
+fn trusted_tree(real: &Path, me: u32) -> std::result::Result<(), String> {
+    trusted(real, me)?;
+    let mut dirs = vec![real.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let unread = |e: std::io::Error| format!("{}: {}", dir.display(), e.kind());
+        for entry in std::fs::read_dir(&dir).map_err(unread)? {
+            let path = entry.map_err(unread)?.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(unread)?;
+            if meta.is_symlink() {
+                if let Ok(target) = std::fs::canonicalize(&path) {
+                    trusted(&target, me)?;
+                }
+                continue;
+            }
+            only_ours(&path, &meta, me)?;
+            if meta.is_dir() {
+                dirs.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What a scan for Elixir found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ElixirScan {
+    /// One entry per version, sorted by version.
+    pub found: Vec<ElixirInterpreter>,
+    /// Installations that were not run or not listed, each with the reason.
+    pub skipped: Vec<String>,
+}
+
+/// The Elixir toolchains beneath `root`, which is `/` but in a test: each
+/// `bin/elixir` in `/usr`, `/usr/local`, and up to two levels below `/opt`,
+/// with the first Erlang and `MIX_HOME` of those places it works with.
+///
+/// As for Rust, an installation is run only when root or the user who runs
+/// this command owns all of it and nobody else can write to it, and what is
+/// checked, run and listed is its real place.
+pub fn elixir_toolchains_in(root: &Path) -> ElixirScan {
+    let mut scan = ElixirScan::default();
+    let me = rustix::process::geteuid().as_raw();
+    let mut places: Vec<PathBuf> = [
+        "usr",
+        "usr/local",
+        "usr/lib/elixir",
+        "usr/lib/erlang",
+        "usr/lib/mix",
+        "usr/local/lib/mix",
+    ]
+    .iter()
+    .map(|at| root.join(at))
+    .collect();
+    for dir in directories_in(&root.join("opt")) {
+        let below = directories_in(&dir);
+        places.push(dir);
+        places.extend(below);
+    }
+    let elixirs = installations(&places, "elixir");
+    if elixirs.is_empty() {
+        return scan;
+    }
+    let mut usable = |dirs: Vec<PathBuf>| -> Vec<PathBuf> {
+        dirs.into_iter()
+            .filter(|dir| match trusted_tree(dir, me) {
+                Ok(()) => true,
+                Err(why) => {
+                    scan.skipped
+                        .push(format!("{}: not run, {why}", dir.display()));
+                    false
+                }
+            })
+            .collect()
+    };
+    let elixirs = usable(elixirs);
+    // The newest first, as far as the directories' names tell.
+    let mut erlangs = usable(installations(&places, "erl"));
+    erlangs.sort_by(|a, b| b.cmp(a));
+    let mix_homes = usable(real_places(places.iter().filter(|dir| is_mix_home(dir))));
+    let mut found: BTreeMap<String, ElixirInterpreter> = BTreeMap::new();
+    for dir in elixirs {
+        let mut why = if erlangs.is_empty() {
+            "no Erlang was found in /usr or /opt".to_owned()
+        } else {
+            "no MIX_HOME with Hex and Rebar was found in /opt; make one as \
+             docs/configuration.md says"
+                .to_owned()
+        };
+        let probed = erlangs
+            .iter()
+            .flat_map(|erlang| mix_homes.iter().map(move |mix_home| (erlang, mix_home)))
+            .find_map(|(erlang, mix_home)| {
+                let mut entry = ElixirInterpreter {
+                    version: String::new(),
+                    path: dir.join("bin/elixir"),
+                    erlang: erlang.clone(),
+                    mix_home: mix_home.clone(),
+                };
+                match elixir_toolchain::probe(&entry) {
+                    Ok(probed) => {
+                        entry.version = probed.release;
+                        Some(entry)
+                    }
+                    Err(problem) => {
+                        why = problem;
+                        None
+                    }
+                }
+            });
+        match probed {
+            Some(entry) if openseat_types::config::is_elixir_version(&entry.version) => {
+                found.entry(entry.version.clone()).or_insert(entry);
+            }
+            Some(entry) => scan.skipped.push(format!(
+                "{}: not listed, its version `{}` is not one that [[interpreters.elixir]] takes",
+                dir.display(),
+                entry.version
+            )),
+            None => scan
+                .skipped
+                .push(format!("{}: not listed, {why}", dir.display())),
+        }
+    }
+    scan.found = found.into_values().collect();
+    scan
+}
+
+/// Whether `dir` has what Mix keeps in its home: archives, such as Hex, or
+/// Rebar. One that lacks either is probed all the same, to name what lacks.
+fn is_mix_home(dir: &Path) -> bool {
+    dir.join("archives").is_dir()
+        || directories_in(&dir.join("elixir"))
+            .iter()
+            .any(|minor| minor.join("rebar3").is_file())
+}
+
+fn directories_in(dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    found.sort();
+    found
+}
+
+/// The real places, each once, in the order given.
+fn real_places<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    for real in paths.filter_map(|path| std::fs::canonicalize(path).ok()) {
+        if !found.contains(&real) {
+            found.push(real);
+        }
+    }
+    found
+}
+
+/// The real directories above `bin/<program>` of `places`.
+fn installations(places: &[PathBuf], program: &str) -> Vec<PathBuf> {
+    let programs: Vec<PathBuf> = places
+        .iter()
+        .map(|dir| dir.join("bin").join(program))
+        .collect();
+    let above: Vec<PathBuf> = real_places(programs.iter())
+        .iter()
+        .filter(|real| real.is_file() && real.ends_with(Path::new("bin").join(program)))
+        .filter_map(|real| Some(real.parent()?.parent()?.to_path_buf()))
+        .collect();
+    above
+}
+
+/// The `[[interpreters.elixir]]` tables for what was found.
+pub fn elixir_to_toml(found: &[ElixirInterpreter]) -> String {
+    found
+        .iter()
+        .map(|entry| {
+            let path = |path: &Path| quoted(&path.to_string_lossy());
+            format!(
+                "[[interpreters.elixir]]\nversion = {}\npath = {}\nerlang = {}\nmix_home = {}\n\n",
+                quoted(&entry.version),
+                path(&entry.path),
+                path(&entry.erlang),
+                path(&entry.mix_home)
+            )
+        })
+        .collect()
 }
 
 /// `beta` for `beta-x86_64-unknown-linux-gnu`, and `nightly-2026-11-01` for
@@ -309,8 +509,14 @@ pub fn run_command() -> String {
         .map(|home| rust_toolchains_in(&home))
         .unwrap_or_default();
     let rust = scan.found;
-    if python.is_empty() && r.is_empty() && rust.is_empty() && scan.skipped.is_empty() {
-        return "# No Python, R or Rust interpreter was found on the PATH or in the usual places.\n\
+    let elixir = elixir_toolchains_in(Path::new("/"));
+    if python.is_empty()
+        && r.is_empty()
+        && rust.is_empty()
+        && scan.skipped.is_empty()
+        && elixir == ElixirScan::default()
+    {
+        return "# No Python, R, Rust or Elixir interpreter was found on the PATH or in the usual places.\n\
                 # Install one, then list it in hub.toml:\n\
                 #\n\
                 # [[interpreters.python]]\n\
@@ -319,11 +525,15 @@ pub fn run_command() -> String {
             .to_owned();
     }
     let mut out = format!(
-        "# Paste into hub.toml, and remove what publishers should not use.\n\n{}",
-        to_toml(&python, &r, &rust)
+        "# Paste into hub.toml, and remove what publishers should not use.\n\n{}{}",
+        to_toml(&python, &r, &rust),
+        elixir_to_toml(&elixir.found)
     );
     for line in &scan.skipped {
         out.push_str(&format!("# Rust toolchain {line}\n"));
+    }
+    for line in &elixir.skipped {
+        out.push_str(&format!("# Elixir installation {line}\n"));
     }
     if !r.is_empty() {
         out.push_str(R_REPOSITORY_NOTE);
@@ -678,6 +888,110 @@ mod tests {
             ),
         );
         bin
+    }
+
+    /// An Elixir of scripts in `<root>/<at>`.
+    fn fake_elixir(root: &Path, at: &str, release: &str) -> PathBuf {
+        let mut names: Vec<&str> = at.split('/').collect();
+        names.push("bin");
+        let bin = mkdirs(root, &names);
+        script(
+            &bin,
+            "elixir",
+            &format!(
+                "printf 'Erlang/OTP 27 [erts-15]\\n\\nElixir {release} (compiled with Erlang/OTP 27)\\n'"
+            ),
+        );
+        script(&bin, "mix", "exit 1");
+        bin.join("elixir")
+    }
+
+    fn fake_erlang(root: &Path, at: &str) {
+        let mut names: Vec<&str> = at.split('/').collect();
+        names.push("bin");
+        script(&mkdirs(root, &names), "erl", "exit 1");
+    }
+
+    /// A `MIX_HOME` with Hex and the Rebar of 1.18 and 1.17.
+    fn fake_mix_home(root: &Path, at: &str) {
+        let with = |more: &[&str]| {
+            let mut names: Vec<&str> = at.split('/').collect();
+            names.extend(more);
+            mkdirs(root, &names)
+        };
+        with(&["archives", "hex-2.8.0", "hex-2.8.0", "ebin"]);
+        for minor in ["1-17", "1-18-otp-27"] {
+            script(&with(&["elixir", minor]), "rebar3", "exit 1");
+        }
+    }
+
+    #[test]
+    fn detect_interpreters_finds_elixir_in_opt_and_usr() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        assert_eq!(elixir_toolchains_in(&root), ElixirScan::default());
+        // In `/opt`, one directory for each version.
+        fake_elixir(&root, "opt/elixir/1.17.3", "1.17.3");
+        fake_erlang(&root, "opt/erlang/27.3.4");
+        fake_mix_home(&root, "opt/elixir/mix");
+        // As a distribution installs it: links into `/usr/lib`.
+        fake_elixir(&root, "usr/lib/elixir", "1.18.4");
+        let bin = mkdirs(&root, &["usr", "bin"]);
+        symlink("../lib/elixir/bin/elixir", bin.join("elixir")).unwrap();
+        let scan = elixir_toolchains_in(&root);
+        assert!(scan.skipped.is_empty(), "{scan:?}");
+        let versions: Vec<&str> = scan.found.iter().map(|f| f.version.as_str()).collect();
+        assert_eq!(versions, ["1.17.3", "1.18.4"]);
+        assert_eq!(
+            scan.found[0].path,
+            root.join("opt/elixir/1.17.3/bin/elixir")
+        );
+        assert_eq!(scan.found[1].path, root.join("usr/lib/elixir/bin/elixir"));
+        assert_eq!(scan.found[1].erlang, root.join("opt/erlang/27.3.4"));
+        assert_eq!(scan.found[1].mix_home, root.join("opt/elixir/mix"));
+
+        // What is printed is configuration the Hub accepts.
+        let text = format!(
+            "[server]\nhub_host = \"hub.example.com\"\n[content]\nmode = \"subdomain\"\n\
+             domain = \"apps.example.com\"\n{}",
+            elixir_to_toml(&scan.found)
+        );
+        let config = openseat_types::config::HubConfig::parse(&text).unwrap();
+        assert_eq!(config.interpreters.elixir, scan.found);
+
+        // One that others can write is not run.
+        let marker = root.join("ran");
+        let own = mkdirs(&root, &["opt", "elixir", "1.17.3", "bin"]);
+        script(&own, "elixir", &format!("touch {}", marker.display()));
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let scan = elixir_toolchains_in(&root);
+        assert_eq!(scan.found.len(), 1, "{scan:?}");
+        assert!(
+            scan.skipped[0].contains("written by its group or others"),
+            "{scan:?}"
+        );
+        assert!(!marker.exists());
+        std::fs::remove_dir_all(root.join("opt/elixir/1.17.3")).unwrap();
+
+        // Without Hex it is named with what is missing, and not listed.
+        std::fs::remove_dir_all(root.join("opt/elixir/mix/archives")).unwrap();
+        let scan = elixir_toolchains_in(&root);
+        assert!(scan.found.is_empty(), "{scan:?}");
+        assert!(scan.skipped[0].contains("mix local.hex"), "{scan:?}");
+        // The same without an Erlang and without a MIX_HOME.
+        std::fs::remove_dir_all(root.join("opt")).unwrap();
+        let scan = elixir_toolchains_in(&root);
+        assert!(scan.skipped[0].contains("Erlang"), "{scan:?}");
+        fake_erlang(&root, "usr/lib/erlang");
+        symlink("../lib/erlang/bin/erl", bin.join("erl")).unwrap();
+        let scan = elixir_toolchains_in(&root);
+        assert!(scan.skipped[0].contains("MIX_HOME"), "{scan:?}");
+        // All in `/usr`.
+        fake_mix_home(&root, "usr/lib/mix");
+        let scan = elixir_toolchains_in(&root);
+        assert_eq!(scan.found.len(), 1, "{scan:?}");
+        assert_eq!(scan.found[0].erlang, root.join("usr/lib/erlang"));
     }
 
     #[test]
