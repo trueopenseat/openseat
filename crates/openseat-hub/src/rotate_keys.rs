@@ -518,7 +518,7 @@ mod tests {
     #[tokio::test]
     async fn rotate_keys_seals_it_again() {
         use openseat_store::model::{GeneratedValue, SecretChange};
-        use openseat_store::repo::{SpaceRepo, UserRepo};
+        use openseat_store::repo::{AccessRepo, SpaceRepo, UserRepo};
         const NAME: &str = "SECRET_KEY_BASE";
         let dir = tempfile::tempdir().unwrap();
         let config = HubConfig::parse(&format!(
