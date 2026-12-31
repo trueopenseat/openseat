@@ -29,12 +29,12 @@ use openseat_store::model::{
 use openseat_store::repo::{
     BackendRepo, DeploymentRepo, GalaxyRepo, IntegrationRepo, RunRepo, SpaceRepo, UserRepo,
 };
-use openseat_types::api::{ErrorBody, Phase};
 use openseat_types::api::deployments::{DeploymentLogEvent, DeploymentTrigger};
 use openseat_types::api::integrations::{IntegrationKind, Template};
 use openseat_types::api::rebuilds::{RebuildRequest, RebuildState};
 use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::api::sources::FollowStop;
+use openseat_types::api::{ErrorBody, Phase};
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{BuildId, InstanceId, IntegrationId, SpaceId, UserId};
 use openseat_types::paths::Layout;
@@ -396,8 +396,13 @@ impl Real {
     }
 
     async fn begin(&self, space: SpaceId, migrate: &str) -> Deployment {
+        self.begin_with(space, migrate, "").await
+    }
+
+    /// [`Real::begin`] with more lines in the project file.
+    async fn begin_with(&self, space: SpaceId, migrate: &str, more: &str) -> Deployment {
         // A comment of its own keeps the bundles apart.
-        let project = elixir::project("shop", &format!("# {}\n", UserId::new()));
+        let project = elixir::project("shop", &format!("{more}# {}\n", UserId::new()));
         let bundle = self
             .deployer
             .bundles()
@@ -576,14 +581,16 @@ async fn the_old_version_answers_while_a_slow_migration_runs() {
     let place = Place::new();
     let hub = Real::at(&place, RunLimits::default()).await;
     let space = hub.space("shop").await;
-    hub.deploy(space.id, "").await;
-    assert_eq!(hub.answered_by(space.id).await, "1");
-    // Stopped, as a space that nobody visits: a visitor wakes the old
-    // version while the migration runs.
-    for listed in hub.backend.list().await.unwrap() {
-        Backend::stop(&hub.backend, &listed.instance, Duration::from_secs(2))
-            .await
-            .unwrap();
+    // Each request is a visitor of its own, and takes a slot.
+    let idle = "[capacity]\nidle_timeout = \"1s\"\nslots_per_instance = 100\n";
+    let first = hub.begin_with(space.id, "", idle).await;
+    assert_eq!(hub.finish(&first).await.state, DeploymentState::Succeeded);
+    // Nobody visits, and nothing of the space runs: the first visitor has
+    // the old version started while the migration runs.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !hub.backend.list().await.unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the instance was not stopped");
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
     let begun = hub.begin(space.id, &migration("sleep 3")).await;
@@ -735,7 +742,7 @@ fn a_hub_that_stops_during_a_migration_leaves_nothing_running() {
         };
         (space, begun, pid)
     });
-    first.shutdown_background();
+    first.shutdown_timeout(Duration::from_secs(10));
     let process = PathBuf::from("/proc").join(&pid);
     assert!(process.exists(), "the migration outlives the Hub");
 

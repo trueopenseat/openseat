@@ -32,7 +32,7 @@ use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::event::Event;
 use openseat_types::id::{DeploymentId, InstanceId, OutputId, RunId, SpaceId, UserId};
 use openseat_types::params::ParamValues;
-use openseat_types::plan::JobPlan;
+use openseat_types::plan::{JobPlan, VersionPlan};
 use openseat_types::settings::{
     Concurrency, EffectiveSettings, SettingsFor, SpaceSettings, resolve_for,
 };
@@ -785,14 +785,34 @@ impl<S: Store + 'static> Deployer<S> {
                 ),
             )));
         }
-        let job = version
-            .plan
-            .job()
-            .cloned()
-            .ok_or_else(|| ContextError::Definite(not_a_job(&space)))?;
-        let mut settings = self
-            .job_settings(&space, &version, &job)
-            .map_err(ContextError::Definite)?;
+        let no_job = || ContextError::Definite(not_a_job(&space));
+        let (job, mut settings) = match (run.trigger, &version.plan) {
+            // The one run of a service: the migration of the version a
+            // deployment is about to start, with that version's settings,
+            // as its first instance gets them.
+            (RunTrigger::Migrate, VersionPlan::Service(plan)) => {
+                let job = crate::migration::job_of(plan).ok_or_else(no_job)?;
+                let mut settings = crate::spec_builder::effective_settings(
+                    &version.settings,
+                    plan,
+                    &self.inner.config,
+                )
+                .map_err(ContextError::Definite)?;
+                settings.run_timeout = openseat_types::units::Duration::from_millis(
+                    u64::try_from(self.inner.config.runs.migrate_timeout.as_millis())
+                        .unwrap_or(u64::MAX),
+                );
+                (job, settings)
+            }
+            (RunTrigger::Migrate, VersionPlan::Job(_)) => return Err(no_job()),
+            _ => {
+                let job = version.plan.job().cloned().ok_or_else(no_job)?;
+                let settings = self
+                    .job_settings(&space, &version, &job)
+                    .map_err(ContextError::Definite)?;
+                (job, settings)
+            }
+        };
         // A run that started keeps the time limit it started with (L3 of
         // the third review): a later change of `run_timeout` neither moves
         // its unit's limit nor the Hub's bound on that unit.
@@ -1043,7 +1063,8 @@ impl<S: Store + 'static> Deployer<S> {
         let given = &request.params;
         let inner = &self.inner;
         let space = self.space_to_run(space_id).await?;
-        if space.kind != SpaceKind::Job {
+        // A migration is a step of a deployment, and nobody asks for one.
+        if space.kind != SpaceKind::Job || trigger == RunTrigger::Migrate {
             return Err(not_a_job(&space));
         }
         // A version this release cannot read is not run (C13, §7).
@@ -4439,6 +4460,17 @@ impl<S: Store + 'static> Deployer<S> {
             }
             _ => context.version.params.defaults(),
         };
+        let service = match (run.trigger, context.version.plan.service()) {
+            (RunTrigger::Migrate, Some(plan)) => Some(crate::spec_builder::OfService {
+                workdir: plan.launch.workdir.clone(),
+                release_tmp: crate::migration::release_tmp_of_run(
+                    &inner.backends.kind_of(on),
+                    &inner.layout,
+                    &target.instance_id,
+                ),
+            }),
+            _ => None,
+        };
         let secrets = self.open_secrets(context.space.id).await?;
         let address = self.primary_address(&context.space).await?;
         let galaxy = self.galaxy_of(&space).await?;
@@ -4470,6 +4502,7 @@ impl<S: Store + 'static> Deployer<S> {
                 image: context.version.image_id.clone(),
                 image_tools,
                 volumes: self.mounts_of(context.space.id).await?,
+                service,
             },
             &inner.config,
             &inner.layout,
@@ -4549,9 +4582,13 @@ impl<S: Store + 'static> Deployer<S> {
                         with_code(Ending::failed(
                             ErrorCode::RunTimedOut,
                             format!(
-                                "the run took longer than {} and was ended (`[job] \
-                                 run_timeout`)",
-                                context.settings.run_timeout
+                                "the run took longer than {} and was ended ({})",
+                                context.settings.run_timeout,
+                                if run.trigger == RunTrigger::Migrate {
+                                    "`elixir.migrate_timeout`"
+                                } else {
+                                    "`[job] run_timeout`"
+                                }
                             ),
                         )),
                         None,
@@ -5153,7 +5190,12 @@ impl<S: Store + 'static> Deployer<S> {
         );
         inner.jobs.wake.notify_one();
         if let Some(log) = log {
-            log.hub(&format!("run {} renders the new version", run.id));
+            log.hub(&match trigger {
+                RunTrigger::Migrate => {
+                    format!("run {} is the migration of the new version", run.id)
+                }
+                _ => format!("run {} renders the new version", run.id),
+            });
         }
 
         let mut cancel = cancel.cloned();
@@ -5197,11 +5239,15 @@ impl<S: Store + 'static> Deployer<S> {
             }
         }
         if let Some(log) = log {
-            pump.pump(log);
+            pump.finish(log);
         }
         locked(&inner.jobs.versions).remove(&run.id);
         let ended = self.run(run.id).await?;
-        if stored_early && (cancelled || ended.state != RunState::Succeeded) {
+        // After a migration the version is stored again when it becomes
+        // active, which it does not if its first instance fails.
+        if stored_early
+            && (cancelled || ended.state != RunState::Succeeded || trigger == RunTrigger::Migrate)
+        {
             let _ = inner.store.delete_version(version.id, self.now()).await;
         }
         if cancelled {
@@ -5216,11 +5262,17 @@ impl<S: Store + 'static> Deployer<S> {
                 .message
                 .clone()
                 .unwrap_or_else(|| format!("the run ended as {}", ended.state.as_str()));
-            return Err(Error::new(
-                reason,
-                format!("{message}. Nothing was activated; what the space served before, it still serves"),
-            )
-            .with_detail(json!({ "run": ended.id.to_string() })));
+            // The end of a migration is said by its deployment.
+            let message = if trigger == RunTrigger::Migrate && reason.as_str().starts_with("run.") {
+                message
+            } else {
+                format!(
+                    "{message}. Nothing was activated; what the space served before, it still serves"
+                )
+            };
+            return Err(
+                Error::new(reason, message).with_detail(json!({ "run": ended.id.to_string() }))
+            );
         }
         let output = match ended.id.to_string().parse::<OutputId>() {
             Ok(id) => inner.store.output(id).await?,
@@ -5353,6 +5405,22 @@ impl LogPump {
     fn pump(&mut self, log: &DeployLog) {
         for line in self.fresh_lines() {
             log.line(LogStream::Stdout, &line);
+        }
+    }
+
+    /// The rest of the output of a run that is over, its last line also
+    /// without a line end.
+    fn finish(&mut self, log: &DeployLog) {
+        loop {
+            let from = self.offset;
+            self.pump(log);
+            if self.offset == from {
+                break;
+            }
+        }
+        if !self.partial.is_empty() {
+            let last = String::from_utf8_lossy(&std::mem::take(&mut self.partial)).into_owned();
+            log.line(LogStream::Stdout, &last);
         }
     }
 

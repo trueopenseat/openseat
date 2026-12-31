@@ -546,6 +546,19 @@ pub struct RunInputs {
     pub image_tools: Option<BTreeMap<String, PathBuf>>,
     /// The volumes the space mounts now, each by its name (GX-64).
     pub volumes: Vec<(VolumeName, VolumeMount)>,
+    /// For the run of a service (EL5), which is made as an instance is.
+    /// `None` for a job.
+    pub service: Option<OfService>,
+}
+
+/// What a run of a service has as an instance does, and a job's has not.
+/// Its `HOME` is the space's data directory.
+#[derive(Clone, Debug)]
+pub struct OfService {
+    /// The plan's working directory, with its placeholders.
+    pub workdir: String,
+    /// `RELEASE_TMP`.
+    pub release_tmp: PathBuf,
 }
 
 /// The spec of one run: the plan's command with its placeholders
@@ -672,6 +685,10 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         provided.insert("OPENSEAT_OUTPUT_DIR".into(), text(output));
     }
     provided.insert("HOME".into(), RUN_HOME.to_owned());
+    if let Some(service) = &inputs.service {
+        provided.insert("HOME".into(), text(&space_data_path));
+        provided.insert("RELEASE_TMP".into(), text(&service.release_tmp));
+    }
     if job.params == Some(ParamDelivery::Env) {
         provided.extend(inputs.params.to_env());
     }
@@ -696,7 +713,10 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         version_id: inputs.version_id,
         command,
         env: sources.merge(),
-        workdir: project,
+        workdir: match &inputs.service {
+            Some(service) => PathBuf::from(values.substitute(&service.workdir)?),
+            None => project,
+        },
         bundle_path: inputs.bundle_path,
         env_path: inputs.env_path,
         interpreter_path: if job
@@ -1304,6 +1324,7 @@ mod tests {
                 variant: String::new(),
                 image: None,
                 image_tools: None,
+                service: None,
             },
             &config(),
             &layout(),
@@ -1554,6 +1575,7 @@ mod tests {
                 variant: String::new(),
                 image: None,
                 image_tools: None,
+                service: None,
             },
             &with_quarto,
             &layout(),

@@ -245,10 +245,10 @@ fn build_time_key(environment: Option<&EnvironmentPlan>) -> &'static str {
 }
 
 /// The state of one running deployment, as its task sees it.
-struct Run {
-    row: Deployment,
-    log: DeployLog,
-    cancel: watch::Receiver<bool>,
+pub(crate) struct Run {
+    pub(crate) row: Deployment,
+    pub(crate) log: DeployLog,
+    pub(crate) cancel: watch::Receiver<bool>,
     content_type: String,
     phase: Option<Phase>,
     phase_started: u64,
@@ -1001,7 +1001,7 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(())
     }
 
-    async fn enter(&self, run: &mut Run, to: DeploymentState) -> Result<()> {
+    pub(crate) async fn enter(&self, run: &mut Run, to: DeploymentState) -> Result<()> {
         let now_ms = self.inner.clock.now();
         if let Some(phase) = run.phase.take() {
             run.log.phase(
@@ -1414,7 +1414,10 @@ impl<S: Store + 'static> Deployer<S> {
             }
         })?;
 
-        self.enter(run, DeploymentState::Starting).await?;
+        // With a migration, `migrating` comes first, once the gate is held.
+        if !crate::migration::applies(&planned.plan, run.row.trigger) {
+            self.enter(run, DeploymentState::Starting).await?;
+        }
         // From here to the end nothing else changes what the space runs.
         let gate = self.gate(space.id);
         let held = step(
@@ -2833,6 +2836,15 @@ impl<S: Store + 'static> Deployer<S> {
                 settings,
             });
         }
+        let space = if crate::migration::applies(&planned.plan, run.row.trigger) {
+            self.migrate(run, &space, &version).await?;
+            self.enter(run, DeploymentState::Starting).await?;
+            // Read again: it may have been given away meanwhile, or have
+            // another name or address.
+            planned.typed(self.space_to_run(space.id).await?)
+        } else {
+            space
+        };
         let secrets = self.open_secrets(space.id).await?;
         let spec = self
             .spec_for_current(
