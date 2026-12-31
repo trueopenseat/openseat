@@ -1348,6 +1348,12 @@ again. Never replace a key file that is there: the Hub has sealed other values
 with it. Without its key the value cannot be recovered; it stays, sealed and
 unreadable, until its space is deleted.
 
+The application gets out without it: the space's publisher sets a secret of the
+same name (`openseat secrets set SECRET_KEY_BASE`), which is used in place of
+the Hub's value from then on. On a Hub that refuses secrets a plain variable of
+that name in `[launch] env` does the same. See
+[storage.database_unavailable](./troubleshooting.md#storagedatabase_unavailable).
+
 ```bash
 openseat-hub rotate-keys --config /etc/openseat/hub.toml --agent-authority 1
 openseat-hub rotate-keys --config /etc/openseat/hub.toml --agent-authority 2 [--replace]

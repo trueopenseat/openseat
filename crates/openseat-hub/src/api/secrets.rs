@@ -7,7 +7,9 @@ use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_store::repo::AccessRepo;
-use openseat_types::api::secrets::{DeleteSecretQuery, PutSecret, SecretBatch, SecretSummary};
+use openseat_types::api::secrets::{
+    DeleteSecretQuery, PutSecret, SecretBatch, SecretList, SecretSummary,
+};
 use openseat_types::api::{PageQuery, Timestamp};
 use std::sync::Arc;
 
@@ -29,12 +31,17 @@ pub async fn list(
         })
         .collect();
     items.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(ok(&page(
+    let page = page(
         items,
         |s| s.name.clone(),
         query.after.as_deref(),
         query.limit,
-    )?))
+    )?;
+    Ok(ok(&SecretList {
+        items: page.items,
+        next: page.next,
+        provided_by_hub: app.deployer.provided_by_hub(&granted.space).await?,
+    }))
 }
 
 pub async fn put(

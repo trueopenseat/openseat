@@ -20,6 +20,7 @@ use openseat_types::spec::{
     check_targets_beside, check_volume_mounts, spec_hash,
 };
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -27,14 +28,23 @@ use std::sync::Arc;
 
 type Env = BTreeMap<String, String>;
 
+/// Opened values, printed by their names alone.
+struct Names<'a>(&'a Env);
+
+impl fmt::Debug for Names<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
 /// The directories every instance finds its programs in, after those of
 /// its environment.
 const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
-/// The five sources of an instance's environment, in the order of the
-/// core specification, section 9: where two set one name, the earlier
-/// field wins.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The sources of an instance's environment, in the order of the core
+/// specification, section 9, with the values the Hub made between the fourth
+/// and the fifth: where two set one name, the earlier field wins.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct EnvSources {
     /// 1. What the Hub provides, and what the environment kind needs.
     pub provided: Env,
@@ -44,8 +54,33 @@ pub struct EnvSources {
     pub plain: Env,
     /// 4. The plan's variables, set by the content type.
     pub plan: Env,
+    /// The values the Hub made for the space
+    /// ([`crate::Deployer::generated_env`]).
+    pub generated: Env,
     /// 5. The operator's defaults for every instance.
     pub server_defaults: Env,
+}
+
+impl fmt::Debug for EnvSources {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Every field is named, so that a new one is thought of here.
+        let Self {
+            provided,
+            secrets,
+            plain,
+            plan,
+            generated,
+            server_defaults,
+        } = self;
+        f.debug_struct("EnvSources")
+            .field("provided", provided)
+            .field("secrets", &Names(secrets))
+            .field("plain", plain)
+            .field("plan", plan)
+            .field("generated", &Names(generated))
+            .field("server_defaults", server_defaults)
+            .finish()
+    }
 }
 
 impl EnvSources {
@@ -55,6 +90,7 @@ impl EnvSources {
         let mut env = Env::new();
         for source in [
             &self.server_defaults,
+            &self.generated,
             &self.plan,
             &self.plain,
             &self.secrets,
@@ -70,7 +106,7 @@ impl EnvSources {
 
 /// Everything about a space and one of its versions that a spec is made
 /// from.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SpecInputs {
     pub space_id: SpaceId,
     pub space_name: String,
@@ -95,11 +131,66 @@ pub struct SpecInputs {
     /// The secrets, opened.
     pub secrets: Env,
     pub secrets_revision: u64,
+    /// The values the Hub made for the space, opened
+    /// ([`crate::Deployer::generated_env`]). They are no part of the spec's
+    /// hash: one never changes, and giving way to a secret or a variable, or
+    /// coming back, is a change of those, which the hash covers.
+    pub generated: Env,
     /// The image id the version runs on (stage 4.3, `versions.image_id`).
     /// The spec and its hash take it from here alike (C125(4)).
     pub image: Option<String>,
     /// The volumes the space mounts now, each by its name (GX-64).
     pub volumes: Vec<(VolumeName, VolumeMount)>,
+}
+
+impl fmt::Debug for SpecInputs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Every field is named, so that a new one is thought of here.
+        let Self {
+            space_id,
+            space_name,
+            galaxy,
+            address,
+            content_type,
+            settings,
+            version_id,
+            version_number,
+            backend,
+            plan,
+            bundle_path,
+            environment_key,
+            env_path,
+            interpreter_path,
+            space_data_path,
+            secrets,
+            secrets_revision,
+            generated,
+            image,
+            volumes,
+        } = self;
+        f.debug_struct("SpecInputs")
+            .field("space_id", space_id)
+            .field("space_name", space_name)
+            .field("galaxy", galaxy)
+            .field("address", address)
+            .field("content_type", content_type)
+            .field("settings", settings)
+            .field("version_id", version_id)
+            .field("version_number", version_number)
+            .field("backend", backend)
+            .field("plan", plan)
+            .field("bundle_path", bundle_path)
+            .field("environment_key", environment_key)
+            .field("env_path", env_path)
+            .field("interpreter_path", interpreter_path)
+            .field("space_data_path", space_data_path)
+            .field("secrets", &Names(secrets))
+            .field("secrets_revision", secrets_revision)
+            .field("generated", &Names(generated))
+            .field("image", image)
+            .field("volumes", volumes)
+            .finish()
+    }
 }
 
 /// The variables an environment kind needs to work. The first map is part
@@ -324,8 +415,8 @@ struct Template {
     command: Vec<String>,
     workdir: String,
     plan_env: Env,
-    /// Sources 1, 2, 3 and 5; the plan's variables are added per instance,
-    /// because they may name the socket.
+    /// All but the plan's variables, which are added per instance, because
+    /// they may name the socket.
     sources: EnvSources,
     bundle_path: PathBuf,
     env_path: PathBuf,
@@ -494,6 +585,7 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
             secrets: inputs.secrets,
             plain: effective.env.clone(),
             plan: Env::new(),
+            generated: inputs.generated,
             server_defaults,
         },
         bundle_path: inputs.bundle_path,
@@ -540,7 +632,7 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
 pub const RUN_HOME: &str = "/tmp/home";
 
 /// Everything one run is made from.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RunInputs {
     pub run_id: RunId,
     pub instance_id: InstanceId,
@@ -561,6 +653,8 @@ pub struct RunInputs {
     pub interpreter_path: Option<PathBuf>,
     /// The secrets, opened.
     pub secrets: Env,
+    /// As [`SpecInputs::generated`].
+    pub generated: Env,
     /// The values of the version's parameters, complete (stage 3d). Empty
     /// for a version that declares none.
     pub params: ParamValues,
@@ -576,8 +670,60 @@ pub struct RunInputs {
     pub volumes: Vec<(VolumeName, VolumeMount)>,
 }
 
+impl fmt::Debug for RunInputs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Every field is named, so that a new one is thought of here.
+        let Self {
+            run_id,
+            instance_id,
+            space_id,
+            space_name,
+            galaxy,
+            address,
+            content_type,
+            version_id,
+            version_number,
+            job,
+            settings,
+            bundle_path,
+            env_path,
+            interpreter_path,
+            secrets,
+            generated,
+            params,
+            variant,
+            image,
+            image_tools,
+            volumes,
+        } = self;
+        f.debug_struct("RunInputs")
+            .field("run_id", run_id)
+            .field("instance_id", instance_id)
+            .field("space_id", space_id)
+            .field("space_name", space_name)
+            .field("galaxy", galaxy)
+            .field("address", address)
+            .field("content_type", content_type)
+            .field("version_id", version_id)
+            .field("version_number", version_number)
+            .field("job", job)
+            .field("settings", settings)
+            .field("bundle_path", bundle_path)
+            .field("env_path", env_path)
+            .field("interpreter_path", interpreter_path)
+            .field("secrets", &Names(secrets))
+            .field("generated", &Names(generated))
+            .field("params", params)
+            .field("variant", variant)
+            .field("image", image)
+            .field("image_tools", image_tools)
+            .field("volumes", volumes)
+            .finish()
+    }
+}
+
 /// The spec of one run: the plan's command with its placeholders
-/// replaced, and the environment from the same five sources as an
+/// replaced, and the environment from the same sources as an
 /// instance's.
 ///
 /// Errors: `plan.tool_unavailable` for a tool the plan names and the
@@ -715,6 +861,7 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         secrets: inputs.secrets,
         plain: inputs.settings.env.clone(),
         plan: plan_env,
+        generated: inputs.generated,
         server_defaults,
     };
     Ok(RunSpec {
@@ -927,6 +1074,7 @@ mod tests {
             space_data_path: "/data/spaces/s/data".into(),
             secrets: Env::new(),
             secrets_revision: 0,
+            generated: Env::new(),
             image: None,
             volumes: Vec::new(),
         }
@@ -945,12 +1093,20 @@ mod tests {
             secrets: env(&[("A", "secret"), ("B", "secret")]),
             plain: env(&[("A", "plain"), ("B", "plain"), ("C", "plain")]),
             plan: env(&[("A", "plan"), ("B", "plan"), ("C", "plan"), ("D", "plan")]),
+            generated: env(&[
+                ("A", "made"),
+                ("B", "made"),
+                ("C", "made"),
+                ("D", "made"),
+                ("E", "made"),
+            ]),
             server_defaults: env(&[
                 ("A", "server"),
                 ("B", "server"),
                 ("C", "server"),
                 ("D", "server"),
                 ("E", "server"),
+                ("F", "server"),
             ]),
         };
         assert_eq!(
@@ -960,7 +1116,8 @@ mod tests {
                 ("B", "secret"),
                 ("C", "plain"),
                 ("D", "plan"),
-                ("E", "server"),
+                ("E", "made"),
+                ("F", "server"),
             ])
         );
     }
@@ -1296,8 +1453,8 @@ mod tests {
         }
     }
 
-    /// The run of a job with this environment, started with `interpreter`.
-    fn job_run(environment: EnvironmentPlan, interpreter: &str) -> RunSpec {
+    /// What the run of a job is made from, with this environment, started with `interpreter`.
+    fn job_inputs(environment: EnvironmentPlan, interpreter: &str) -> RunInputs {
         let mut job = Registry::builtin()
             .unwrap()
             .plan(
@@ -1313,39 +1470,40 @@ mod tests {
             .unwrap()
             .into_job();
         job.environment = Some(environment);
-        run_spec(
-            RunInputs {
-                volumes: Vec::new(),
-                run_id: RunId::new(),
-                instance_id: InstanceId::new(),
-                space_id: SpaceId::new(),
-                space_name: "report".into(),
-                galaxy: None,
-                address: PrimaryAddress::generated("report"),
-                content_type: "script-bash".into(),
-                version_id: VersionId::new(),
-                version_number: 1,
-                job,
-                settings: resolve(
-                    &SpaceSettings::default(),
-                    &fastapi_plan().defaults,
-                    &config().server_defaults,
-                    &config().operator_limits,
-                )
-                .unwrap(),
-                bundle_path: "/data/bundles/s/b".into(),
-                env_path: Some("/data/envs/abab".into()),
-                interpreter_path: Some(interpreter.into()),
-                secrets: Env::new(),
-                params: Default::default(),
-                variant: String::new(),
-                image: None,
-                image_tools: None,
-            },
-            &config(),
-            &layout(),
-        )
-        .unwrap()
+        RunInputs {
+            volumes: Vec::new(),
+            run_id: RunId::new(),
+            instance_id: InstanceId::new(),
+            space_id: SpaceId::new(),
+            space_name: "report".into(),
+            galaxy: None,
+            address: PrimaryAddress::generated("report"),
+            content_type: "script-bash".into(),
+            version_id: VersionId::new(),
+            version_number: 1,
+            job,
+            settings: resolve(
+                &SpaceSettings::default(),
+                &fastapi_plan().defaults,
+                &config().server_defaults,
+                &config().operator_limits,
+            )
+            .unwrap(),
+            bundle_path: "/data/bundles/s/b".into(),
+            env_path: Some("/data/envs/abab".into()),
+            interpreter_path: Some(interpreter.into()),
+            secrets: Env::new(),
+            generated: Env::new(),
+            params: Default::default(),
+            variant: String::new(),
+            image: None,
+            image_tools: None,
+        }
+    }
+
+    /// The run of a job with this environment, started with `interpreter`.
+    fn job_run(environment: EnvironmentPlan, interpreter: &str) -> RunSpec {
+        run_spec(job_inputs(environment, interpreter), &config(), &layout()).unwrap()
     }
 
     /// The kind of the program is no difference to what starts it: the
@@ -1476,6 +1634,55 @@ mod tests {
         let own = env_of(&[("PHX_HOST", "other"), ("RELEASE_DISTRIBUTION", "name")]);
         assert_eq!(own["PHX_HOST"], "other");
         assert_eq!(own["RELEASE_DISTRIBUTION"], "none");
+    }
+
+    /// What a spec is made from can be printed: the names of the secrets
+    /// and of the values the Hub made are shown, no value is.
+    #[test]
+    fn the_sources_of_a_spec_print_no_opened_value() {
+        let secrets = env(&[("DB_URL", "opened-secret")]);
+        let generated = env(&[("SECRET_KEY_BASE", "opened-made")]);
+        let sources = EnvSources {
+            secrets: secrets.clone(),
+            generated: generated.clone(),
+            plain: env(&[("LEVEL", "plain")]),
+            ..EnvSources::default()
+        };
+        let mut service = phoenix();
+        service.secrets = secrets.clone();
+        service.generated = generated.clone();
+        let mut run = job_inputs(rust_plan(), "/opt/rust/bin/cargo");
+        run.secrets = secrets;
+        run.generated = generated;
+        for text in [
+            format!("{sources:?} {sources:#?}"),
+            format!("{service:?} {service:#?}"),
+            format!("{run:?} {run:#?}"),
+        ] {
+            for name in ["DB_URL", "SECRET_KEY_BASE"] {
+                assert!(text.contains(name), "{name}: {text}");
+            }
+            assert!(!text.contains("opened-"), "{text}");
+        }
+    }
+
+    /// EL-14: an instance is given the value, and the hash says nothing of
+    /// it, so that it can be made and sealed again without a restart.
+    #[test]
+    fn a_value_the_hub_made_reaches_the_instance_and_not_the_hash() {
+        let space = SpaceId::new();
+        let build_with = |generated: Env| {
+            let mut made = phoenix();
+            made.space_id = space;
+            made.generated = generated;
+            let spec = build(made, &config(), &layout()).unwrap();
+            let one = spec.template.instance_spec(&InstanceId::new()).unwrap();
+            (spec.spec_hash, one.env.get("SECRET_KEY_BASE").cloned())
+        };
+        let (without, none) = build_with(Env::new());
+        let (with, given) = build_with(env(&[("SECRET_KEY_BASE", "made")]));
+        assert_eq!((none, given.as_deref()), (None, Some("made")));
+        assert_eq!(with, without);
     }
 
     /// EL-24: a release may write its settings there, secrets included.
@@ -1723,6 +1930,7 @@ mod tests {
                 env_path: Some("/data/envs/abab".into()),
                 interpreter_path: Some(toolchain.into()),
                 secrets: Env::new(),
+                generated: Env::new(),
                 params: Default::default(),
                 variant: String::new(),
                 image: None,

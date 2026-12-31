@@ -21,6 +21,6 @@ pub use seal::{
 };
 pub use sign::HmacSigner;
 pub use token::{
-    CONNECT_TOKEN_CHARS, TOKEN_BYTES, random_connect_token, random_token, token_hash,
-    token_hash_matches,
+    CONNECT_TOKEN_CHARS, TOKEN_BYTES, random_connect_token, random_key_base, random_token,
+    token_hash, token_hash_matches,
 };

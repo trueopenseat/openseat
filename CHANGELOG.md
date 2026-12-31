@@ -11,14 +11,20 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### A value the Hub makes for a space
 
-- Migration 42 adds the table `space_generated_values`, for a value that the
-  Hub makes for a space and keeps sealed, such as the `SECRET_KEY_BASE` of a
-  Phoenix application. Such a value is not one of the space's secrets.
+- A space of the type `elixir` gets a `SECRET_KEY_BASE` that the Hub makes when
+  it is first needed. It is the same for every version, on every node, and is
+  never shown. A secret or a plain variable of that name is used in its place.
+  The answer of `GET /api/v1/spaces/{name}/secrets` has a new field,
+  `provided_by_hub`, with the name while the Hub's value is in use; it is left
+  out for every other space. See
+  [docs/content-types.md](./docs/content-types.md#elixir).
+- Migration 42 adds the table `space_generated_values` for such values, which
+  are kept sealed and are not among the space's secrets.
   `openseat-hub rotate-keys` seals it again and says how many it did; it leaves
   and names one that does not open, and goes on. The safeguards of an
   unprotected backend do not count these values. The value goes with its space;
-  `db copy` and a backup carry it. Nothing makes one yet. What a node without
-  this migration does beside it is in
+  `db copy` and a backup carry it. What a node without this migration does
+  beside it is in
   [docs/upgrade.md](./docs/upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-52e2).
 
 ### Elixir builds

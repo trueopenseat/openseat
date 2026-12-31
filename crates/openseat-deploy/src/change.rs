@@ -1108,11 +1108,9 @@ impl<S: Store + 'static> Deployer<S> {
             return Ok(false);
         };
         let current = self
-            .spec_for(&space, &version, &space.settings, Default::default(), 0)
+            .spec_to_compare(&space, &version, &space.settings)
             .await?;
-        let wanted = self
-            .spec_for(&space, &version, settings, Default::default(), 0)
-            .await?;
+        let wanted = self.spec_to_compare(&space, &version, settings).await?;
         Ok(current.spec_hash != wanted.spec_hash)
     }
 
@@ -1207,14 +1205,10 @@ impl<S: Store + 'static> Deployer<S> {
             let note = self.settings_approval(user, &settings, &stored).await;
             return Ok(SettingsOutcome::Applied(Box::new(stored), note));
         };
-        // The secrets do not matter for the comparison; they are the same
-        // on both sides.
         let current = self
-            .spec_for(&space, &version, &space.settings, Default::default(), 0)
+            .spec_to_compare(&space, &version, &space.settings)
             .await?;
-        let wanted = self
-            .spec_for(&space, &version, &settings, Default::default(), 0)
-            .await?;
+        let wanted = self.spec_to_compare(&space, &version, &settings).await?;
         per_user_needs_sign_in(wanted.settings.identity, space.visibility)?;
         if current.spec_hash != wanted.spec_hash {
             if with.is_some() {
