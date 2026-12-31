@@ -66,6 +66,9 @@ async function shown(page) {
   for (const name of ['count', 'visitor', 'visits', 'version', 'instance']) {
     seen[name] = await page.locator('#' + name).innerText();
   }
+  // Only a version that a test made has this one.
+  const madeIn = page.locator('#made_in');
+  if (await madeIn.count()) seen.made_in = await madeIn.innerText();
   return seen;
 }
 
