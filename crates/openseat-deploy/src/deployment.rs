@@ -168,13 +168,18 @@ pub struct StartupSpecs {
 /// The most a project file is read as. A longer file is refused.
 const PROJECT_FILE_BYTES: u64 = 1024 * 1024;
 
+/// How often the member that drives a deployment looks whether another
+/// member cancelled it.
+const LOOKS_FOR_A_CANCEL: Duration = Duration::from_secs(1);
+
 /// Who ended a deployment whose end this task could not store.
 enum Ended {
     /// Another writer: the row is over, in another state or at another
     /// time than this task's own end.
     Another,
     /// This task: its own write landed and only its answer was lost, or
-    /// the row is not over.
+    /// the row is not over, or another member cancelled it and leaves the
+    /// rest of the end to this task.
     Own,
     /// The row could not be read: the outcome is not known.
     Unknown,
@@ -914,8 +919,12 @@ impl<S: Store + 'static> Deployer<S> {
     /// Asks a deployment to stop. It stops if it has not reached
     /// `activating`; the previous version stays active. Returns the
     /// deployment as it is now; it becomes `cancelled` shortly after.
+    ///
+    /// One that another living member drives is `cancelled` in its row at
+    /// once: its task finds that ([`Deployer::cancelled_elsewhere`]), stops,
+    /// and writes the event and the log's result of the cancel.
     pub async fn cancel_deployment(&self, id: DeploymentId) -> Result<Deployment> {
-        let row = self.deployment(id).await?;
+        let mut row = self.deployment(id).await?;
         if row.state.is_terminal() {
             return Ok(row);
         }
@@ -926,11 +935,111 @@ impl<S: Store + 'static> Deployer<S> {
             }
             None => false,
         };
-        if !known {
-            // No task of this process drives it: an earlier process did.
-            self.mark_interrupted(row).await?;
+        if known {
+            return self.deployment(id).await;
         }
-        self.deployment(id).await
+        for attempt in 1..=CAS_ATTEMPTS {
+            if !self.driven_elsewhere(&row).await? {
+                // Nothing that lives drives it: an earlier process did, or
+                // a member that no longer answers.
+                self.mark_interrupted(row).await?;
+                return self.deployment(id).await;
+            }
+            // Too late, as on the node that drives it: its version may be
+            // the active one already.
+            if row.state == DeploymentState::Activating {
+                return Ok(row);
+            }
+            let ended = self.mark_cancelled(&row).await?;
+            // Not ended: it went on to its next state in between.
+            row = self.deployment(id).await?;
+            if ended || row.state.is_terminal() {
+                return Ok(row);
+            }
+            tokio::time::sleep(Duration::from_millis(50 * attempt as u64)).await;
+        }
+        Err(StoreError::Conflict.into())
+    }
+
+    /// Whether another member that lives drives the deployment: it is not
+    /// ended, and its heartbeat is as young as the janitor asks of it.
+    async fn driven_elsewhere(&self, row: &Deployment) -> Result<bool> {
+        let inner = &self.inner;
+        if inner.config.one_member || row.node_id == self.node_id() {
+            return Ok(false);
+        }
+        let members = inner.store.members().await?;
+        let Some(beat) = members
+            .iter()
+            .find(|(member, _)| member.id.as_str() == row.node_id && !member.state.is_ended())
+            .and_then(|(_, beat)| beat.as_ref())
+        else {
+            return Ok(false);
+        };
+        let timeout = i64::try_from(inner.config.node_timeout.as_millis()).unwrap_or(i64::MAX);
+        let now = inner.store.database_now().await?;
+        Ok(now.saturating_sub(beat.beat_at) <= timeout)
+    }
+
+    /// Ends the row of a deployment that another member drives as
+    /// `cancelled`. That member writes the event and the log. `false` when
+    /// the row was no longer as `row` says.
+    async fn mark_cancelled(&self, row: &Deployment) -> Result<bool> {
+        let error = cancelled();
+        let mut last = row.clone();
+        last.state = DeploymentState::Cancelled;
+        last.error_code = Some(error.code);
+        last.fault = Some(error.fault);
+        last.updated_at = self.now();
+        last.finished_at = Some(last.updated_at);
+        match self.store_deployment_end(&last, row.state, None).await {
+            Ok(()) => {}
+            Err(StoreError::Conflict) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        // The commit is given up now, before a poll finds the space free and
+        // tries it again. The node that drove it records the failed try.
+        if let Some(fetched) = &row.source
+            && row.trigger != DeploymentTrigger::Rebuild
+            && let Err(e) = self
+                .followed_try_failed(
+                    row.space_id,
+                    row.user_id,
+                    &fetched.commit,
+                    &error,
+                    Some(row.id),
+                    false,
+                )
+                .await
+        {
+            tracing::warn!(deployment = %row.id, "the commit was not given up: {}", e.message);
+        }
+        self.inner.jobs.wake.notify_one();
+        Ok(true)
+    }
+
+    /// Whether the row of the deployment says `cancelled`. `false` also when
+    /// it cannot be read.
+    pub(crate) async fn is_deployment_cancelled(&self, id: DeploymentId) -> bool {
+        let row = self.inner.store.deployment(id).await;
+        matches!(row, Ok(Some(row)) if row.state == DeploymentState::Cancelled)
+    }
+
+    /// Follows the row of a deployment that this process drives, and asks its
+    /// task to stop once another member has cancelled it. Never returns.
+    async fn cancelled_elsewhere(&self, id: DeploymentId) -> std::convert::Infallible {
+        if !self.inner.config.one_member {
+            loop {
+                self.inner.clock.sleep(LOOKS_FOR_A_CANCEL).await;
+                if self.is_deployment_cancelled(id).await {
+                    break;
+                }
+            }
+            if let Some(running) = locked(&self.inner.running).get(&id) {
+                let _ = running.cancel.send(true);
+            }
+        }
+        std::future::pending().await
     }
 
     async fn deployment(&self, id: DeploymentId) -> Result<Deployment> {
@@ -962,6 +1071,12 @@ impl<S: Store + 'static> Deployer<S> {
         locked(&self.inner.running)
             .get(&id)
             .is_some_and(|running| *running.cancel.borrow())
+    }
+
+    /// Whether a task of this process drives the deployment. For tests.
+    #[doc(hidden)]
+    pub fn drives(&self, id: DeploymentId) -> bool {
+        locked(&self.inner.running).contains_key(&id)
     }
 
     /// The error of a deployment that failed or was cancelled, with its
@@ -1000,10 +1115,12 @@ impl<S: Store + 'static> Deployer<S> {
         stored.unwrap_or_else(|| {
             // No result in the log: the Hub stopped before it wrote one,
             // or the log is past its retention.
-            let message = if code == ErrorCode::DeployInterrupted {
-                "the Hub stopped while the deployment was in progress; deploy again"
-            } else {
-                "the deployment failed; its log is no longer kept"
+            let message = match code {
+                ErrorCode::DeployInterrupted => {
+                    "the Hub stopped while the deployment was in progress; deploy again"
+                }
+                ErrorCode::DeployCancelled => "the deployment was cancelled",
+                _ => "the deployment failed; its log is no longer kept",
             };
             ErrorBody::from(Error::new(code, message))
         })
@@ -1078,7 +1195,19 @@ impl<S: Store + 'static> Deployer<S> {
     /// when another writer ended the deployment first, and this task
     /// wrote no end of its own (stage 5, C130(3)).
     async fn run_deployment(&self, mut run: Run) -> bool {
-        let outcome = self.drive(&mut run).await;
+        let id = run.row.id;
+        let mut outcome = tokio::select! {
+            outcome = self.drive(&mut run) => outcome,
+            never = self.cancelled_elsewhere(id) => match never {},
+        };
+        // Cancelled at another member: a write of this task may have found
+        // that before the look at the row did.
+        if let Err(error) = &outcome
+            && error.code != ErrorCode::DeployCancelled
+            && self.is_deployment_cancelled(id).await
+        {
+            outcome = Err(cancelled());
+        }
         let inner = &self.inner;
         let now_ms = inner.clock.now();
         let took = Some(now_ms.saturating_sub(run.phase_started));
@@ -1302,9 +1431,12 @@ impl<S: Store + 'static> Deployer<S> {
         loop {
             match self.inner.store.deployment(mine.id).await {
                 Ok(Some(row)) => {
-                    return if row.state.is_terminal()
-                        && !(row.state == mine.state && row.finished_at == mine.finished_at)
-                    {
+                    // A cancel at another member ends the row alone: the
+                    // task that stopped for it writes the rest of the end.
+                    let same = row.state == mine.state
+                        && (row.finished_at == mine.finished_at
+                            || row.state == DeploymentState::Cancelled);
+                    return if row.state.is_terminal() && !same {
                         Ended::Another
                     } else {
                         Ended::Own
@@ -3118,7 +3250,8 @@ impl<S: Store + 'static> Deployer<S> {
         };
         if version.number != started.number {
             // The instances were told another number than was stored.
-            self.remove_early(version.id).await;
+            self.remove_early(space_id, version.id, Some(run.row.id))
+                .await;
             return Err(internal(
                 "the version's number changed while it was started; deploy again",
             ));

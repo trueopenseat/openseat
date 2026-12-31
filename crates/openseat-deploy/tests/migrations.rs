@@ -1853,6 +1853,50 @@ async fn a_node_that_returns_stops_its_lost_migration_and_removes_the_record() {
     assert!(units.is_empty(), "{units:?}");
 }
 
+/// A node that was declared gone comes back and takes its migration back, but
+/// can neither stop its unit nor record it. The row stays, and the node goes
+/// on trying: the space's next migration waits no longer than that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_migration_taken_back_that_cannot_be_ended_yet_is_tried_again() {
+    let hub = fake(RunLimits::default()).await;
+    let space = elixir_space(&hub, "shop").await;
+    let (begun, run) = hanging(&hub, &space).await;
+    let node = NodeId("node-1".into());
+    assert!(hub.store.leave_member(&node, true).await.unwrap());
+    let refused = ("records_no_unit", "no unit is recorded");
+    hub.refuse_writes(refused, "INSERT", "stray_units", None, None)
+        .await;
+    hub.fake.fail_stops_of(run.id);
+
+    hub.deployer.set_member("node-1b");
+    let deployer = hub.deployer.clone();
+    let back = tokio::spawn(async move { deployer.take_back_member("node-1").await });
+    hub.until("the run to be taken back", || async {
+        hub.clock.advance(Duration::from_millis(500));
+        back.is_finished()
+    })
+    .await;
+    assert_eq!(back.await.unwrap().kept, [run.id]);
+    for _ in 0..20 {
+        hub.clock.advance(Duration::from_millis(500));
+        hub.breathe().await;
+    }
+    let row = hub.store.run(run.id).await.unwrap().unwrap();
+    assert_eq!(row.state, RunState::Running, "{row:?}");
+
+    hub.allow_writes("records_no_unit", "stray_units").await;
+    hub.fake.allow_stops_of(run.id);
+    hub.until("the run to end", || async {
+        hub.clock.advance(Duration::from_millis(500));
+        let row = hub.store.run(run.id).await.unwrap().unwrap();
+        row.state == RunState::Cancelled
+    })
+    .await;
+    assert!(hub.fake.running_runs().is_empty());
+    over(&hub, &begun).await;
+    deployed(&hub, &space, "two").await;
+}
+
 /// The value that the Hub makes for a release (EL-14) is the migration's
 /// too. One that does not open fails the deployment before anything of the
 /// migration is started, with what to do about it.

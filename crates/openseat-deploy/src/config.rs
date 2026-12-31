@@ -219,6 +219,9 @@ pub struct DeployConfig {
     /// start then puts right all unfinished work, as before the members;
     /// else only its own node's (C116(2)).
     pub one_member: bool,
+    /// `cluster.node_timeout`: a member whose heartbeat is older is taken
+    /// as one that no longer drives what it began.
+    pub node_timeout: Duration,
     pub bundle_limits: BundleLimits,
     pub operator_limits: OperatorLimits,
     pub server_defaults: ServerDefaults,
@@ -386,6 +389,7 @@ impl DeployConfig {
         Self {
             node_id: node_id.into(),
             one_member: true,
+            node_timeout: config.cluster.node_timeout.as_std(),
             bundle_limits: BundleLimits {
                 archive_bytes: config.limits.bundle_size.as_bytes(),
                 // The configuration has one size. It limits the archive

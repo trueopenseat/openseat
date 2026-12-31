@@ -131,7 +131,14 @@ impl<S: Store + 'static> Deployer<S> {
                 run.log.hub("the migration succeeded");
                 Ok(())
             }
-            Err(error) => {
+            Err(mut error) => {
+                // Cancelled at another node: the holder may have ended the
+                // run for it before this task was asked to stop.
+                if error.code != ErrorCode::DeployCancelled
+                    && self.is_deployment_cancelled(run.row.id).await
+                {
+                    error = crate::deployment::cancelled();
+                }
                 let began = self.migration_began(run).await;
                 Err(failed(error, began, serves))
             }

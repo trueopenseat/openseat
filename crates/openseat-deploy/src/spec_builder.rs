@@ -16,7 +16,7 @@ use openseat_types::plan::{
 };
 use openseat_types::settings::{EffectiveSettings, SpaceSettings, resolve};
 use openseat_types::spec::{
-    InstanceMetadata, InstanceSpec, Limits, RunSpec, SpecHashInput, VolumeMount, VolumeMountsError,
+    InstanceMetadata, InstanceSpec, Limits, NamesOnly as Names, RunSpec, SpecHashInput, VolumeMount, VolumeMountsError,
     check_targets_beside, check_volume_mounts, spec_hash,
 };
 use std::collections::BTreeMap;
@@ -27,15 +27,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 type Env = BTreeMap<String, String>;
-
-/// Opened values, printed by their names alone.
-struct Names<'a>(&'a Env);
-
-impl fmt::Debug for Names<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_set().entries(self.0.keys()).finish()
-    }
-}
 
 /// The directories every instance finds its programs in, after those of
 /// its environment.
@@ -73,12 +64,12 @@ impl fmt::Debug for EnvSources {
             server_defaults,
         } = self;
         f.debug_struct("EnvSources")
-            .field("provided", provided)
+            .field("provided", &Names(provided))
             .field("secrets", &Names(secrets))
-            .field("plain", plain)
-            .field("plan", plan)
+            .field("plain", &Names(plain))
+            .field("plan", &Names(plan))
             .field("generated", &Names(generated))
-            .field("server_defaults", server_defaults)
+            .field("server_defaults", &Names(server_defaults))
             .finish()
     }
 }
@@ -1012,6 +1003,7 @@ mod tests {
         DeployConfig {
             node_id: "node-1".into(),
             one_member: true,
+            node_timeout: std::time::Duration::from_secs(30),
             bundle_limits: crate::bundle::BundleLimits {
                 archive_bytes: 1 << 20,
                 expanded_bytes: 1 << 22,
@@ -1707,8 +1699,10 @@ mod tests {
         let sources = EnvSources {
             secrets: secrets.clone(),
             generated: generated.clone(),
-            plain: env(&[("LEVEL", "plain")]),
-            ..EnvSources::default()
+            provided: env(&[("OPENSEAT_URL", "opened-provided")]),
+            plain: env(&[("LEVEL", "opened-plain")]),
+            plan: env(&[("PLANNED", "opened-planned")]),
+            server_defaults: env(&[("SITE", "opened-default")]),
         };
         let mut service = phoenix();
         service.secrets = secrets.clone();

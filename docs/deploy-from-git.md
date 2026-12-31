@@ -228,7 +228,7 @@ refused records nothing.
 | --- | --- |
 | `bundle` or `caller`: the commit cannot be deployed | It is not tried again. A person can, with `openseat deploy --from-source`. |
 | `operator` or `hub`: the service, the Hub or the host | It is tried again at the next poll, up to three tries in all. |
-| `caller`, with the code `deploy.in_progress`: the migration of the version waited for too long, and nothing was run | The same as for `operator` or `hub`. |
+| `caller`, with the code `deploy.in_progress`: another deployment or change of the space, or an earlier migration, did not end in time, or there was no free place for the migration | The same as for `operator` or `hub`. |
 
 Either way the event `source.follow_failed` records the commit, the error
 and whether it will be tried again. When it will not and mail is on
