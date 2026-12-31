@@ -277,11 +277,12 @@ async function secretsTab(mine: number, body: HTMLElement, space: SpaceRow, name
   const message = h("p", { "aria-live": "polite" });
   mount(body, h("h2", null, "Secrets"), holder, message);
   try {
-    const answer = await call<Page<SecretRow> | SecretRow[]>("/api/v1/spaces/" + encodeURIComponent(name) + "/secrets");
+    const answer = await call<(Page<SecretRow> & { provided_by_hub?: string[] }) | SecretRow[]>("/api/v1/spaces/" + encodeURIComponent(name) + "/secrets");
     if (stale(mine)) {
       return;
     }
     const rows = itemsOf(answer);
+    const provided = Array.isArray(answer) ? [] : (answer.provided_by_hub ?? []);
     const change = can(space, "space.secrets.edit");
     mount(
       holder,
@@ -306,6 +307,8 @@ async function secretsTab(mine: number, body: HTMLElement, space: SpaceRow, name
                 : "",
             ]),
           ),
+      // No row of the table: it is no secret that can be set anew or deleted.
+      ...provided.map((given) => h("p", { class: "provided" }, h("code", null, visible(cut(given, 100))), " is provided by the Hub")),
       change ? secretForm(name, at, message) : h("p", null, notLet("change the secrets")),
     );
   } catch (e) {

@@ -16,7 +16,7 @@ use openseat_types::api::deployments::{
 };
 use openseat_types::api::galaxies::{CreateGalaxy, Galaxy, GalaxyMember, PutMember, UpdateGalaxy};
 use openseat_types::api::roles::CreateRole;
-use openseat_types::api::secrets::{PutSecret, SecretBatch, SecretSummary};
+use openseat_types::api::secrets::{PutSecret, SecretBatch, SecretList, SecretSummary};
 use openseat_types::api::spaces::{
     CreateSpace, Space, SpaceKind, SpaceState, SpaceSummary, UpdateSpace,
 };
@@ -24,7 +24,7 @@ use openseat_types::api::users::User;
 use openseat_types::api::versions::{Program, Version};
 use openseat_types::api::{ErrorBody, LogStream, Page, Phase, SseFrame, Timestamp};
 use openseat_types::error::{Error, ErrorCode};
-use openseat_types::id::{BundleId, ChangeId, DeploymentId, SpaceId, UserId, VersionId};
+use openseat_types::id::{BundleId, ChangeId, DeploymentId, RunId, SpaceId, UserId, VersionId};
 use openseat_types::project::{ProjectFile, Visibility};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -2199,11 +2199,15 @@ fn a_deployment_in_progress_is_refused_unless_wait_is_given() {
 }
 
 #[cfg(unix)]
-#[test]
-fn interrupting_deploy_leaves_the_deployment_running_and_says_how_to_follow() {
+/// What `openseat deploy` says when Ctrl-C ends it. The first connection to
+/// the log gives these frames and ends; the next one stays open and silent.
+fn interrupted(first: Vec<SseFrame>) -> String {
     use std::io::Read;
     use std::process::Stdio;
-    let mock = deploy_mock(true, succeeded(), |_, _| Reply::Hang);
+    let mock = deploy_mock(true, succeeded(), move |n, _| match n {
+        0 => Reply::Sse(first.clone()),
+        _ => Reply::Hang,
+    });
     let home = Home::new();
     let dir = fastapi_project(&home);
     let mut child = home
@@ -2217,7 +2221,8 @@ fn interrupting_deploy_leaves_the_deployment_running_and_says_how_to_follow() {
         .unwrap();
     // Wait until it follows the log.
     let started = std::time::Instant::now();
-    while !mock.requests().iter().any(|r| r.path.ends_with("/log")) {
+    let logs = |r: &&Recorded| r.path.ends_with("/log");
+    while mock.requests().iter().filter(logs).count() < 2 {
         assert!(
             started.elapsed().as_secs() < 30,
             "the log was never followed"
@@ -2239,10 +2244,422 @@ fn interrupting_deploy_leaves_the_deployment_running_and_says_how_to_follow() {
         .read_to_string(&mut stderr)
         .unwrap();
     assert_eq!(status.code(), Some(130), "{stderr}");
-    assert!(stderr.contains("continues on the server"), "{stderr}");
-    assert!(stderr.contains("openseat deploy --follow"), "{stderr}");
     // Nothing asked the server to cancel.
     assert!(mock.requests().iter().all(|r| !r.path.ends_with("/cancel")));
+    stderr
+}
+
+#[test]
+fn interrupting_deploy_leaves_the_deployment_running_and_says_how_to_follow() {
+    let events = vec![phase(Phase::Migrate, PhaseStatus::Started)];
+    let stderr = interrupted(frames(&events, false));
+    assert!(stderr.contains("continues on the server"), "{stderr}");
+    assert!(stderr.contains("openseat deploy --follow"), "{stderr}");
+    assert!(
+        stderr.contains("It can be cancelled in the dashboard, on the deployment's own screen."),
+        "{stderr}"
+    );
+    // It is migrating: what a cancel would leave behind is said.
+    assert!(
+        stderr.contains(
+            "It is migrating the database: after a cancel, a part of the changes may already be \
+             in the database, and the Hub does not undo them."
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn interrupting_a_migration_warns_after_a_status_it_does_not_know() {
+    let status = |name: &str, status: &str| {
+        SseFrame::json(
+            "phase",
+            &serde_json::json!({ "name": name, "status": status }),
+        )
+    };
+    const WARNING: &str = "It is migrating the database";
+    for (then, warns) in [
+        (status("migrate", "paused"), true),
+        (status("migrate", "succeeded"), false),
+        (status("start", "started"), false),
+    ] {
+        let stderr = interrupted(vec![status("migrate", "started"), then]);
+        assert_eq!(stderr.contains(WARNING), warns, "{stderr}");
+    }
+}
+
+/// EL5: the migration is a phase with its log lines, and a failure shows the
+/// Hub's text whole.
+#[test]
+fn deploy_shows_the_migration_step() {
+    let message = "the migration did not succeed: the run ended with the exit code 1. The previous \
+                   version is still active. A part of the changes may already be in the database, \
+                   and the Hub does not undo them. Correct the migration and deploy again.";
+    let end = ResultEvent {
+        state: DeploymentState::Failed,
+        error: Some(
+            ErrorBody::from(Error::new(ErrorCode::DeployMigrationFailed, message))
+                .phase(Phase::Migrate),
+        ),
+    };
+    let events = vec![
+        phase(Phase::Restore, PhaseStatus::Succeeded),
+        phase(Phase::Migrate, PhaseStatus::Started),
+        line("== Running 20261231 Hello.Repo.Migrations.AddNotes.change/0 forward"),
+        line("** (Postgrex.Error) relation \"notes\" already exists"),
+        phase(Phase::Migrate, PhaseStatus::Failed),
+        DeploymentLogEvent::Result(end.clone()),
+    ];
+    let mock = deploy_mock(true, end, move |_, _| Reply::Sse(frames(&events, false)));
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    let ran = run(home.signed_in(&mock).arg("deploy").current_dir(&dir), "").expect(1);
+    let mut from = 0;
+    for part in [
+        "restore   done",
+        "migrate   ...     (migrating the database)\n",
+        "  | == Running 20261231",
+        "  | ** (Postgrex.Error) relation \"notes\" already exists\n",
+        "migrate   failed",
+    ] {
+        let at = ran.stdout[from..].find(part);
+        from += at.unwrap_or_else(|| panic!("no `{part}` in its place: {ran:#?}")) + part.len();
+    }
+    for part in [
+        &format!("error: deploy.migration_failed: {message}\n")[..],
+        "  phase: migrate\n",
+        "  fault: bundle",
+        "    | ** (Postgrex.Error)",
+    ] {
+        assert!(ran.stderr.contains(part), "{part}: {ran:#?}");
+    }
+}
+
+/// A Hub that answers with words this program does not know. `end` is its
+/// `result` event and the end of its record.
+fn newer_hub(end: serde_json::Value) -> Mock {
+    let id = DeploymentId::new();
+    let bundle_id = BundleId::new();
+    let record = move |state: &str, over: Option<&serde_json::Value>| {
+        serde_json::json!({
+            "id": id, "space": "demo", "bundle_id": bundle_id, "state": state,
+            "phase": "rehearse", "version": over.and_then(|e| e["version"].as_u64()),
+            "trigger": "moonlight", "error": over.map(|e| &e["error"]), "user": "alice",
+            "created_at": ts(), "finished_at": over.map(|_| ts()), "of_later": { "a": 1 },
+        })
+    };
+    Mock::start(move |r| {
+        if r.is("GET", "/api/v1/spaces/demo") {
+            return json(200, &space(1, Some(4)));
+        }
+        if r.is("POST", "/api/v1/spaces/demo/bundles") {
+            let content_hash = "ab".repeat(32);
+            return json(
+                201,
+                &Bundle {
+                    id: bundle_id,
+                    content_hash,
+                    existing: false,
+                },
+            );
+        }
+        if r.is("POST", "/api/v1/spaces/demo/deployments") {
+            return json(202, &record("rehearsing", None));
+        }
+        if r.is("GET", &format!("/api/v1/deployments/{id}/log")) {
+            let frame = |name: &str, data: serde_json::Value| SseFrame::json(name, &data);
+            return Some(Reply::Sse(vec![
+                frame(
+                    "phase",
+                    serde_json::json!({ "name": "rehearse", "status": "started" }),
+                ),
+                frame(
+                    "line",
+                    serde_json::json!({ "stream": "telemetry", "text": "all is well" }),
+                ),
+                frame(
+                    "phase",
+                    serde_json::json!({ "name": "rehearse", "status": "postponed" }),
+                ),
+                frame("confetti", serde_json::json!({ "colour": 7 })),
+                frame("result", end.clone()),
+            ]));
+        }
+        r.is("GET", &format!("/api/v1/deployments/{id}"))
+            .then(|| json(200, &record(end["state"].as_str().unwrap(), Some(&end))))
+            .flatten()
+    })
+}
+
+#[test]
+fn an_older_client_reads_a_state_it_does_not_know() {
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    let deploy = |mock: &Mock, args: &[&str]| {
+        let mut command = home.signed_in(mock);
+        run(command.arg("deploy").args(args).current_dir(&dir), "")
+    };
+
+    // Unknown on the way: it goes on, and shows the result.
+    let good = serde_json::json!({ "state": "succeeded", "version": 5, "error": null });
+    let mock = newer_hub(good);
+    let ran = deploy(&mock, &[]).expect(0);
+    for part in [
+        "rehearse  ...\n",
+        "  | all is well\n",
+        "rehearse  postponed\n",
+        "Deployed `demo`, version 5.\n",
+        URL,
+    ] {
+        assert!(ran.stdout.contains(part), "{part}: {ran:#?}");
+    }
+    // `--json` and `--detach` keep every word of the Hub.
+    let ran = deploy(&mock, &["--json"]).expect(0);
+    let shown: serde_json::Value = ran.parse();
+    assert_eq!(shown["phase"], "rehearse", "{ran:#?}");
+    // But a trigger is `unknown`, as in every list.
+    assert_eq!(shown["trigger"], "unknown", "{ran:#?}");
+    assert_eq!(shown["of_later"]["a"], 1, "{ran:#?}");
+    let ran = deploy(&mock, &["--json", "--detach"]).expect(0);
+    assert_eq!(ran.parse::<serde_json::Value>()["state"], "rehearsing");
+
+    // An end of a later release, without a reason: its name is said.
+    let mock = newer_hub(serde_json::json!({ "state": "postponed", "error": null }));
+    let ran = deploy(&mock, &[]).expect(1);
+    assert!(
+        ran.stderr.contains(
+            "the deployment ended in the state `postponed`, which this `openseat` does not know"
+        ),
+        "{ran:#?}"
+    );
+
+    // A failure whose code and phase are of a later release: nothing is lost.
+    let mock = newer_hub(serde_json::json!({ "state": "failed", "error": {
+        "code": "rehearse.stage_fright", "message": "The cast ran away.\nCall them back.",
+        "fault": "audience", "phase": "rehearse", "log_tail": ["exit, pursued by a bear"],
+        "request_id": "r-1",
+    } }));
+    let ran = deploy(&mock, &[]).expect(1);
+    for part in [
+        "error: rehearse.stage_fright: The cast ran away.\n    Call them back.\n",
+        "  phase: rehearse\n",
+        "  code:  rehearse.stage_fright\n",
+        "  fault: audience\n",
+        "    | exit, pursued by a bear\n",
+        "  request id: r-1\n",
+        "keeps serving",
+    ] {
+        assert!(ran.stderr.contains(part), "{part}: {ran:#?}");
+    }
+    let ran = deploy(&mock, &["--json"]).expect(1);
+    let last = ran.stderr.lines().last().unwrap();
+    let error: serde_json::Value = serde_json::from_str(last).unwrap();
+    assert_eq!(error["error"]["phase"], "rehearse", "{ran:#?}");
+}
+
+#[test]
+fn a_cancelled_deployment_is_not_called_failed() {
+    let message = "the deployment was cancelled during its migration. The previous version is \
+                   still active. A part of the changes may already be in the database, and the \
+                   Hub does not undo them. The next deployment runs the migration again.";
+    let end = ResultEvent {
+        state: DeploymentState::Cancelled,
+        error: Some(
+            ErrorBody::from(Error::new(ErrorCode::DeployCancelled, message)).phase(Phase::Migrate),
+        ),
+    };
+    let result = end.clone();
+    let mock = deploy_mock(true, end, move |_, _| {
+        Reply::Sse(frames(&[DeploymentLogEvent::Result(result.clone())], false))
+    });
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    let mut command = home.signed_in(&mock);
+    let ran = run(command.args(["deploy", "--wait"]).current_dir(&dir), "").expect(1);
+    assert!(ran.stderr.contains(message), "{ran:#?}");
+    assert!(
+        ran.stderr
+            .contains("The deployment was cancelled. The version that was active"),
+        "{ran:#?}"
+    );
+    assert!(!ran.stderr.contains("failed"), "{ran:#?}");
+}
+
+/// A run as the API gives it, with these words.
+fn worded_run(id: RunId, trigger: &str, state: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id, "space": "demo", "version": 3, "trigger": trigger, "retry_of": null,
+        "attempt": 1, "requested_by": "alice", "state": state, "exit_code": null,
+        "reason": "run.eclipsed", "output_id": null, "created_at": ts(), "started_at": ts(),
+        "finished_at": ts(), "params": null, "variant": null, "of_later": true,
+    })
+}
+
+#[test]
+fn a_migration_among_the_runs_is_named_and_unknown_words_are_shown() {
+    let (migration, later) = (RunId::new(), RunId::new());
+    let mock = Mock::start(move |r| {
+        let mine = worded_run(migration, "migrate", "running");
+        let new = worded_run(later, "moonlight", "eclipsed");
+        if r.is("GET", "/api/v1/spaces/demo/runs") {
+            return json(
+                200,
+                &serde_json::json!({ "items": [mine, new], "next": null }),
+            );
+        }
+        if r.is("POST", &format!("/api/v1/runs/{migration}/cancel")) {
+            return json(202, &mine);
+        }
+        if r.is("GET", &format!("/api/v1/runs/{later}/log")) {
+            let data = serde_json::json!({ "state": "eclipsed", "reason": "run.eclipsed", "exit_code": null });
+            return Some(Reply::Sse(vec![SseFrame::json("result", &data)]));
+        }
+        for run in [&mine, &new] {
+            if r.is(
+                "GET",
+                &format!("/api/v1/runs/{}", run["id"].as_str().unwrap()),
+            ) {
+                return json(200, run);
+            }
+        }
+        None
+    });
+    let home = Home::new();
+    let runs = |args: &[&str]| run(home.signed_in(&mock).arg("runs").args(args), "");
+    let ran = runs(&["demo"]).expect(0);
+    let rows: Vec<_> = ran.stdout.lines().skip(1).collect();
+    assert!(rows[0].contains("  database migration  "), "{ran:#?}");
+    assert!(rows[1].contains("  eclipsed  "), "{ran:#?}");
+    assert!(rows[1].contains("  unknown  "), "{ran:#?}");
+    assert!(rows[1].contains("  run.eclipsed  "), "{ran:#?}");
+    let page: serde_json::Value = runs(&["demo", "--json"]).expect(0).parse();
+    assert_eq!(page["items"][0]["trigger"], "migrate");
+    assert_eq!(page["items"][1]["trigger"], "unknown");
+    assert_eq!(page["items"][1]["of_later"], true);
+
+    let ran = runs(&["show", &migration.to_string()]).expect(0);
+    assert!(
+        ran.stdout.contains("trigger:   database migration\n"),
+        "{ran:#?}"
+    );
+    let ran = runs(&["show", &later.to_string()]).expect(0);
+    assert!(ran.stdout.contains("trigger:   unknown\n"), "{ran:#?}");
+    assert!(ran.stdout.contains("state:     eclipsed\n"), "{ran:#?}");
+
+    let ran = runs(&["log", &later.to_string(), "--follow"]).expect(1);
+    assert!(
+        ran.stderr.contains("ended as `eclipsed` (run.eclipsed)"),
+        "{ran:#?}"
+    );
+
+    // To end the migration is to end its deployment.
+    let ran = runs(&["cancel", &migration.to_string()]).expect(0);
+    assert!(
+        ran.stdout.contains(
+            "It is the migration of a deployment, which does not go on without it. A part of the \
+             changes may already be in the database, and the Hub does not undo them.\n"
+        ),
+        "{ran:#?}"
+    );
+}
+
+/// A time is read as one, so nothing else that the Hub sends in its place
+/// reaches the terminal.
+#[test]
+fn a_time_of_a_run_that_is_none_is_not_printed() {
+    let id = RunId::new();
+    for field in ["created_at", "started_at", "finished_at", "scheduled_for"] {
+        let mut sent = worded_run(id, "api", "succeeded");
+        sent[field] = "\u{1b}[2J\u{1b}[31m".into();
+        let mock = Mock::start(move |r| {
+            r.is("GET", &format!("/api/v1/runs/{id}"))
+                .then(|| json(200, &sent))
+                .flatten()
+        });
+        let home = Home::new();
+        let id = id.to_string();
+        let ran = run(home.signed_in(&mock).args(["runs", "show", &id]), "");
+        assert_ne!(ran.code, 0, "{field}: {ran:#?}");
+        let all = format!("{}{}", ran.stdout, ran.stderr);
+        assert!(!all.contains('\u{1b}'), "{field}: {ran:#?}");
+    }
+}
+
+/// The error of a deployment that is no object of ours is still said.
+#[test]
+fn an_error_of_a_deployment_that_is_no_object_is_shown() {
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    for (error, says) in [
+        (
+            serde_json::json!("The cast\u{1b}[31m ran away."),
+            "ran away.",
+        ),
+        (serde_json::json!(["gone", 7]), "[\"gone\",7]"),
+        (serde_json::json!(7), "7"),
+    ] {
+        let mock = newer_hub(serde_json::json!({ "state": "failed", "error": error }));
+        let ran = run(home.signed_in(&mock).arg("deploy").current_dir(&dir), "").expect(1);
+        assert!(ran.stderr.contains("error: unknown: "), "{ran:#?}");
+        assert!(ran.stderr.contains(says), "{ran:#?}");
+        assert!(ran.stderr.contains("  phase: rehearse"), "{ran:#?}");
+        assert!(!ran.stderr.contains('\u{1b}'), "{ran:#?}");
+        assert!(!ran.stderr.contains("panicked"), "{ran:#?}");
+    }
+}
+
+#[test]
+fn the_list_of_secrets_ends_with_what_the_hub_provides() {
+    let page = |items: Vec<&str>, next: Option<&str>, provided: Vec<String>| SecretList {
+        items: items
+            .into_iter()
+            .map(|name| SecretSummary {
+                name: name.into(),
+                updated_at: ts(),
+            })
+            .collect(),
+        next: next.map(Into::into),
+        provided_by_hub: provided,
+    };
+    for (provided, last) in [
+        (
+            vec!["SECRET_KEY_BASE".to_owned()],
+            Some("`SECRET_KEY_BASE` is provided by the Hub"),
+        ),
+        (Vec::new(), None),
+    ] {
+        let said = provided.clone();
+        let mock = Mock::start(move |r| {
+            if !r.is("GET", "/api/v1/spaces/demo/secrets") {
+                return None;
+            }
+            if r.query.contains("after=more") {
+                return json(200, &page(vec!["TOKEN"], None, provided.clone()));
+            }
+            json(200, &page(vec!["API_KEY"], Some("more"), provided.clone()))
+        });
+        let home = Home::new();
+        let list = |more: &[&str]| {
+            let mut command = home.signed_in(&mock);
+            run(
+                command.args(["secrets", "list", "-s", "demo"]).args(more),
+                "",
+            )
+            .expect(0)
+        };
+        let ran = list(&[]);
+        assert!(
+            ran.stdout.contains("API_KEY") && ran.stdout.contains("TOKEN"),
+            "{ran:#?}"
+        );
+        match last {
+            Some(last) => assert_eq!(ran.stdout.lines().last(), Some(last), "{ran:#?}"),
+            None => assert!(!ran.stdout.contains("provided"), "{ran:#?}"),
+        }
+        let listed: SecretList = list(&["--json"]).parse();
+        assert_eq!(listed.items.len(), 2);
+        assert_eq!(listed.provided_by_hub, said);
+    }
 }
 
 // ---- operating a space ----
@@ -7255,6 +7672,27 @@ fn versions_and_status_say_where_the_program_came_from() {
         (
             Some(built(None)),
             Some("built, Rust of a version that is not known"),
+        ),
+        (
+            Some(Program::Elixir {
+                elixir: Some("1.18.4".into()),
+                otp: Some("27.3.4".into()),
+            }),
+            Some("built, Elixir 1.18.4, Erlang/OTP 27.3.4"),
+        ),
+        (
+            Some(Program::Elixir {
+                elixir: Some("1.18.4".into()),
+                otp: None,
+            }),
+            Some("built, Elixir 1.18.4"),
+        ),
+        (
+            Some(Program::Elixir {
+                elixir: None,
+                otp: None,
+            }),
+            Some("built, Elixir of a version that is not known"),
         ),
         (
             Some(Program::Unknown),

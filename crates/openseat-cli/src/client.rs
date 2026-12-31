@@ -2,7 +2,7 @@
 //! [`Target`], the `/meta` check, and errors decoded into the API's type.
 
 use crate::config::Target;
-use crate::output::{Failure, Result};
+use crate::output::{Failure, Result, UnknownError, clean};
 use openseat_types::api::device::{DeviceTokenError, DeviceTokenRequest, DeviceTokenResponse};
 use openseat_types::api::meta::Meta;
 use openseat_types::api::{
@@ -54,7 +54,9 @@ impl Reply {
     pub fn parse<T: DeserializeOwned>(&self) -> Result<T> {
         serde_json::from_str(&self.body).map_err(|e| {
             Failure::unreachable(format!(
-                "the server's answer could not be read ({e}); the server and this CLI may be of different releases"
+                "the server's answer could not be read ({}); the server and this CLI may be of different releases",
+                // It quotes what the server sent.
+                clean(&e.to_string())
             ))
         })
     }
@@ -442,15 +444,14 @@ impl Client {
         }
         // An error with a code of a later release still has a code and a
         // message to show.
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-            let field = |name: &str| value.get(name).and_then(|v| v.as_str()).map(str::to_owned);
-            if let (Some(code), Some(message)) = (field("code"), field("message")) {
-                return Failure::Unknown {
-                    code,
-                    message,
-                    request_id: field("request_id").or(header_id),
-                };
+        if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text)
+            && value["code"].is_string()
+            && value["message"].is_string()
+        {
+            if value["request_id"].is_null() {
+                value["request_id"] = header_id.into();
             }
+            return Failure::Unknown(Box::new(UnknownError::of(value)));
         }
         if status == 401 {
             return self.not_signed_in();
@@ -642,14 +643,26 @@ impl Client {
         path: impl Fn(Option<String>) -> String,
     ) -> Result<Page<T>> {
         let mut items = Vec::new();
+        self.each_page(path, |page: Page<T>| {
+            items.extend(page.items);
+            page.next
+        })?;
+        Ok(Page::last(items))
+    }
+
+    /// Gives every page of a list to `take`, which answers with the page's
+    /// `next`.
+    pub fn each_page<P: DeserializeOwned>(
+        &self,
+        path: impl Fn(Option<String>) -> String,
+        mut take: impl FnMut(P) -> Option<String>,
+    ) -> Result<()> {
         let mut after = None;
         // A server that never ends its list must not hold the CLI for ever.
         for _ in 0..10_000 {
-            let page: Page<T> = self.get(&path(after.take()))?;
-            items.extend(page.items);
-            match page.next {
+            match take(self.get(&path(after.take()))?) {
                 Some(next) => after = Some(next),
-                None => return Ok(Page::last(items)),
+                None => return Ok(()),
             }
         }
         Err(Failure::unreachable(

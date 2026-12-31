@@ -2393,6 +2393,9 @@ pub struct Version {
     /// The version of the content-type definition that made the plan.
     pub definition_version: String,
     pub environment_id: Option<EnvironmentId>,
+    /// The version of its interpreter or toolchain, to be shown; nothing is
+    /// chosen by it. Of Elixir it is the text of [`elixir_version_text`]. A
+    /// node of a release before that text shows it as it is.
     pub interpreter_version: Option<String>,
     pub interpreter_path: Option<String>,
     /// The space settings the version was activated with.
@@ -2411,6 +2414,29 @@ pub struct Version {
     /// §7). The version is listed, but it is never run and never made
     /// active; its column holds a stand-in value. Not stored.
     pub not_understood: Option<&'static str>,
+}
+
+/// What comes before the version of Erlang/OTP in [`elixir_version_text`].
+const ERLANG: &str = " (Erlang/OTP ";
+
+/// The versions of Elixir and Erlang/OTP that a version was built with, as
+/// [`Version::interpreter_version`] keeps them: `1.18.4 (Erlang/OTP 27.3.4)`.
+/// [`read_elixir_version`] reads it.
+pub fn elixir_version_text(elixir: &str, otp: &str) -> String {
+    if otp.is_empty() {
+        return elixir.to_owned();
+    }
+    format!("{elixir}{ERLANG}{otp})")
+}
+
+/// The versions of Elixir and Erlang/OTP of a text that
+/// [`elixir_version_text`] wrote. Any other text, such as the bare version of
+/// Elixir that was stored before, is given back whole, without the second.
+pub fn read_elixir_version(text: &str) -> (&str, Option<&str>) {
+    text.strip_suffix(')')
+        .and_then(|text| text.split_once(ERLANG))
+        .filter(|(elixir, otp)| !elixir.is_empty() && !otp.is_empty() && !otp.contains(['(', ')']))
+        .map_or((text, None), |(elixir, otp)| (elixir, Some(otp)))
 }
 
 /// A restored environment.
@@ -4175,6 +4201,33 @@ mod owner_tests {
             assert_eq!(owner.user(), None, "{owner:?}");
             assert!(!owner.is_user(a), "{owner:?}");
             assert!(!owner.is_user(b), "{owner:?}");
+        }
+    }
+
+    #[test]
+    fn the_versions_of_elixir_and_erlang_are_read_as_they_were_written() {
+        use super::{elixir_version_text, read_elixir_version};
+        for (elixir, otp) in [
+            ("1.18.4", "27.3.4"),
+            ("1.19.0-rc.1", "28"),
+            ("main", "27.3.4.21"),
+        ] {
+            let text = elixir_version_text(elixir, otp);
+            assert_eq!(text, format!("{elixir} (Erlang/OTP {otp})"));
+            assert_eq!(read_elixir_version(&text), (elixir, Some(otp)));
+        }
+        assert_eq!(elixir_version_text("1.18.4", ""), "1.18.4");
+        // A version stored before, and texts nobody here wrote.
+        for text in [
+            "1.18.4",
+            "",
+            "1.18.4 (Erlang/OTP )",
+            " (Erlang/OTP 27)",
+            "1.18.4 (Erlang/OTP 27",
+            "1.18.4 (Erlang/OTP 27) (Erlang/OTP 28)",
+            "1.18.4 (something else)",
+        ] {
+            assert_eq!(read_elixir_version(text), (text, None), "{text}");
         }
     }
 }
