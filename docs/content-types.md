@@ -429,6 +429,37 @@ umbrella project do not read `PHX_HOST`. Such a project also adds
 without it LiveView refuses the visitors' WebSocket. A space with more than
 one address lists them in `check_origin`.
 
+A project without Phoenix has no endpoint: its own code starts the web server,
+usually in `start/2` of its application. With Bandit:
+
+```elixir
+listen =
+  case System.get_env("OPENSEAT_SOCKET") do
+    nil -> [port: 4000]
+    socket -> [ip: {:local, socket}, port: 0]
+  end
+
+children = [{Bandit, [plug: Hello.Router] ++ listen}]
+```
+
+With Plug.Cowboy the last line is
+`children = [{Plug.Cowboy, scheme: :http, plug: Hello.Router, options: listen}]`.
+
+`openseat init` prints the lines a project needs, and does not change the
+project's files. When an instance is not ready in time, the message of the
+failed deployment shows the lines for Phoenix again.
+
+**What is sent and what is built.** `openseat deploy` leaves out `deps/` and
+`_build/` at the top. In a deployment from Git, files that are in the
+repository there count towards the limits of a bundle, and the build does not
+copy them. All else that no ignore rule names is sent and copied, so name what
+only your machine needs in `.gitignore` or `.openseatignore`, such as
+`node_modules/`, `.elixir_ls/` and `erl_crash.dump`; a crash dump may hold
+secrets. A link in the bundle is refused. Phoenix's `.gitignore` names
+`priv/static/assets/`, because the build makes the assets. A project that sets
+`assets = ""` and brings finished ones adds `!/priv/static/assets/` and
+`!/priv/static/cache_manifest.json` to `.openseatignore`.
+
 **Variables.** Besides the [common ones](./project-file.md#launch), an
 instance gets:
 

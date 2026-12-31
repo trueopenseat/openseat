@@ -272,13 +272,26 @@ pub fn print_json<T: Serialize>(value: &T) {
     }
 }
 
+/// How many lines of an error's message are shown as lines.
+const MESSAGE_LINES: usize = 20;
+
 /// An error as a person reads it: the code first, then who has to act.
 pub fn render_error(body: &ErrorBody) -> String {
     render_with(body, suggestion(body.code))
 }
 
 fn render_with(body: &ErrorBody, next: Option<&str>) -> String {
-    let mut out = format!("error: {}: {}\n", body.code, clean(&body.message));
+    // The first lines of a message stay lines, such as code to copy; what a
+    // very long one has after them is one line. They are set in deeper than
+    // the lines below, so that none passes for one of these.
+    let mut message = body.message.trim_end().splitn(MESSAGE_LINES, '\n');
+    let first = clean(message.next().unwrap_or_default());
+    let mut out = format!("error: {}: {first}\n", body.code);
+    for line in message {
+        let line = format!("    {}", clean(line));
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
     if let Some(phase) = body.phase {
         out.push_str(&format!("  phase: {phase}\n"));
     }
@@ -483,6 +496,22 @@ mod tests {
         assert!(text.contains("fault: bundle"), "{text}");
         assert!(text.contains("| gcc: error"), "{text}");
         assert!(text.contains("request id: 0193"), "{text}");
+    }
+
+    /// A message may hold lines to copy: they stay lines, set in so that none
+    /// passes for a line of the client's own.
+    #[test]
+    fn a_message_of_several_lines_is_shown_as_lines() {
+        let show = |message: &str| {
+            let body = ErrorBody::from(Error::new(ErrorCode::InstanceReadinessTimeout, message));
+            render_error(&body)
+        };
+        let text = show("not ready. Add:\n\nif x do\n  y\u{1b}[31m\r\nend\n");
+        let start = "error: instance.readiness_timeout: not ready. Add:\n\n    if x do\n      y [31m\n    end\n  code:";
+        assert!(text.starts_with(start), "{text}");
+        // A long one does not push everything else away.
+        let text = show(&"x\n".repeat(5000));
+        assert!(text.lines().count() < 40, "{}", text.lines().count());
     }
 
     #[test]

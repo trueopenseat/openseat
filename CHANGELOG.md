@@ -29,6 +29,14 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Elixir builds
 
+- `openseat init` prints the lines an Elixir project needs to listen on the
+  socket the Hub names, with the project's own names, and changes none of its
+  files. A deployment whose Elixir instance is not ready in time shows the
+  lines in its message. See
+  [docs/content-types.md](./docs/content-types.md#elixir).
+- `openseat deploy` leaves `deps/` and `_build/` at the top out of the bundle
+  of a space of the type `elixir`. For other types they are sent as before.
+- The CLI shows an error message of several lines as lines.
 - A build that is cancelled, or stopped by the deployment's time limit, no
   longer leaves its scratch directory until the Hub starts again. This is so
   for every kind of environment.

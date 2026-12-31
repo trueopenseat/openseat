@@ -4,6 +4,7 @@ mod bundle;
 mod client;
 mod cmd;
 mod config;
+mod mix;
 mod output;
 
 use clap::{Parser, Subcommand};

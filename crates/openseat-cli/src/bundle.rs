@@ -28,6 +28,10 @@ const CARGO_MANIFEST: &str = "Cargo.toml";
 const CARGO_LOCK: &str = "Cargo.lock";
 const CARGO_TARGET: &str = "target";
 
+/// The directories at the top of an Elixir project that Mix fills. The Hub
+/// makes both itself and copies neither from a bundle (elixir-apps §5).
+const MIX_MADE: &[&str] = &["_build", "deps"];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
     File {
@@ -62,6 +66,9 @@ pub struct Tree {
     /// Whether the project is a Rust project with a `Cargo.toml` and has a directory `target/` at the
     /// top, which is then left out, but for the program the project names.
     pub cargo_target: bool,
+    /// The directories at the top that were left out because the space is an
+    /// Elixir application and the Hub makes them itself.
+    pub mix_made: Vec<&'static str>,
 }
 
 impl Tree {
@@ -151,11 +158,36 @@ impl<'a> RustProject<'a> {
     }
 }
 
+/// Whether a space of this type is an Elixir application, whose `deps/` and
+/// `_build/` at the top are left out.
+pub fn is_elixir_type(content_type: &str) -> bool {
+    content_type == "elixir"
+}
+
+/// Lists the files for a deployment of the project `file` describes: as
+/// [`walk`], with the rules of its type.
+pub fn walk_project(root: &Path, file: &ProjectFile) -> Result<Tree> {
+    if is_elixir_type(&file.space.content_type) {
+        walk_leaving(root, None, MIX_MADE)
+    } else {
+        walk_with(root, RustProject::of(file))
+    }
+}
+
 /// As [`walk`], with the rules for a Rust project when it is one: a top-level
 /// `target/` beside a `Cargo.toml` is left out, and the one program the
 /// project names is sent whatever its size and whatever an ignore rule says.
 /// The server judges its size by `rust.binary_max_size`.
-pub fn walk_with(root: &Path, rust: Option<RustProject<'_>>) -> Result<Tree> {
+fn walk_with(root: &Path, rust: Option<RustProject<'_>>) -> Result<Tree> {
+    walk_leaving(root, rust, &[])
+}
+
+/// As [`walk_with`], without these directories at the top.
+fn walk_leaving(
+    root: &Path,
+    rust: Option<RustProject<'_>>,
+    made: &'static [&'static str],
+) -> Result<Tree> {
     let fail = |what: String| Failure::usage(format!("cannot read the project directory: {what}"));
     let root = root
         .canonicalize()
@@ -184,11 +216,10 @@ pub fn walk_with(root: &Path, rust: Option<RustProject<'_>>) -> Result<Tree> {
                 return true;
             };
             // Also when it is a link to a directory on another disk.
-            if is_cargo
-                && entry.depth() == 1
-                && entry.file_name() == CARGO_TARGET
-                && entry.path().is_dir()
-            {
+            let is_made = |name: &std::ffi::OsStr| {
+                (is_cargo && name == CARGO_TARGET) || made.iter().any(|m| name == *m)
+            };
+            if entry.depth() == 1 && is_made(entry.file_name()) && entry.path().is_dir() {
                 return false;
             }
             if !kind.is_dir() {
@@ -205,6 +236,11 @@ pub fn walk_with(root: &Path, rust: Option<RustProject<'_>>) -> Result<Tree> {
 
     let mut tree = Tree {
         cargo_target: is_cargo && root.join(CARGO_TARGET).is_dir(),
+        mix_made: made
+            .iter()
+            .copied()
+            .filter(|name| root.join(name).is_dir())
+            .collect(),
         ..Tree::default()
     };
     for entry in walker {
@@ -643,6 +679,7 @@ mod tests {
             secrets: Vec::new(),
             too_large: Vec::new(),
             cargo_target: false,
+            mix_made: Vec::new(),
         };
         let limits = Limits {
             bundle_bytes: 1000,

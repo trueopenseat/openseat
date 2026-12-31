@@ -441,13 +441,19 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
     check_locally(&file)?;
     let rust = RustProject::of(&file);
     let binary = rust.and_then(|r| r.binary);
-    let tree = bundle::walk_with(&args.dir, rust)?;
+    let tree = bundle::walk_project(&args.dir, &file)?;
     if tree.cargo_target {
         let except = binary
             .filter(|b| b.starts_with("target/") && tree.has(b))
             .map(|b| format!(", except {b}"))
             .unwrap_or_default();
         eprintln!("Left out target/{except}: Cargo builds there.");
+    }
+    if !tree.mix_made.is_empty() {
+        eprintln!(
+            "Left out {}/ at the top: the Hub makes them for an Elixir build.",
+            tree.mix_made.join("/ and ")
+        );
     }
     for path in &tree.secrets {
         eprintln!(
