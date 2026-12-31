@@ -474,10 +474,12 @@ data directory, which every version of the space keeps, in
 ```elixir
 database_path =
   System.get_env("DATABASE_PATH") ||
-    Path.join(System.fetch_env!("OPENSEAT_DATA_DIR"), "hello.db")
+    Path.join(System.fetch_env!("OPENSEAT_DATA_DIR"), "app.db")
 ```
 
-Such a project changes its tables by itself: its `application.ex` runs the
+`openseat init` prints these lines for such a project.
+
+The project changes its tables by itself: its `application.ex` runs the
 migrations whenever a release starts.
 
 **HTTPS.** What Phoenix generates in `config/prod.exs` (`force_ssl`) sends a

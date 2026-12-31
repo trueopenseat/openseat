@@ -132,7 +132,11 @@ endpoint if `config/config.exs` shows them. It prints nothing when
 without that file, `config/releases.exs` takes its place. `init` does not
 change these files: add the lines yourself. With `--json` the lines are in the
 field `socket_lines`, and what is said of them, such as which names are
-examples, in `socket_note`. See
+examples, in `socket_note`. For a project with SQLite (`ecto_sqlite3` in
+`mix.lock`) whose settings read `DATABASE_PATH` and do not name
+`OPENSEAT_DATA_DIR`, it prints in the same way the lines that put the
+database's file into the space's data directory: `database_lines` and
+`database_note`. See
 [content-types.md](./content-types.md#elixir).
 
 ### `openseat deploy`

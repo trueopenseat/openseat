@@ -683,8 +683,10 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
         Lockfile::NotNeeded
     };
 
-    let socket = bundle::is_elixir_type(&content_type)
-        .then(|| mix::advice(dir, &tree))
+    let is_elixir = bundle::is_elixir_type(&content_type);
+    let socket = is_elixir.then(|| mix::advice(dir, &tree)).flatten();
+    let database = is_elixir
+        .then(|| mix::database_advice(dir, &tree))
         .flatten();
 
     let mut summary = serde_json::json!({
@@ -693,10 +695,12 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
         "matches": matches,
         "lockfile": lockfile,
     });
-    if let Some(advice) = &socket {
-        summary["socket_lines"] = advice.lines.as_str().into();
-        let note = format!("{}\n{}", advice.before, advice.after);
-        summary["socket_note"] = note.trim_end().into();
+    for (name, advice) in [("socket", &socket), ("database", &database)] {
+        if let Some(advice) = advice {
+            summary[format!("{name}_lines")] = advice.lines.as_str().into();
+            let note = format!("{}\n{}", advice.before, advice.after);
+            summary[format!("{name}_note")] = note.trim_end().into();
+        }
     }
     ctx.out.emit(&summary, || {
         for note in &foreign.notes {
@@ -717,7 +721,7 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
         if is_r && !dir.join("renv.lock").is_file() {
             println!("There is no renv.lock yet; write one in R with `renv::snapshot()`.");
         }
-        if let Some(advice) = &socket {
+        for advice in socket.iter().chain(&database) {
             println!("{}\n\n{}", advice.before, advice.lines);
             if !advice.after.is_empty() {
                 println!("{}", advice.after);
