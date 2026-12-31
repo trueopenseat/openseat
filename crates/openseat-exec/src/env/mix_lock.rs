@@ -20,8 +20,13 @@ pub const MAX_DEPTH: usize = 32;
 const MAX_NAME: usize = 128;
 /// The longest Git address and path. Both become arguments of a program.
 const MAX_ARGUMENT: usize = 1024;
-/// How much of a publisher's text a message repeats.
+/// How much of a publisher's text a message repeats, in bytes and with
+/// special characters already written out.
 const MAX_QUOTED: usize = 64;
+/// The longest message, in bytes.
+const MAX_MESSAGE: usize = 64 << 10;
+/// What a cut message keeps free for its words after the list.
+const ROOM_FOR_REST: usize = 256;
 
 const WRITE_AGAIN: &str = "write the entry again with `mix deps.get`";
 
@@ -37,7 +42,8 @@ pub struct HexPackage {
     pub sha256: String,
 }
 
-/// A dependency taken from a Git repository.
+/// A dependency taken from a Git repository. A `subdir` is checked and not
+/// carried: the whole checkout is there, and Mix finds the directory in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitPackage {
     /// The application: the directory in `deps/`.
@@ -58,7 +64,7 @@ pub struct MixLock {
 }
 
 /// Reads a `mix.lock` as data. Every entry that is refused is named in one
-/// message, with its reason.
+/// message, with its reason, as far as [`MAX_MESSAGE`] allows.
 pub fn read(text: &str) -> Result<MixLock> {
     let unreadable = |why: String| {
         Error::new(
@@ -122,13 +128,13 @@ pub fn read(text: &str) -> Result<MixLock> {
     Ok(lock)
 }
 
-/// The refused entries. Entries with the same reason share one text, so
-/// that a message is never much longer than its lockfile.
+/// The refused entries. Entries with the same reason share one text, and an
+/// entry is named once for each reason.
 #[derive(Default)]
 struct Refusals {
-    by_reason: BTreeMap<String, Vec<String>>,
+    by_reason: BTreeMap<String, BTreeSet<String>>,
     /// Entries that only a newer Hex can have written.
-    newer: Vec<String>,
+    newer: BTreeSet<String>,
 }
 
 impl Refusals {
@@ -136,7 +142,7 @@ impl Refusals {
         self.by_reason
             .entry(why.into())
             .or_default()
-            .push(quoted(app));
+            .insert(quoted(app));
     }
 
     fn into_result(mut self) -> Result<()> {
@@ -153,22 +159,44 @@ impl Refusals {
                 self.newer,
             );
         }
-        let list: Vec<String> = self
-            .by_reason
-            .iter()
-            .map(|(why, apps)| match apps.as_slice() {
-                [app] => format!("{app} {why}"),
-                apps => format!("{}: each {why}", apps.join(", ")),
-            })
-            .collect();
-        Err(Error::new(
-            code,
-            format!(
-                "`mix.lock` holds dependencies the Hub does not build from. {}",
-                list.join("; ")
-            ),
-        ))
+        let mut message = "`mix.lock` holds dependencies the Hub does not build from. ".to_owned();
+        let mut left_out: BTreeSet<&str> = BTreeSet::new();
+        let mut first = true;
+        for (why, apps) in &self.by_reason {
+            let apps: Vec<&str> = apps.iter().map(String::as_str).collect();
+            let between = if first { "" } else { "; " };
+            let joint = if apps.len() == 1 { " " } else { ": each " };
+            let around = between.len() + joint.len() + why.len();
+            let room = (MAX_MESSAGE - ROOM_FOR_REST).saturating_sub(message.len() + around);
+            let (names, shown) = joined(&apps, room);
+            left_out.extend(&apps[shown..]);
+            if shown > 0 {
+                message.extend([between, &names, joint, why]);
+                first = false;
+            }
+        }
+        if !left_out.is_empty() {
+            message.push_str(&format!(
+                "; {} more refused entries are not shown in full",
+                left_out.len()
+            ));
+        }
+        Err(Error::new(code, message))
     }
+}
+
+/// The first of the items that fit into `room` bytes, with commas between
+/// them, and how many they are.
+fn joined(items: &[&str], room: usize) -> (String, usize) {
+    let mut text = String::new();
+    for (n, item) in items.iter().enumerate() {
+        let comma = if n == 0 { "" } else { ", " };
+        if text.len() + comma.len() + item.len() > room {
+            return (text, n);
+        }
+        text.extend([comma, item]);
+    }
+    (text, items.len())
 }
 
 /// `{:hex, :name, "version", "inner checksum", [:mix], [dependencies],
@@ -176,7 +204,7 @@ impl Refusals {
 /// the left. Any fault is added to `refused`.
 fn hex_package(app: &str, parts: &[Value], refused: &mut Refusals) -> Option<HexPackage> {
     if parts.len() > 8 {
-        refused.newer.push(quoted(app));
+        refused.newer.insert(quoted(app));
         return None;
     }
     let mut sound = true;
@@ -264,15 +292,29 @@ fn git_package(app: &str, parts: &[Value], refused: &mut Refusals) -> Option<Git
             "names no full commit of 40 or 64 lower-case hexadecimal digits: {WRITE_AGAIN}"
         ));
     }
+    let sparse = git_options(options).unwrap_or_else(|why| {
+        refuse(why);
+        None
+    });
+    sound.then(|| GitPackage {
+        app: app.to_owned(),
+        url: url.to_owned(),
+        rev: rev.to_owned(),
+        sparse,
+    })
+}
+
+/// The `sparse` path of the options, if there is one. An error is the first
+/// fault only: a list of options can be as long as the file.
+fn git_options(options: &[Value]) -> std::result::Result<Option<String>, String> {
     let mut sparse = None;
     let mut seen = BTreeSet::new();
     for option in options {
         let Some((key, value)) = option.pair() else {
-            refuse(format!("has an option without a name: {WRITE_AGAIN}"));
-            continue;
+            return Err(format!("has an option without a name: {WRITE_AGAIN}"));
         };
         if !seen.insert(key) {
-            refuse(format!(
+            return Err(format!(
                 "has the option {} twice: {WRITE_AGAIN}",
                 quoted(key)
             ));
@@ -280,34 +322,31 @@ fn git_package(app: &str, parts: &[Value], refused: &mut Refusals) -> Option<Git
         match key {
             // How the commit was found. The commit alone is fetched.
             "branch" | "ref" | "tag" | "depth" => {}
-            // Mix takes `subdir` from `mix.exs`; the whole repository is
-            // there either way.
             "sparse" | "subdir" => match value.text() {
                 Some(path) if is_inner_path(path) => {
                     if key == "sparse" {
                         sparse = Some(path.to_owned());
                     }
                 }
-                _ => refuse(format!(
-                    "has a `{key}` path that is not a plain path inside its repository: change it in `mix.exs` and run `mix deps.get`"
-                )),
+                _ => {
+                    return Err(format!(
+                        "has a `{key}` path that is not a plain path inside its repository, without `..`, `\\`, `*`, `?`, `[`, `]`, `!` and `#`: change it in `mix.exs` and run `mix deps.get`"
+                    ));
+                }
             },
             "submodules" if value.is_atom("false") || value.is_atom("nil") => {}
-            "submodules" => refuse(
-                "asks for Git submodules, which the Hub does not fetch: remove `submodules` from `mix.exs` and run `mix deps.get`".to_owned(),
-            ),
-            key => refuse(format!(
-                "has the option {}, which the Hub does not know: remove it from `mix.exs` and run `mix deps.get`",
-                quoted(key)
-            )),
+            "submodules" => {
+                return Err("asks for Git submodules, which the Hub does not fetch: remove `submodules` from `mix.exs` and run `mix deps.get`".to_owned());
+            }
+            key => {
+                return Err(format!(
+                    "has the option {}, which the Hub does not know: remove it from `mix.exs` and run `mix deps.get`",
+                    quoted(key)
+                ));
+            }
         }
     }
-    sound.then(|| GitPackage {
-        app: app.to_owned(),
-        url: url.to_owned(),
-        rev: rev.to_owned(),
-        sparse,
-    })
+    Ok(sparse)
 }
 
 /// The host of a Git address, lower-case. An error says why the address is
@@ -355,26 +394,38 @@ fn is_hex(text: &str, lengths: &[usize]) -> bool {
 }
 
 /// A relative path that stays inside its directory and is no option of a
-/// program. A control character could begin a second line in a file of Git.
+/// program. A control character could begin a second line in a file of Git,
+/// which also reads a sparse path as a pattern: its signs are refused.
 fn is_inner_path(path: &str) -> bool {
     (1..=MAX_ARGUMENT).contains(&path.len())
         && !path.starts_with(['/', '-'])
-        && !path.contains(|c: char| c == '\\' || c.is_control())
+        && !path.contains(|c: char| {
+            matches!(c, '\\' | '*' | '?' | '[' | ']' | '!' | '#') || c.is_control()
+        })
         && path.split('/').all(|part| part != "..")
 }
 
-/// A publisher's text for a message: shortened, with control characters
-/// written out.
+/// A publisher's text for a message: special characters are written out, and
+/// the result is cut at [`MAX_QUOTED`] bytes.
 fn quoted(text: &str) -> String {
-    let mut chars = text.chars();
-    let start: String = chars.by_ref().take(MAX_QUOTED).collect();
-    let more = if chars.next().is_some() { "..." } else { "" };
-    format!("`{}{more}`", start.escape_debug())
+    let mut out = "`".to_owned();
+    for c in text.chars() {
+        let written = c.escape_debug();
+        // The opening sign is not counted.
+        if out.len() - 1 + written.clone().map(char::len_utf8).sum::<usize>() > MAX_QUOTED {
+            out.push_str("...");
+            break;
+        }
+        out.extend(written);
+    }
+    out.push('`');
+    out
 }
 
 impl MixLock {
     /// The hosts the fetch phase needs, sorted, each once. A host that is
-    /// not in `allowed_hosts` is refused; the message names all of them.
+    /// not in `allowed_hosts` is refused; the message names all of them, as
+    /// far as [`MAX_MESSAGE`] allows.
     /// `hex_repository` is `repositories.hex`.
     pub fn check(&self, hex_repository: &str, allowed_hosts: &[String]) -> Result<Vec<String>> {
         let mut hosts = BTreeSet::new();
@@ -408,11 +459,15 @@ impl MixLock {
             .map(|host| format!("`{host}`"))
             .collect();
         if !denied.is_empty() {
+            let denied: Vec<&str> = denied.iter().map(String::as_str).collect();
+            let (mut list, shown) = joined(&denied, MAX_MESSAGE - ROOM_FOR_REST);
+            if shown < denied.len() {
+                list.push_str(&format!(" and {} more", denied.len() - shown));
+            }
             return Err(Error::new(
                 ErrorCode::RestoreRepositoryDenied,
                 format!(
-                    "`mix.lock` needs hosts that are not in `repositories.allowed_hosts`: {}. The operator adds them there",
-                    denied.join(", ")
+                    "`mix.lock` needs hosts that are not in `repositories.allowed_hosts`: {list}. The operator adds them there"
                 ),
             ));
         }

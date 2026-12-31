@@ -234,7 +234,8 @@ fn the_fields_of_a_git_dependency_are_checked() {
     }
     let long = "a".repeat(1025);
     for path in [
-        "", "/etc", "..", "a/../b", "a/..", "a\\\\b", "-x", "a\\nb", "a\\tb", &long,
+        "", "/etc", "..", "a/../b", "a/..", "a\\\\b", "-x", "a\\nb", "a\\tb", "*", "a/*.js", "a?",
+        "[ab]", "a]", "!a", "#a", "a#b", &long,
     ] {
         for option in ["sparse", "subdir"] {
             refused(
@@ -354,16 +355,128 @@ fn another_kind_of_entry_is_refused_by_name() {
     }
 }
 
+/// A lockfile of nearly the greatest size: `item(0)`, `item(1)` and so on
+/// between `start` and `end`.
+fn filled(start: &str, end: &str, item: impl Fn(usize) -> String) -> String {
+    let mut text = start.to_owned();
+    for n in 0.. {
+        let next = item(n);
+        if text.len() + next.len() + end.len() > MAX_BYTES {
+            break;
+        }
+        text.push_str(&next);
+    }
+    text + end
+}
+
+/// The message of a refusal, which must be short and come quickly whatever
+/// the file holds. It is not printed: it could be very long.
+#[track_caller]
+fn short_message(what: &str, judge: impl FnOnce() -> Error) -> String {
+    let start = std::time::Instant::now();
+    let message = judge().message;
+    let took = start.elapsed();
+    assert!(message.len() <= MAX_MESSAGE, "{what}: {}", message.len());
+    // Generous: a debug build on a busy machine needs about a second.
+    assert!(
+        took < std::time::Duration::from_secs(15),
+        "{what}: {took:?}"
+    );
+    message
+}
+
+/// Makes the item of a number.
+type Make = fn(usize) -> String;
+
 #[test]
-fn a_message_stays_as_small_as_its_lockfile_and_shows_control_characters() {
-    let entries: String = (0..50_000).map(|n| format!("\"p{n}\": 1,")).collect();
-    let text = format!("%{{{entries}}}");
-    let e = read(&text).unwrap_err();
-    assert!(e.message.contains("`p0`") && e.message.contains("`p49999`"));
-    assert!(e.message.len() < 2 * text.len(), "{}", e.message.len());
-    let e = read(&format!("%{{\"\u{202e}\u{1b}{}\": 1}}", "x".repeat(9000))).unwrap_err();
-    assert!(!e.message.contains(['\u{202e}', '\u{1b}']), "{}", e.message);
-    assert!(e.message.len() < 1000, "{}", e.message.len());
+fn many_options_do_not_make_a_long_message() {
+    for app in ["icons".to_owned(), "a".repeat(64), "\u{e0001}".repeat(64)] {
+        let start = format!("%{{\"{app}\": {{:git, \"{ICONS}\", \"{REV}\", [");
+        let options: [(&str, Make); 5] = [
+            ("without a name", |_| "1,".into()),
+            ("repeated", |_| "tag: 1,".into()),
+            ("unknown and repeated", |_| "a: 1,".into()),
+            ("unknown and different", |n| format!("o{n}: 1,")),
+            ("bad paths", |_| "sparse: 1,".into()),
+        ];
+        for (what, option) in options {
+            let text = filled(&start, "]}}", option);
+            let message = short_message(what, || read(&text).unwrap_err());
+            // One entry, so at most its name, its address and one option.
+            assert!(message.len() < 2000, "{what}: {}", message.len());
+        }
+    }
+}
+
+#[test]
+fn many_refused_entries_do_not_make_a_long_message() {
+    let same = filled("%{", "}", |n| format!("\"p{n}\": 1,"));
+    let message = short_message("same reason", || read(&same).unwrap_err());
+    let entries = same.matches(": 1,").count();
+    // The advice holds "`path:`", which is no name.
+    let named = message.matches("`p").count() - message.matches("`path").count();
+    assert!(message.contains("`p0`") && named > 1000, "{named}");
+    let rest = format!(
+        "{} more refused entries are not shown in full",
+        entries - named
+    );
+    assert!(
+        message.ends_with(&rest),
+        "{}",
+        &message[message.len() - 100..]
+    );
+
+    let different = filled("%{", "}", |n| {
+        format!("\"p{n}\": {{:hex, :p, \"1\", 0, 0, 0, \"r{n}\", \"{SUM}\"}},")
+    });
+    let message = short_message("different reasons", || read(&different).unwrap_err());
+    assert!(message.contains("`p0`") && message.ends_with("not shown in full"));
+
+    let options = filled("%{", "}", |n| {
+        format!("\"p{n}\": {{:git, \"\", \"\", [o{n}: 1, sparse: 1, 1]}},")
+    });
+    let message = short_message("several faults", || read(&options).unwrap_err());
+    assert!(message.ends_with("not shown in full"));
+
+    let newer = filled("%{", "}", |n| {
+        format!("\"p{n}\": {{:hex,1,1,1,1,1,1,1,1}},")
+    });
+    short_message("newer", || read(&newer).unwrap_err());
+    let twice = filled("%{", "}", |n| format!("\"p{}\": 1,", n % 2));
+    let message = short_message("the same names", || read(&twice).unwrap_err());
+    assert!(message.len() < 1000, "{}", message.len());
+    let long = "\u{e0001}".repeat(64);
+    let names = filled("%{", "}", |n| format!("\"{n}{long}\": 1,"));
+    short_message("long names", || read(&names).unwrap_err());
+}
+
+#[test]
+fn many_hosts_do_not_make_a_long_message() {
+    let text = filled("%{", "}", |n| {
+        format!("\"p{n}\": {{:git, \"https://h{n}.example.test\", \"{REV}\", []}},")
+    });
+    let lock = read(&text).unwrap();
+    let message = short_message("hosts", || lock.check("", &[]).unwrap_err());
+    let named = message.matches("`h").count();
+    assert!(named > 1000, "{named}");
+    let rest = format!("and {} more", lock.git.len() - named);
+    assert!(
+        message.contains(&rest),
+        "{}",
+        &message[message.len() - 100..]
+    );
+}
+
+#[test]
+fn a_quoted_text_is_short_and_shows_control_characters() {
+    assert_eq!(quoted("plug"), "`plug`");
+    assert_eq!(quoted("a\u{202e}\u{1b}"), "`a\\u{202e}\\u{1b}`");
+    let most = "x".repeat(MAX_QUOTED);
+    assert_eq!(quoted(&most), format!("`{most}`"));
+    assert_eq!(quoted(&format!("{most}x")), format!("`{most}...`"));
+    for c in ["\u{e0001}", "\u{1b}", "é", "\n"] {
+        assert!(quoted(&c.repeat(9000)).len() <= MAX_QUOTED + 5, "{c:?}");
+    }
 }
 
 #[test]
@@ -449,6 +562,13 @@ fn assert_sound(lock: &MixLock) {
     }
 }
 
+/// Some entries of each form, short enough for many tries.
+fn small_lock() -> String {
+    format!(
+        "%{{\n  \"icons\": {{:git, \"{ICONS}\", \"{REV}\", [tag: \"v2\", sparse: \"optimized\", depth: 1]}},\n  \"json_x\": {{:hex, :jason, \"1.4.5\", \"{SUM}\", [:make, :mix], [{{:decimal, \"~> 1.0 or ~> 3.0\", [hex: :decimal, repo: \"hexpm\", optional: true]}}], \"hexpm\", \"{SUM}\"}},\n  \"mime\" => {{:hex, :\"mime\", \"2.0.7-rc.1\", nil, [], [], \"hexpm\", \"{SUM}\"}},\n  \"sub\": {{:git, \"https://git.example.test/a\", \"{REV}\", [subdir: \"a/b\", ref: \"x\"]}},\n}}\n"
+    )
+}
+
 #[test]
 fn every_change_of_a_lockfile_is_read_or_refused_and_never_panics() {
     let judge = |text: &str| match read(text) {
@@ -466,9 +586,15 @@ fn every_change_of_a_lockfile_is_read_or_refused_and_never_panics() {
         }
     };
     // Every truncation; only the last line end may be missing.
-    let whole = PHOENIX.trim_end().len();
-    for end in 0..=PHOENIX.len() {
-        assert_eq!(judge(&PHOENIX[..end]), end >= whole, "{end}");
+    let small = small_lock();
+    assert!(judge(&small));
+    for end in 0..=small.len() {
+        assert_eq!(judge(&small[..end]), end >= small.len() - 1, "{end}");
+    }
+    let mut end = 0;
+    for line in PHOENIX.split_inclusive('\n') {
+        end += line.len();
+        assert_eq!(judge(&PHOENIX[..end]), end == PHOENIX.len(), "{end}");
     }
     let mut x: u64 = 0x5eed;
     let mut next = move || {
@@ -479,7 +605,7 @@ fn every_change_of_a_lockfile_is_read_or_refused_and_never_panics() {
     };
     let mut read_well = 0;
     for _ in 0..20_000 {
-        let mut bytes = PHOENIX.as_bytes().to_vec();
+        let mut bytes = small.as_bytes().to_vec();
         for _ in 0..=next() % 8 {
             let at = (next() % bytes.len() as u64) as usize;
             // Half of the bytes are ones that mean something in the text.
