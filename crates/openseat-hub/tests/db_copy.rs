@@ -420,7 +420,7 @@ fn a_copied_database_has_it() {
     let copied = db_copy(&hub, &to);
     assert_eq!(copied.code, 0, "{}", copied.all());
     let there = read(&to);
-    assert_eq!(there, [made.clone()]);
+    assert_eq!(there, std::slice::from_ref(&made));
     opens(&there[0]);
 
     let old = switch_to(&hub, &to);

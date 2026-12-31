@@ -59,7 +59,7 @@ pub async fn a_generated_value_is_stored_once<S: Store>(store: &S) {
     );
     assert_eq!(
         store.generated_values(sales.id).await.unwrap(),
-        [first.clone()]
+        std::slice::from_ref(&first)
     );
 
     // It is no secret of the space, and the space's row is as it was: no
@@ -83,7 +83,7 @@ pub async fn a_generated_value_is_stored_once<S: Store>(store: &S) {
         .unwrap();
     assert_eq!(
         store.generated_values(sales.id).await.unwrap(),
-        [first.clone()]
+        std::slice::from_ref(&first)
     );
 
     // Each space and each name has its own, in the order of their names.
@@ -128,7 +128,7 @@ pub async fn a_generated_value_is_stored_once<S: Store>(store: &S) {
     );
     assert_eq!(
         store.generated_values(api.id).await.unwrap(),
-        [theirs.clone()]
+        std::slice::from_ref(&theirs)
     );
 
     // It goes with the space.
