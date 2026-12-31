@@ -52,7 +52,9 @@ The tests need:
     Rebar; `scripts/install-elixir.sh` installs all of them on x86_64 and
     prints the variables. Without them the tests fail;
     `OPENSEAT_SKIP_ELIXIR_TESTS=1` skips them and says so. The packages come
-    from a repository that the tests start themselves.
+    from a repository that the tests start themselves. The end-to-end test
+    of an application on the Hub, `crates/openseat-hub/tests/e2e_elixir.rs`,
+    needs the same.
 *   **Node with Playwright and its Chromium**, for the tests in a browser
     (`crates/openseat-hub/tests/e2e_browser*.rs`). Without them they fail;
     `OPENSEAT_SKIP_BROWSER_TESTS=1` skips them and says so.
