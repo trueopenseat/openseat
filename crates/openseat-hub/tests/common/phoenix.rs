@@ -1,0 +1,550 @@
+//! A Phoenix LiveView project on a real Hub (EL6), for
+//! `e2e_browser_elixir.rs` on the `process` backend and
+//! `e2e_systemd_elixir.rs` on `systemd`.
+//!
+//! The project is `tests/fixtures/elixir-phoenix`, which `mix phx.new`
+//! wrote. Its packages come from hex.pm and github.com, through the Hub's
+//! own build proxy, and its assets are built by the real esbuild and
+//! tailwind: these are the only tests of Elixir that need the internet.
+//! `OPENSEAT_SKIP_PHOENIX_TESTS=1` skips them and says so.
+//!
+//! The Hub is the program `openseat-hub`, with `openseat-mix` where the
+//! packages of a release put it and the build proxy as it is. It serves TLS
+//! itself, because a Phoenix project in production sends a visitor of plain
+//! HTTP to `https`. The certificate is the test's own: the client trusts it
+//! through `SSL_CERT_FILE`, and the browser accepts it.
+
+use crate::browser::{drive, require_playwright, skipped};
+use crate::common::{
+    ADMIN_PASSWORD, CONTENT_DOMAIN, Hub, Ran, Reply, TestBackend, cli_command, exchange, run,
+    test_backend, typed_project,
+};
+use crate::elixir::{TestElixir, elixir_toolchain};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub const SKIP: &str = "OPENSEAT_SKIP_PHOENIX_TESTS";
+pub const SPACE: &str = "hello";
+/// Where the builds of these tests fetch from.
+const PACKAGE_HOSTS: [&str; 2] = ["repo.hex.pm", "github.com"];
+/// The time a stop is given: longer than any stop here takes, so that what
+/// ends sooner was not killed.
+pub const STOP_GRACE: Duration = Duration::from_secs(40);
+
+/// Two instances from the start, each new visitor on the emptier one.
+pub const TWO_INSTANCES: &str =
+    "\n[capacity]\nmin_instances = 2\nmax_instances = 2\nassignment = \"spread\"\n";
+
+/// An instance that is replaced ends its visitors' sessions soon.
+pub fn soon_replaced() -> String {
+    format!(
+        "\n[capacity]\ndrain_timeout = \"2s\"\nstop_grace = \"{}s\"\n",
+        STOP_GRACE.as_secs()
+    )
+}
+
+/// What the tests build with.
+pub struct Tools {
+    pub elixir: TestElixir,
+    esbuild: PathBuf,
+    tailwind: PathBuf,
+}
+
+/// The tools of the tests, or `None` after a line that says the test is
+/// skipped. Fails with the way out when something is missing.
+pub fn tools(test: &str) -> Option<Tools> {
+    if std::env::var(SKIP).as_deref() == Ok("1") {
+        eprintln!("SKIPPED: {SKIP}=1, so no Phoenix project was built: {test}");
+        println!("SKIPPED: {SKIP}=1");
+        return None;
+    }
+    let elixir = elixir_toolchain(test)?;
+    let named = |name: &str| {
+        let path = std::env::var_os(name)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{test}: `{name}` is not set; `scripts/install-elixir.sh` installs the \
+                     program and prints it, or set {SKIP}=1 to leave these tests out"
+                )
+            });
+        assert!(path.is_file(), "{name}: no file `{}`", path.display());
+        path.canonicalize().unwrap()
+    };
+    let tools = Tools {
+        elixir,
+        esbuild: named("OPENSEAT_TEST_ESBUILD"),
+        tailwind: named("OPENSEAT_TEST_TAILWIND"),
+    };
+    let mix = Path::new(openseat_exec::env::MIX_PROGRAM);
+    assert!(
+        mix.is_file(),
+        "{test}: the Hub runs `{0}`, which a package of a release installs, and it is not there. \
+         On a test machine: `sudo install -D target/debug/openseat-mix {0}`",
+        mix.display()
+    );
+    // The Hub's proxy connects by itself, so the test does too.
+    for host in PACKAGE_HOSTS {
+        let reached = (host, 443)
+            .to_socket_addrs()
+            .map_err(|e| e.to_string())
+            .and_then(|mut all| all.next().ok_or_else(|| "no address".to_owned()))
+            .and_then(|address| {
+                TcpStream::connect_timeout(&address, Duration::from_secs(15))
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(why) = reached {
+            panic!(
+                "{test}: this test fetches packages from {host}, and port 443 there cannot be \
+                 reached ({why}). It needs the internet; set {SKIP}=1 to leave it out"
+            );
+        }
+    }
+    Some(tools)
+}
+
+/// `tools`, for a test that also needs the browser.
+pub fn with_a_browser(tools: Option<Tools>) -> Option<Tools> {
+    let tools = tools?;
+    if skipped() {
+        return None;
+    }
+    require_playwright();
+    Some(tools)
+}
+
+/// `tool-1.2.3`, as `scripts/install-elixir.sh` names the programs: they are
+/// not asked, since tailwind takes `--version` for a build that never ends.
+fn version_of(tool: &Path) -> String {
+    let name = tool.file_name().unwrap().to_string_lossy();
+    let (_, version) = name
+        .rsplit_once('-')
+        .unwrap_or_else(|| panic!("`{name}` does not end with its version"));
+    version.to_owned()
+}
+
+impl Tools {
+    /// `config`, which `common` wrote, for a Hub that builds these projects.
+    pub fn configure(&self, config: &str) -> String {
+        let hosts = PACKAGE_HOSTS.map(|h| format!("\"{h}\""));
+        let mut config = if config.contains("allowed_hosts = [") {
+            for host in &hosts {
+                assert!(
+                    config.contains(host.as_str()),
+                    "the host's `repositories.allowed_hosts` must hold {host}"
+                );
+            }
+            config.to_owned()
+        } else {
+            format!(
+                "{config}\n[repositories]\nallowed_hosts = [{}]\n",
+                hosts.join(", ")
+            )
+        };
+        let output = Command::new(&self.elixir.elixir)
+            .arg("--short-version")
+            .env_clear()
+            .env(
+                "PATH",
+                format!("{}/bin:/usr/bin:/bin", self.elixir.erlang.display()),
+            )
+            .env("LANG", "C.UTF-8")
+            .output()
+            .unwrap();
+        config.push_str(&format!(
+            "\n[[interpreters.elixir]]\nversion = \"{}\"\npath = \"{}\"\nerlang = \"{}\"\n\
+             mix_home = \"{}\"\n",
+            String::from_utf8(output.stdout).unwrap().trim(),
+            self.elixir.elixir.canonicalize().unwrap().display(),
+            self.elixir.erlang.canonicalize().unwrap().display(),
+            self.elixir.mix_home.canonicalize().unwrap().display(),
+        ));
+        for (name, path) in [("esbuild", &self.esbuild), ("tailwind", &self.tailwind)] {
+            config.push_str(&format!(
+                "\n[[elixir.tools]]\nname = \"{name}\"\nversion = \"{}\"\npath = \"{}\"\n",
+                version_of(path),
+                path.display()
+            ));
+        }
+        config
+    }
+}
+
+/// A Hub that serves TLS, with the project deployed in the space `hello`.
+pub struct Site {
+    pub hub: Hub,
+    pub dir: PathBuf,
+    cert: PathBuf,
+}
+
+impl Drop for Site {
+    /// The clean-up of `common` speaks plain HTTP, which this Hub does not.
+    fn drop(&mut self) {
+        if test_backend() != TestBackend::Process {
+            let deleted = self.cli(&["delete", "--space", SPACE, "--yes"], None);
+            eprintln!("clean-up: {}", deleted.all().trim());
+        }
+    }
+}
+
+impl Site {
+    /// Starts the Hub and deploys the project. `more` is added to its
+    /// `openseat.toml`.
+    pub fn deployed(tools: &Tools, more: &str) -> Site {
+        let mut hub = Hub::new();
+        let root = hub.dir.path().to_owned();
+        let made = rcgen::generate_simple_self_signed(vec![
+            "localhost".to_owned(),
+            format!("*.{CONTENT_DOMAIN}"),
+        ])
+        .unwrap();
+        let cert = root.join("tls.pem");
+        std::fs::write(&cert, made.cert.pem()).unwrap();
+        let key = root.join("tls.key");
+        std::fs::write(&key, made.key_pair.serialize_pem()).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let tls = format!(
+            "tls_cert = \"{}\"\ntls_key = \"{}\"\n",
+            cert.display(),
+            key.display()
+        );
+        let mut config = std::fs::read_to_string(hub.config_path()).unwrap();
+        for (from, to) in [
+            ("allow_insecure_cookies = true\n", String::new()),
+            ("[server]\n", format!("[server]\n{tls}")),
+            ("[content]\n", format!("[content]\n{tls}")),
+        ] {
+            assert_eq!(config.matches(from).count(), 1, "`{from}` in\n{config}");
+            config = config.replace(from, &to);
+        }
+        std::fs::write(hub.config_path(), tools.configure(&config)).unwrap();
+
+        let otp = hub.operator(&["init-admin"]).ok().stdout.trim().to_owned();
+        hub.start_until(|hub| hub.log().contains("listening on"));
+        let dir = typed_project(&hub, "elixir-phoenix", SPACE, "elixir", more);
+        let site = Site { hub, dir, cert };
+        let server = site.origin();
+        let login = [
+            "login",
+            "--server",
+            &server,
+            "--username",
+            "admin",
+            "--password-stdin",
+            "--admin",
+        ];
+        site.cli(&login, Some(&format!("{otp}\n{ADMIN_PASSWORD}\n")))
+            .ok();
+        let first = site.deploy();
+        for expected in [
+            "repo.hex.pm",
+            "github.com",
+            "compile  network closed",
+            // What the assets' own programs say.
+            "tailwindcss v4",
+            "app.js",
+        ] {
+            assert!(
+                first.all().contains(expected),
+                "no `{expected}` in\n{}",
+                first.all()
+            );
+        }
+        site
+    }
+
+    pub fn origin(&self) -> String {
+        format!("https://localhost:{}", self.hub.port)
+    }
+
+    pub fn space_origin(&self) -> String {
+        format!("https://{}", self.hub.space_host(SPACE))
+    }
+
+    /// The client, as the administrator, in the project's directory.
+    pub fn cli(&self, args: &[&str], stdin: Option<&str>) -> Ran {
+        let mut command = cli_command(&self.hub.dir.path().join("cli/admin"), args);
+        command
+            .current_dir(&self.dir)
+            .env("SSL_CERT_FILE", &self.cert)
+            .env_remove("SSL_CERT_DIR");
+        run(command, stdin)
+    }
+
+    pub fn deploy(&self) -> Ran {
+        let since = Instant::now();
+        let ran = self.cli(&["deploy"], None).ok();
+        eprintln!("MEASURED: a deployment took {:?}", since.elapsed());
+        eprintln!("{}", ran.all());
+        ran
+    }
+
+    /// A new version of the project, whose page says `version`.
+    pub fn deploy_version(&self, version: &str) {
+        new_version(&self.dir.join("mix.exs"), version);
+        self.deploy();
+    }
+
+    fn connect(
+        &self,
+        server_name: &str,
+    ) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_file_iter(&self.cert).unwrap() {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let name = ServerName::try_from(server_name.to_owned()).unwrap();
+        let conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+        let tcp = TcpStream::connect(("127.0.0.1", self.hub.port)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        rustls::StreamOwned::new(conn, tcp)
+    }
+
+    /// `GET path` of the application, as the administrator.
+    pub fn get(&self, path: &str, headers: &[(&str, &str)]) -> Reply {
+        let bearer = format!("Bearer {}", self.hub.token("admin"));
+        let mut all = vec![("Authorization", bearer.as_str())];
+        all.extend_from_slice(headers);
+        let mut stream = self.connect(&format!("{SPACE}.{CONTENT_DOMAIN}"));
+        exchange(
+            &mut stream,
+            "GET",
+            &self.hub.space_host(SPACE),
+            path,
+            &all,
+            None,
+        )
+    }
+
+    /// The status of the answer to LiveView's WebSocket from a page of
+    /// `origin`.
+    pub fn socket_from(&self, origin: &str) -> String {
+        let mut stream = self.connect(&format!("{SPACE}.{CONTENT_DOMAIN}"));
+        write!(
+            stream,
+            "GET /live/websocket?vsn=2.0.0 HTTP/1.1\r\nHost: {}\r\nOrigin: {origin}\r\n\
+             Authorization: Bearer {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            self.hub.space_host(SPACE),
+            self.hub.token("admin"),
+        )
+        .unwrap();
+        let mut head = [0; 12];
+        stream.read_exact(&mut head).unwrap();
+        String::from_utf8_lossy(&head).into_owned()
+    }
+
+    /// `GET` of the Hub's API, as the administrator.
+    pub fn api(&self, path: &str) -> Value {
+        let bearer = format!("Bearer {}", self.hub.token("admin"));
+        let reply = exchange(
+            &mut self.connect("localhost"),
+            "GET",
+            &self.hub.hub_host(),
+            path,
+            &[("Authorization", &bearer)],
+            None,
+        );
+        assert_eq!(reply.status, 200, "{path}: {}", reply.text());
+        reply.json()
+    }
+
+    /// The ids of the instances that are ready.
+    pub fn ready(&self) -> Vec<String> {
+        let all = self.api(&format!("/api/v1/spaces/{SPACE}/instances"));
+        all["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["state"] == "ready")
+            .map(|i| i["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// What an instance wrote.
+    pub fn log_of(&self, instance: &str) -> String {
+        let path = self.hub.data_dir().join("logs/instances");
+        std::fs::read_to_string(path.join(format!("{instance}.log"))).unwrap_or_default()
+    }
+
+    /// Runs a part of `tests/browser/phoenix.cjs`.
+    pub fn browse(&self, part: &str) -> Value {
+        let seen = drive(
+            "phoenix.cjs",
+            &json!({
+                "part": part,
+                "space": self.space_origin(),
+                "user": "admin",
+                "password": ADMIN_PASSWORD,
+                "hosts": [format!("{SPACE}.{CONTENT_DOMAIN}")],
+                "state": self.hub.dir.path().join("browser.json"),
+                "opened": self.hub.dir.path().join("opened"),
+            }),
+            || {
+                let instances = self.ready();
+                let logs = instances.iter().map(|i| self.log_of(i));
+                format!("{}\n{}", self.hub.log(), logs.collect::<String>())
+            },
+        );
+        eprintln!("browser, {part}: {seen:#}");
+        assert_eq!(seen["console_errors"], json!([]), "the browser objected");
+        seen
+    }
+}
+
+/// Gives the project of `mix_exs` another version, which its page shows.
+pub fn new_version(mix_exs: &Path, version: &str) {
+    let text = std::fs::read_to_string(mix_exs).unwrap();
+    std::fs::write(mix_exs, with_version(&text, version)).unwrap();
+}
+
+pub fn with_version(mix_exs: &str, version: &str) -> String {
+    let from = "version: \"0.1.0\"";
+    assert_eq!(mix_exs.matches(from).count(), 1, "{mix_exs}");
+    mix_exs.replace(from, &format!("version: \"{version}\""))
+}
+
+/// The start of an instance's log holds nothing that a user would take for
+/// a fault.
+fn starts_without_a_warning(log: &str) {
+    for word in ["[warning]", "[error]", "[critical]", "warning:"] {
+        assert!(!log.contains(word), "`{word}` in\n{log}");
+    }
+    assert!(
+        log.contains("Running HelloWeb.Endpoint with Bandit"),
+        "{log}"
+    );
+}
+
+/// The project answers, and its LiveView counts in a browser: over a
+/// WebSocket, and by long polling where a network lets none through. There
+/// are two instances, and each visitor stays with one.
+pub fn counts(site: &Site) {
+    let home = site.get("/", &[]);
+    assert_eq!(home.status, 200, "{}", home.text());
+    assert!(home.text().contains("Phoenix"), "{}", home.text());
+    site.hub
+        .wait_for("two instances", Duration::from_secs(120), || {
+            (site.ready().len() == 2).then_some(())
+        });
+    let ready = site.ready();
+    for instance in &ready {
+        starts_without_a_warning(&site.log_of(instance));
+    }
+
+    let seen = site.browse("counts");
+    for way in ["websocket", "longpoll"] {
+        let seen = &seen[way];
+        assert_eq!(seen["before"], "0", "{seen}");
+        assert_eq!(seen["after"], "3", "{seen}");
+        // One instance held the visitor over every load of the page.
+        let instances = seen["instances"].as_array().unwrap();
+        assert_eq!(instances.len(), 6, "{instances:?}");
+        assert!(
+            instances.iter().all(|i| *i == instances[0]),
+            "{way}: {instances:?}"
+        );
+        let first = instances[0].as_str().unwrap();
+        assert!(ready.iter().any(|i| i == first), "{first} of {ready:?}");
+        assert_eq!(seen["failed"], json!([]), "{seen}");
+    }
+    assert_ne!(
+        seen["websocket"]["instances"][0], seen["longpoll"]["instances"][0],
+        "both visitors were given one instance"
+    );
+    let sockets = seen["websocket"]["sockets"].as_array().unwrap();
+    let live = format!("wss://{}/live/websocket", site.hub.space_host(SPACE));
+    assert!(
+        sockets
+            .iter()
+            .any(|s| s.as_str().unwrap().starts_with(&live)),
+        "{sockets:?}"
+    );
+    assert_eq!(seen["websocket"]["polls"], 0, "{seen}");
+    assert_eq!(seen["longpoll"]["sockets"], json!([]), "{seen}");
+    assert!(seen["longpoll"]["polls"].as_u64().unwrap() > 3, "{seen}");
+}
+
+/// A page of another origin gets no LiveView: neither over a WebSocket,
+/// which the Hub refuses, nor by long polling, which the application does.
+pub fn no_other_origin(site: &Site) {
+    // Phoenix answers a poll with 200 and puts its own status in the body:
+    // 410 begins a session.
+    let poll = |origin: &str| {
+        let reply = site.get("/live/longpoll?vsn=2.0.0", &[("Origin", origin)]);
+        assert_eq!(reply.status, 200, "{origin}: {}", reply.text());
+        reply.json()["status"].as_u64().unwrap()
+    };
+    let own = site.space_origin();
+    assert_eq!(site.socket_from(&own), "HTTP/1.1 101");
+    for other in [
+        "https://elsewhere.example",
+        &format!("https://other.{CONTENT_DOMAIN}:{}", site.hub.port),
+        &site.origin(),
+    ] {
+        assert_eq!(site.socket_from(other), "HTTP/1.1 403", "{other}");
+        assert_eq!(poll(other), 403, "{other}");
+    }
+    assert_eq!(poll(&own), 410);
+
+    // A visitor with as many cookies as a server commonly takes.
+    let cookie = format!("theme={}", "x".repeat(8000));
+    let large = site.get("/counter", &[("Cookie", &cookie)]);
+    assert_eq!(large.status, 200, "{}", large.text());
+}
+
+/// The visitor of the signed session, and the table, outlive the instance
+/// and the version. A page that is open meanwhile connects again by itself.
+/// `replaced` is told the instance that was replaced by the restart.
+pub fn stays_signed_in(site: &Site, replaced: impl Fn(&Site, &str)) {
+    let first = site.browse("visit");
+    assert_eq!(first["visits"], "1", "{first}");
+    let old = first["instance"].as_str().unwrap().to_owned();
+    site.cli(&["restart", "--space", SPACE], None).ok();
+    replaced(site, &old);
+
+    let restarted = site.browse("visit");
+    assert_ne!(restarted["instance"], old.as_str(), "{restarted}");
+    assert_eq!(restarted["visitor"], first["visitor"], "{restarted}");
+    assert_eq!(restarted["visits"], "2", "{restarted}");
+    assert_eq!(restarted["version"], "0.1.0", "{restarted}");
+
+    let opened = site.hub.dir.path().join("opened");
+    let held = std::thread::scope(|scope| {
+        let page = scope.spawn(|| site.browse("held"));
+        site.hub
+            .wait_for("the open page", Duration::from_secs(60), || {
+                (opened.exists() || page.is_finished()).then_some(())
+            });
+        site.deploy_version("0.2.0");
+        page.join().unwrap()
+    });
+    assert_eq!(held["before"]["version"], "0.1.0", "{held}");
+    assert_eq!(held["after"]["version"], "0.2.0", "{held}");
+    assert_eq!(held["after"]["visitor"], first["visitor"], "{held}");
+    assert_eq!(
+        held["counted"], "1",
+        "the page does not count again: {held}"
+    );
+
+    let upgraded = site.browse("visit");
+    assert_eq!(upgraded["version"], "0.2.0", "{upgraded}");
+    assert_eq!(upgraded["visitor"], first["visitor"], "{upgraded}");
+    let visits: u32 = upgraded["visits"].as_str().unwrap().parse().unwrap();
+    assert!(visits > 2, "{upgraded}");
+}
