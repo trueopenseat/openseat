@@ -548,20 +548,28 @@ pub fn with_version(mix_exs: &str, version: &str) -> String {
     mix_exs.replace(from, &format!("version: \"{version}\""))
 }
 
+/// The pool's name of the connection (`db_conn_3`) that a line reports as
+/// refused by a locked database.
+fn met_on_the_new_file(line: &str) -> Option<&str> {
+    let (_, rest) = line.split_once("[error] Exqlite.Connection (")?;
+    let (connection, why) = rest.split_once("\")) ")?;
+    let (_, name) = connection.split_once("(\"")?;
+    (why == "failed to connect: ** (Exqlite.Error) database is locked").then_some(name)
+}
+
 /// The start of an instance's log holds nothing that a user would take for
-/// a fault. One line for each instance is known and left out: `exqlite` 0.44 sets the journal
-/// mode of a connection before its busy timeout, so in about one of forty
-/// first starts the connections of one pool meet on the new file. The one that
-/// fails connects again by itself. It happens without the Hub, and with one
-/// instance.
+/// a fault. One line for each connection of the pool is known and left out:
+/// `exqlite` 0.44 sets the journal mode of a connection before its busy
+/// timeout, so in about one of forty first starts the connections of one pool
+/// meet on the new file. Those that fail connect again by themselves. It
+/// happens without the Hub, and with one instance. A connection that fails
+/// twice is a fault.
 fn starts_without_a_warning(log: &str) {
-    let known = |line: &str| -> bool {
-        line.contains("[error] Exqlite.Connection (")
-            && line.ends_with("failed to connect: ** (Exqlite.Error) database is locked")
-    };
-    let first = log.lines().position(known);
-    for (at, line) in log.lines().enumerate() {
-        if Some(at) == first {
+    let mut failed_once = std::collections::HashSet::new();
+    for line in log.lines() {
+        if let Some(connection) = met_on_the_new_file(line)
+            && failed_once.insert(connection)
+        {
             continue;
         }
         for word in ["[warning]", "[error]", "[critical]", "warning:"] {
