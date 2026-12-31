@@ -60,6 +60,7 @@ pub mod run;
 pub mod server;
 pub mod systemd;
 pub mod unit;
+pub mod unit_elixir;
 pub mod users;
 pub mod volumes;
 pub mod watch;

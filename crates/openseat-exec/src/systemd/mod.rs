@@ -1274,6 +1274,7 @@ impl BuildRunner for HelperRunner {
                     steps: Vec::new(),
                     bundle_path: None,
                     rust: Some(rust),
+                    elixir: None,
                 })
                 .await;
             if let Err(e) = started {
@@ -1358,6 +1359,7 @@ impl BuildRunner for HelperRunner {
                 steps: job.extra.clone(),
                 bundle_path: job.bundle.clone(),
                 rust: None,
+                elixir: None,
             })
             .await;
         if let Err(e) = started {

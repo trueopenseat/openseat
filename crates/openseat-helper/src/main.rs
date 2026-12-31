@@ -5,7 +5,7 @@
 //! openseat-helper [--config FILE] [--socket PATH] [--hub-user NAME]
 //! openseat-helper [mounted DIRECTORY... --] launch -- COMMAND [ARGUMENT]...
 //! openseat-helper [mounted DIRECTORY... --] relay PORT SOCKET -- COMMAND [ARGUMENT]...
-//! openseat-helper [mounted DIRECTORY... --] watch-disk BYTES DIRECTORY... -- COMMAND [ARGUMENT]...
+//! openseat-helper [mounted DIRECTORY... --] watch-disk [KIND] BYTES DIRECTORY... -- COMMAND [ARGUMENT]...
 //! openseat-helper [mounted DIRECTORY... --] probe-inside ROLE [KEY=VALUE]...
 //! openseat-helper restore-accounts [--config FILE] [--hub-user NAME]
 //! openseat-helper volume-step JSON
@@ -102,7 +102,7 @@ const USAGE: &str = "usage: openseat-helper [--config FILE] [--socket PATH] [--h
      openseat-helper [mounted DIRECTORY... --] launch -- COMMAND \
      [ARGUMENT]...\n       openseat-helper [mounted DIRECTORY... --] relay PORT SOCKET -- \
      COMMAND [ARGUMENT]...\n       openseat-helper [mounted DIRECTORY... --] probe-inside ROLE \
-     [KEY=VALUE]...\n       openseat-helper [mounted DIRECTORY... --] watch-disk BYTES DIRECTORY... -- \
+     [KEY=VALUE]...\n       openseat-helper [mounted DIRECTORY... --] watch-disk [KIND] BYTES DIRECTORY... -- \
      COMMAND [ARGUMENT]...\n       openseat-helper restore-accounts [--config FILE] [--hub-user NAME]\n       \
      openseat-helper volume-step JSON";
 
@@ -339,12 +339,19 @@ fn launch_application(argv: &[OsString]) -> String {
     }
 }
 
-/// `watch-disk BYTES DIRECTORY... -- COMMAND [ARGUMENT]...`, the part of a
-/// Rust build's units that measures what the build writes.
-fn watch_disk_command(args: Vec<OsString>) -> u8 {
+/// `watch-disk [KIND] BYTES DIRECTORY... -- COMMAND [ARGUMENT]...`, the part
+/// of a Rust or Elixir build's units that measures what the build writes.
+fn watch_disk_command(mut args: Vec<OsString>) -> u8 {
     if let Err(why) = launch::check_user(rustix::process::getuid().as_raw()) {
         eprintln!("openseat-helper: {why}");
         return 126;
+    }
+    let kind = args
+        .first()
+        .and_then(|a| a.to_str())
+        .and_then(openseat_helper::watch::Kind::parse);
+    if kind.is_some() {
+        args.remove(0);
     }
     let limit = args
         .first()
@@ -357,6 +364,7 @@ fn watch_disk_command(args: Vec<OsString>) -> u8 {
                 args[1..at].iter().map(std::path::PathBuf::from).collect();
             let reserve = openseat_helper::watch::default_reserve(&dirs[0]);
             openseat_helper::watch::watch_disk(
+                kind.unwrap_or(openseat_helper::watch::Kind::Rust),
                 &dirs,
                 limit,
                 reserve,

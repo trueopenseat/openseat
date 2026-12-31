@@ -37,13 +37,14 @@ use crate::log::{Event, Log, Record};
 use crate::mounted;
 use crate::systemd::{Systemd, SystemdError, stop_with_grace};
 use crate::unit::{self, BuildParams, Handles, Host, InstanceParams, RustUnit};
+use crate::unit_elixir::ElixirUnit;
 use crate::users;
 use crate::volumes::{PodmanEntry, QuotaTools, VolumeLimits};
 use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::{
-    ENV_FILE_NAME, HelperErrorCode, OLDEST_PROTOCOL_VERSION, Operation, Outcome, PROTOCOL_VERSION,
-    Procedure, Reply, Request, Response, RustPhase, ValidationContext, check_rust_start,
-    is_supported_version, toolchain_dir_refused,
+    BuildPhase, ENV_FILE_NAME, ElixirStart, HelperErrorCode, OLDEST_PROTOCOL_VERSION, Operation,
+    Outcome, PROTOCOL_VERSION, Procedure, Reply, Request, Response, RustPhase, ValidationContext,
+    check_elixir_start, check_rust_start, is_supported_version, toolchain_dir_refused,
 };
 use openseat_types::id::{BuildId, BundleId, InstanceId, SpaceId};
 use openseat_types::paths::{BUILD_PROXY_SOCKET_NAME, Layout, Prefix, SOCKET_NAME};
@@ -89,6 +90,11 @@ pub struct Policy {
     pub build_timeout: Duration,
     /// The limits of a Rust build (`[builds.rust]`).
     pub rust: openseat_types::config::EffectiveRustBuilds,
+    /// The Elixir toolchains the operator lists (`[[interpreters.elixir]]`).
+    /// Not among `interpreters`: only an Elixir build is given one.
+    pub elixir: Vec<openseat_types::config::ElixirInterpreter>,
+    /// The limits of an Elixir build (`[builds.elixir]`).
+    pub elixir_builds: openseat_types::config::ElixirBuildsConfig,
     pub uv: PathBuf,
     pub r_repository: Option<String>,
     pub r_platform: String,
@@ -252,6 +258,8 @@ impl Policy {
             build_memory: config.builds.memory.as_bytes(),
             build_timeout: config.builds.timeout.as_std(),
             rust: config.builds.rust.effective(&config.builds),
+            elixir: config.interpreters.elixir.clone(),
+            elixir_builds: config.builds.elixir.clone(),
             uv: config.tools.uv.clone(),
             r_repository: config.repositories.r.clone(),
             r_platform: config.repositories.r_platform.clone(),
@@ -1293,6 +1301,7 @@ impl Helper {
             steps,
             bundle_path,
             rust,
+            elixir,
         } = operation
         else {
             unreachable!("called for `start_build` only");
@@ -1338,6 +1347,33 @@ impl Helper {
             }
             _ => None,
         };
+        let elixir_toolchain = match (*procedure == Procedure::ElixirMix, elixir) {
+            (true, Some(start)) => {
+                if !steps.is_empty() || bundle_path.is_some() {
+                    return Err(Refusal::invalid(
+                        "an Elixir build takes no steps and no bundle",
+                    ));
+                }
+                check_elixir_start(
+                    start,
+                    interpreter_path,
+                    &[layout.data_dir(), layout.run_dir(), &layout.volumes_dir()],
+                )
+                .map_err(Refusal::invalid)?;
+                Some((start, self.open_elixir(start, &data)?))
+            }
+            (true, None) => {
+                return Err(Refusal::invalid(
+                    "an Elixir build names its toolchain in `elixir`",
+                ));
+            }
+            (false, Some(_)) => {
+                return Err(Refusal::invalid(
+                    "`elixir` belongs to the Elixir procedure only",
+                ));
+            }
+            (false, None) => None,
+        };
         let environment = files::open_beneath(
             &data,
             &Path::new("envs").join(key_component(environment_key)),
@@ -1354,6 +1390,7 @@ impl Helper {
             Procedure::PythonPylock => "pylock.toml",
             Procedure::RRenv => "renv.lock",
             Procedure::RustCargo => "Cargo.lock",
+            Procedure::ElixirMix => "mix.lock",
         };
         let build_path = layout.build(*build_id);
         if *lockfile != build_path.join("project").join(expected) {
@@ -1376,9 +1413,12 @@ impl Helper {
 
         // The build's only way out: the socket of its proxy, in a
         // directory the Hub made for this build. The compile step of a Rust
-        // build has no network and so no proxy: the Hub may have removed
-        // the directory by then, and none is looked for.
-        let compile = rust.as_ref().is_some_and(|r| r.phase == RustPhase::Compile);
+        // or Elixir build has no way out and so no proxy: the Hub may have
+        // removed the directory by then, and none is looked for.
+        let compile = rust.as_ref().is_some_and(|r| r.phase == RustPhase::Compile)
+            || elixir
+                .as_ref()
+                .is_some_and(|e| e.phase == BuildPhase::Compile);
         let proxy = if compile {
             None
         } else {
@@ -1474,7 +1514,23 @@ impl Helper {
             }),
             None => None,
         };
-        let (cpu, memory_bytes, timeout) = if rust_unit.is_some() {
+        let elixir_unit = match &elixir_toolchain {
+            Some((start, [elixir, erlang, mix_home])) => Some(ElixirUnit {
+                start,
+                elixir: mounted::checked(&start.elixir_dir, elixir)?,
+                erlang: mounted::checked(&start.erlang_dir, erlang)?,
+                mix_home: mounted::checked(&start.mix_home, mix_home)?,
+                disk_bytes: policy.elixir_builds.disk.as_bytes(),
+            }),
+            None => None,
+        };
+        let (cpu, memory_bytes, timeout) = if elixir_unit.is_some() {
+            (
+                policy.elixir_builds.cpu,
+                policy.elixir_builds.memory.as_bytes(),
+                policy.elixir_builds.timeout.as_std(),
+            )
+        } else if rust_unit.is_some() {
             (
                 policy.rust.cpu,
                 policy.rust.memory.as_bytes(),
@@ -1509,6 +1565,7 @@ impl Helper {
                 bundle: bundle_checked,
                 resolve: None,
                 rust: rust_unit,
+                elixir: elixir_unit,
             },
         )
         .map_err(Refusal::refused)?;
@@ -1519,6 +1576,7 @@ impl Helper {
         held.extend(proxy.map(|(fd, _, _)| fd));
         held.extend(bundle.map(|(_, fd)| fd));
         held.extend(rust_toolchain.map(|(_, fd)| fd));
+        held.extend(elixir_toolchain.into_iter().flat_map(|(_, fds)| fds));
         self.hold(&unit.name, held);
         let started = self.systemd.start(
             &unit,
@@ -1597,6 +1655,74 @@ impl Helper {
         let lib = files::open_dir(&toolchain, OsStr::new("lib")).map_err(|_| missing())?;
         files::open_dir(&lib, OsStr::new("rustlib")).map_err(|_| missing())?;
         Ok(toolchain)
+    }
+
+    /// Opens the three directories of the Elixir toolchain that the request
+    /// names: Elixir's, Erlang's and `mix_home`. They must be those of one
+    /// entry of the helper's own configuration.
+    ///
+    /// The request names real places, and an entry may lead there by links,
+    /// as `/usr/bin/elixir` does. So the entry is opened, following links,
+    /// and its real place is read from the open handle. The directory that
+    /// is held for the unit is then opened at that place and shown to be the
+    /// one with the very program that was opened, by its numbers. systemd
+    /// mounts it by name later, and the unit's first program compares the
+    /// numbers once more (`mounted`): a name that changes in between starts
+    /// nothing.
+    fn open_elixir(&self, start: &ElixirStart, data: &OwnedFd) -> Done<[OwnedFd; 3]> {
+        let policy = &self.policy;
+        let wanted = [&start.elixir_dir, &start.erlang_dir, &start.mix_home];
+        // An entry that cannot be opened is no match: the operator may have
+        // removed another version than the one asked for.
+        let opened = policy.elixir.iter().find_map(|entry| {
+            Some([
+                open_installation(&entry.path, "elixir", wanted[0])?,
+                open_installation(&entry.erlang.join("bin/erl"), "erl", wanted[1])?,
+                files::open_root(&entry.mix_home)
+                    .ok()
+                    .filter(|dir| files::real_path(dir).is_ok_and(|real| real == *wanted[2]))?,
+            ])
+        });
+        let Some(opened) = opened else {
+            return Err(Refusal::refused(
+                "the Elixir toolchain of the request is not, with its Erlang and its \
+                 `mix_home`, one entry of `[[interpreters.elixir]]` in the helper's \
+                 configuration",
+            ));
+        };
+        let layout = &policy.layout;
+        let run = files::open_root(layout.run_dir())?;
+        let mut hubs = vec![files::real_path(data)?, files::real_path(&run)?];
+        let mut stats = vec![files::stat_fd(data)?, files::stat_fd(&run)?];
+        // Neither must be there for a build.
+        for dir in [&layout.volumes_dir(), &policy.keys_dir] {
+            if let Ok(dir) = files::open_root(dir) {
+                hubs.push(files::real_path(&dir)?);
+                stats.push(files::stat_fd(&dir)?);
+            }
+        }
+        let hubs: Vec<&Path> = hubs.iter().map(PathBuf::as_path).collect();
+        // What every installation has, so that a directory of another kind,
+        // such as a home with `~/bin/elixir`, is not shown to a build.
+        let parts: [&[&str]; 3] = [&["bin", "lib"], &["bin", "lib"], &["archives", "elixir"]];
+        for ((dir, fd), parts) in wanted.iter().zip(&opened).zip(parts) {
+            if toolchain_dir_refused(dir, &hubs).is_some() || lies_in_or_is(dir, &stats) {
+                return Err(Refusal::refused(format!(
+                    "`{}` of the Elixir toolchain is too near the root of the host, or holds or \
+                     lies inside the Hub's own directories",
+                    dir.display()
+                )));
+            }
+            for part in parts {
+                files::open_dir(fd, OsStr::new(part)).map_err(|_| {
+                    Refusal::refused(format!(
+                        "`{}` of the Elixir toolchain has no directory `{part}`",
+                        dir.display()
+                    ))
+                })?;
+            }
+        }
+        Ok(opened)
     }
 
     /// Starts the unit of a resolution: the sandbox of a build, with the
@@ -1708,6 +1834,7 @@ impl Helper {
                 bundle: None,
                 resolve: Some(python_version),
                 rust: None,
+                elixir: None,
             },
         )
         .map_err(Refusal::refused)?;
@@ -3097,6 +3224,27 @@ fn arm_refusal(unit: &str, error: crate::deadline::ArmError) -> Refusal {
             format!("the deadline of `{unit}` was not armed: {message}"),
         ),
     }
+}
+
+/// The directory `wanted`, if `program` is its `bin/<name>`: `program` is
+/// opened as it is configured, following links, and must be the very file
+/// that `wanted` has there without one.
+fn open_installation(program: &Path, name: &str, wanted: &Path) -> Option<OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+    let program = rustix::fs::open(program, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).ok()?;
+    if files::real_path(&program).ok()? != wanted.join("bin").join(name) {
+        return None;
+    }
+    let dir = files::open_root(wanted).ok()?;
+    let bin = files::open_dir(&dir, OsStr::new("bin")).ok()?;
+    let (found, opened) = (
+        files::stat_at(&bin, OsStr::new(name)).ok()??,
+        files::stat_fd(&program).ok()?,
+    );
+    let same = (found.st_dev, found.st_ino) == (opened.st_dev, opened.st_ino)
+        && found.st_mode & 0o170_000 == 0o100_000
+        && files::real_path(&dir).is_ok_and(|real| real == wanted);
+    same.then_some(dir)
 }
 
 /// Whether `real` or a directory above it is one of `hubs`, by device and

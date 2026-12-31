@@ -869,6 +869,7 @@ print("outside=" + tcp("192.0.2.1", 443), flush=True)
         procedure: Procedure::PythonUvLock,
         proxy_port: 3128,
         rust: None,
+        elixir: None,
     };
     // What the Hub does before it asks for a build: a directory for this
     // build alone, and in it the socket of the build's proxy. Here the
@@ -3038,6 +3039,7 @@ fn a_directory_swapped_for_a_link_while_a_build_runs_never_shows_another_directo
         procedure: Procedure::PythonUvLock,
         proxy_port: 3128,
         rust: None,
+        elixir: None,
     };
 
     // The Hub's user owns `builds` and `envs`, so it can give the names
