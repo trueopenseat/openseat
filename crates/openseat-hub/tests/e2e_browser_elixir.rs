@@ -11,6 +11,8 @@ mod elixir;
 mod phoenix;
 #[path = "common/phoenix_git.rs"]
 mod phoenix_git;
+#[path = "common/phoenix_migration.rs"]
+mod phoenix_migration;
 #[path = "common/phoenix_path.rs"]
 mod phoenix_path;
 #[path = "common/standin.rs"]
@@ -41,6 +43,14 @@ fn a_phoenix_project_deploys_and_its_liveview_counts() {
         return;
     };
     phoenix::counts(&Site::deployed(&tools, phoenix::TWO_INSTANCES));
+}
+
+#[test]
+fn a_new_version_with_a_changed_table() {
+    let Some(tools) = with_a_browser(phoenix::tools("a_new_version_with_a_changed_table")) else {
+        return;
+    };
+    phoenix_migration::a_changed_table(&tools, runs);
 }
 
 #[test]
