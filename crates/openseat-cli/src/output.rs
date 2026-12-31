@@ -272,13 +272,34 @@ pub fn print_json<T: Serialize>(value: &T) {
     }
 }
 
+/// The most lines an error's message is shown in. The last one holds all that
+/// comes after the others, at most [`MESSAGE_REST`] characters of it.
+const MESSAGE_LINES: usize = 20;
+const MESSAGE_REST: usize = 500;
+
 /// An error as a person reads it: the code first, then who has to act.
 pub fn render_error(body: &ErrorBody) -> String {
     render_with(body, suggestion(body.code))
 }
 
 fn render_with(body: &ErrorBody, next: Option<&str>) -> String {
-    let mut out = format!("error: {}: {}\n", body.code, clean(&body.message));
+    // The first lines of a message stay lines, such as code to copy; what a
+    // very long one has after them is one line, and cut. They are set in
+    // deeper than the lines below, so that none passes for one of these.
+    let mut message = body.message.trim_end().splitn(MESSAGE_LINES, '\n');
+    let first = clean(message.next().unwrap_or_default());
+    let mut out = format!("error: {}: {first}\n", body.code);
+    for (n, line) in message.enumerate() {
+        let rest = n + 2 == MESSAGE_LINES;
+        let cut = line.char_indices().nth(MESSAGE_REST).filter(|_| rest);
+        let line = match cut {
+            Some((at, _)) => format!("{} ... (`--json` shows all of it)", clean(&line[..at])),
+            None => clean(line),
+        };
+        let line = format!("    {line}");
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
     if let Some(phase) = body.phase {
         out.push_str(&format!("  phase: {phase}\n"));
     }
@@ -483,6 +504,24 @@ mod tests {
         assert!(text.contains("fault: bundle"), "{text}");
         assert!(text.contains("| gcc: error"), "{text}");
         assert!(text.contains("request id: 0193"), "{text}");
+    }
+
+    /// A message may hold lines to copy: they stay lines, set in so that none
+    /// passes for a line of the client's own.
+    #[test]
+    fn a_message_of_several_lines_is_shown_as_lines() {
+        let show = |message: &str| {
+            let body = ErrorBody::from(Error::new(ErrorCode::InstanceReadinessTimeout, message));
+            render_error(&body)
+        };
+        let text = show("not ready. Add:\n\nif x do\n  y\u{1b}[31m\r\nend\n");
+        let start = "error: instance.readiness_timeout: not ready. Add:\n\n    if x do\n      y [31m\n    end\n  code:";
+        assert!(text.starts_with(start), "{text}");
+        // A long one does not push everything else away.
+        let text = show(&"x\n".repeat(5000));
+        assert!(text.lines().count() < 40, "{}", text.lines().count());
+        assert!(text.len() < 2000, "{}", text.len());
+        assert!(text.contains("... (`--json` shows all of it)\n"), "{text}");
     }
 
     #[test]

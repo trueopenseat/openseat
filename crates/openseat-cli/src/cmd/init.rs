@@ -3,6 +3,7 @@
 
 use super::Ctx;
 use crate::bundle::{self, Entry, Kind, Tree};
+use crate::mix;
 use crate::output::{self, Failure, Result};
 use ignore::overrides::OverrideBuilder;
 use openseat_types::api::Method;
@@ -682,12 +683,21 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
         Lockfile::NotNeeded
     };
 
-    let summary = serde_json::json!({
+    let socket = bundle::is_elixir_type(&content_type)
+        .then(|| mix::advice(dir, &tree))
+        .flatten();
+
+    let mut summary = serde_json::json!({
         "path": path.display().to_string(),
         "project": file,
         "matches": matches,
         "lockfile": lockfile,
     });
+    if let Some(advice) = &socket {
+        summary["socket_lines"] = advice.lines.as_str().into();
+        let note = format!("{}\n{}", advice.before, advice.after);
+        summary["socket_note"] = note.trim_end().into();
+    }
     ctx.out.emit(&summary, || {
         for note in &foreign.notes {
             println!("Read {note}");
@@ -706,6 +716,12 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
         }
         if is_r && !dir.join("renv.lock").is_file() {
             println!("There is no renv.lock yet; write one in R with `renv::snapshot()`.");
+        }
+        if let Some(advice) = &socket {
+            println!("{}\n\n{}", advice.before, advice.lines);
+            if !advice.after.is_empty() {
+                println!("{}", advice.after);
+            }
         }
         if is_script {
             println!("Deploy with `openseat deploy`, then start a run with `openseat run`.");

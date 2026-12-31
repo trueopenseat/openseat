@@ -1303,6 +1303,11 @@ something else or nothing; the application does not listen on the socket it
 was given. Check the logs. Raise `[capacity] startup_timeout` if the
 application is only slow.
 
+For an Elixir application the message shows the lines a Phoenix project adds
+to `config/runtime.exs`. Without them it listens on a port that nobody can
+reach. See [content-types.md](./content-types.md#elixir), also for a project
+without Phoenix.
+
 With the cause `warmup_failed` (event `instance.warmup_failed`) the
 instance was ready, and the one warm-up request its content type sends
 before the first visitor was not answered as expected. An instance that is

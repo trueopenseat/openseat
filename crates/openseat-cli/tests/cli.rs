@@ -27,7 +27,7 @@ use openseat_types::error::{Error, ErrorCode};
 use openseat_types::id::{BundleId, ChangeId, DeploymentId, SpaceId, UserId, VersionId};
 use openseat_types::project::{ProjectFile, Visibility};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -817,6 +817,409 @@ fn init_writes_the_type_the_server_finds_for_an_elixir_project() {
     assert!(file.runtime.is_empty(), "{text}");
 }
 
+/// Every file below `dir` with its text, but for `openseat.toml`.
+fn texts_of(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(next) = dirs.pop() {
+        for entry in fs::read_dir(next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path != dir.join("openseat.toml") {
+                found.insert(path.display().to_string(), fs::read(&path).unwrap());
+            }
+        }
+    }
+    found
+}
+
+/// What `mix phx.new shop` writes, as far as `init` reads it.
+const SHOP_CONFIG: &str = r#"# General application configuration
+import Config
+
+config :shop,
+  ecto_repos: [Shop.Repo]
+
+# Configure the endpoint
+# config :old, OldWeb.Endpoint, url: [host: "localhost"]
+config :shop, ShopWeb.Endpoint,
+  url: [host: "localhost"],
+  adapter: Bandit.PhoenixAdapter
+
+config :shop, Shop.Mailer, adapter: Swoosh.Adapters.Local
+"#;
+
+const SHOP_RUNTIME: &str = r#"import Config
+
+config :shop, ShopWeb.Endpoint, http: [port: String.to_integer(System.get_env("PORT", "4000"))]
+
+if config_env() == :prod do
+  host = System.get_env("PHX_HOST") || "example.com"
+  config :shop, ShopWeb.Endpoint, url: [host: host, port: 443, scheme: "https"]
+end
+"#;
+
+/// The lines of the project that `mix phx.new shop` makes.
+const SHOP_LINES: &str = r#"
+if socket = System.get_env("OPENSEAT_SOCKET") do
+  config :shop, ShopWeb.Endpoint,
+    http: [ip: {:local, socket}, port: 0],
+    server: true
+end
+"#;
+
+/// An Elixir project whose `mix.lock` names these packages.
+fn mix_project(home: &Home, name: &str, packages: &[&str], files: &[(&str, &str)]) -> PathBuf {
+    let dir = home.project(name);
+    let mut lock = "%{\n".to_owned();
+    for package in packages {
+        lock += &format!("  \"{package}\": {{:hex, :{package}, \"1.0.0\"}},\n");
+    }
+    fs::write(dir.join("mix.exs"), "defmodule Shop.MixProject do\nend\n").unwrap();
+    fs::write(dir.join("mix.lock"), lock + "}\n").unwrap();
+    for (path, text) in files {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    dir
+}
+
+/// Runs `init --type elixir` with more arguments, and checks that it wrote
+/// `openseat.toml` and nothing else.
+fn init_elixir(home: &Home, dir: &Path, more: &[&str]) -> common::Ran {
+    let before = texts_of(dir);
+    let ran = run(
+        home.command()
+            .args(["init", "--force", "--type", "elixir", "--name", "shop"])
+            .args(more)
+            .current_dir(dir),
+        "",
+    )
+    .expect(0);
+    assert_eq!(ran.stderr, "");
+    assert_eq!(texts_of(dir), before, "a file of the project changed");
+    let text = fs::read_to_string(dir.join("openseat.toml")).unwrap();
+    assert!(text.contains("type = \"elixir\""), "{text}");
+    ran
+}
+
+#[test]
+fn init_offers_elixir_and_prints_the_lines() {
+    let mock = Mock::start(|r| {
+        r.is("POST", "/api/v1/content-types/detect").then(|| {
+            let matches = vec![DetectMatch {
+                content_type: "elixir".into(),
+                reason: "mix.lock names phoenix".into(),
+                priority: 0,
+            }];
+            Reply::Json(
+                200,
+                serde_json::to_value(DetectResponse { matches }).unwrap(),
+            )
+        })
+    });
+    let home = Home::new();
+    let files = [
+        ("config/config.exs", SHOP_CONFIG),
+        ("config/runtime.exs", SHOP_RUNTIME),
+    ];
+    let dir = mix_project(&home, "shop", &["bandit", "phoenix"], &files);
+    let before = texts_of(&dir);
+    let ran = run(home.signed_in(&mock).arg("init").current_dir(&dir), "").expect(0);
+    assert_eq!(ran.stderr, "");
+    assert!(ran.stdout.contains(SHOP_LINES), "{}", ran.stdout);
+    assert!(
+        ran.stdout.contains("at the end of config/runtime.exs"),
+        "{}",
+        ran.stdout
+    );
+    assert!(!ran.stdout.contains("example"), "{}", ran.stdout);
+    assert_eq!(texts_of(&dir), before, "a file of the project changed");
+    let text = fs::read_to_string(dir.join("openseat.toml")).unwrap();
+    let file = ProjectFile::parse(&text).unwrap();
+    assert_eq!(file.space.content_type, "elixir");
+
+    // For a program: the lines are in the result, which stays JSON.
+    let ran = init_elixir(&home, &dir, &["--json"]);
+    let value: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(value["socket_lines"], SHOP_LINES.trim_start());
+    let note = value["socket_note"].as_str().unwrap();
+    assert!(note.contains("at the end of config/runtime.exs"), "{note}");
+    assert!(!note.contains("example"), "{note}");
+    // Another type has nothing of it.
+    let ran = run(
+        home.command()
+            .args(["init", "--force", "--type", "static", "--json"])
+            .current_dir(&dir),
+        "",
+    )
+    .expect(0);
+    assert!(!ran.stdout.contains("socket_lines"), "{}", ran.stdout);
+}
+
+#[test]
+fn init_says_nothing_where_the_lines_are_there() {
+    let home = Home::new();
+    let with = format!("{SHOP_RUNTIME}{SHOP_LINES}");
+    let config = ("config/config.exs", SHOP_CONFIG);
+    let files = [config, ("config/runtime.exs", with.as_str())];
+    let dir = mix_project(&home, "shop", &["phoenix"], &files);
+    let ran = init_elixir(&home, &dir, &[]);
+    assert!(!ran.stdout.contains("OPENSEAT_SOCKET"), "{}", ran.stdout);
+    let ran = init_elixir(&home, &dir, &["--json"]);
+    assert!(!ran.stdout.contains("socket_lines"), "{}", ran.stdout);
+
+    // Lines that are comments do nothing.
+    let comment = format!("{SHOP_RUNTIME}{}", SHOP_LINES.replace('\n', "\n# "));
+    fs::write(dir.join("config/runtime.exs"), comment).unwrap();
+    let ran = init_elixir(&home, &dir, &[]);
+    assert!(ran.stdout.contains(SHOP_LINES), "{}", ran.stdout);
+    let trailing = format!("{SHOP_RUNTIME}x = 1 # not OPENSEAT_SOCKET yet\n");
+    fs::write(dir.join("config/runtime.exs"), trailing).unwrap();
+    let ran = init_elixir(&home, &dir, &[]);
+    assert!(ran.stdout.contains(SHOP_LINES), "{}", ran.stdout);
+}
+
+const IN_A_MODULE: &str = "A module of the project names `OPENSEAT_SOCKET`. \
+                           If it already listens there, change nothing.";
+
+/// That a module names the variable does not say that it listens there.
+#[test]
+fn init_prints_the_lines_where_only_a_module_names_the_socket() {
+    let home = Home::new();
+    let module =
+        "defmodule Shop.Health do\n  def at, do: System.get_env(\"OPENSEAT_SOCKET\")\nend\n";
+    let files = [
+        ("config/config.exs", SHOP_CONFIG),
+        ("config/runtime.exs", SHOP_RUNTIME),
+        ("lib/shop/health.ex", module),
+    ];
+    let dir = mix_project(&home, "shop", &["phoenix"], &files);
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    let said = out.find(IN_A_MODULE).unwrap_or_else(|| panic!("{out}"));
+    assert!(said < out.find(SHOP_LINES).unwrap(), "{out}");
+    assert!(!out.contains("health"), "{out}");
+
+    // A module of a package says nothing about the project.
+    fs::create_dir_all(dir.join("deps/x/lib")).unwrap();
+    fs::rename(dir.join("lib/shop/health.ex"), dir.join("deps/x/lib/x.ex")).unwrap();
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    assert!(!out.contains(IN_A_MODULE), "{out}");
+    assert!(out.contains(SHOP_LINES), "{out}");
+}
+
+/// Mix reads `config/releases.exs` only while there is no
+/// `config/runtime.exs`: making one would drop the project's settings.
+#[test]
+fn init_names_releases_exs_where_the_release_reads_that() {
+    let home = Home::new();
+    let files = [
+        ("config/config.exs", SHOP_CONFIG),
+        ("config/releases.exs", SHOP_RUNTIME),
+    ];
+    let dir = mix_project(&home, "shop", &["phoenix"], &files);
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    // It reads `PHX_HOST`, so the lines are without the address.
+    assert!(out.contains(SHOP_LINES), "{out}");
+    assert!(out.contains("at the end of config/releases.exs"), "{out}");
+    assert!(!out.contains("runtime.exs"), "{out}");
+
+    let with = format!("{SHOP_RUNTIME}{SHOP_LINES}");
+    fs::write(dir.join("config/releases.exs"), &with).unwrap();
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    assert!(!out.contains("OPENSEAT_SOCKET"), "{out}");
+
+    // With both, Mix reads `runtime.exs` alone.
+    fs::write(dir.join("config/runtime.exs"), SHOP_RUNTIME).unwrap();
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    assert!(out.contains(SHOP_LINES), "{out}");
+    assert!(out.contains("at the end of config/runtime.exs"), "{out}");
+}
+
+#[test]
+fn init_says_when_runtime_exs_is_left_out() {
+    let home = Home::new();
+    let files = [
+        ("config/config.exs", SHOP_CONFIG),
+        ("config/runtime.exs", SHOP_RUNTIME),
+        (".gitignore", "/config/runtime.exs\n"),
+    ];
+    let dir = mix_project(&home, "shop", &["phoenix"], &files);
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    assert!(
+        out.contains("config/runtime.exs is left out by an ignore rule"),
+        "{out}"
+    );
+    assert!(!out.contains("make one"), "{out}");
+    assert!(out.contains(SHOP_LINES), "{out}");
+}
+
+/// Files that are not read: nothing of them is taken, and nothing fails.
+#[test]
+fn init_takes_nothing_from_a_settings_file_it_cannot_read() {
+    let home = Home::new();
+    let outside = home.project("outside");
+    let with = format!("{SHOP_CONFIG}{SHOP_RUNTIME}{SHOP_LINES}");
+    fs::write(outside.join("x.exs"), &with).unwrap();
+    let large = format!("{with}# {}\n", "x".repeat(1024 * 1024));
+    let odd = [with.as_bytes(), b"# \xff\xfe\n"].concat();
+    type Write<'a> = &'a dyn Fn(&Path);
+    let writes: [(&str, Write); 3] = [
+        ("large", &|to| fs::write(to, &large).unwrap()),
+        ("not UTF-8", &|to| fs::write(to, &odd).unwrap()),
+        #[cfg(unix)]
+        ("a link", &|to| {
+            std::os::unix::fs::symlink(outside.join("x.exs"), to).unwrap()
+        }),
+        #[cfg(not(unix))]
+        ("large", &|to| fs::write(to, &large).unwrap()),
+    ];
+    for (case, write) in writes {
+        for name in ["config/config.exs", "config/runtime.exs"] {
+            let dir = home.project("shop");
+            fs::create_dir_all(dir.join("config")).unwrap();
+            fs::write(dir.join("mix.lock"), "%{\n  \"phoenix\": {},\n}\n").unwrap();
+            for (path, text) in [
+                ("config/config.exs", SHOP_CONFIG),
+                ("config/runtime.exs", SHOP_RUNTIME),
+            ] {
+                let path = dir.join(path);
+                let _ = fs::remove_file(&path);
+                if path == dir.join(name) {
+                    write(&path);
+                } else {
+                    fs::write(&path, text).unwrap();
+                }
+            }
+            let out = init_elixir(&home, &dir, &[]).stdout;
+            assert!(out.contains("OPENSEAT_SOCKET"), "{case}, {name}: {out}");
+            let names_shown = name != "config/config.exs";
+            assert_eq!(
+                out.contains("ShopWeb"),
+                names_shown,
+                "{case}, {name}: {out}"
+            );
+        }
+    }
+}
+
+/// Names that are not there, or are not plain names, are never printed.
+#[test]
+fn init_prints_example_names_where_the_project_shows_none() {
+    let long = format!("config :shop, {}.Endpoint, a: 1\n", "A".repeat(100_000));
+    let odd = [
+        None,
+        Some("import Config\n"),
+        // In an umbrella project the names may be in the applications.
+        Some("import_config \"../apps/*/config/config.exs\"\n"),
+        Some("config :\"sh\u{1b}[31mop\", ShopWeb.Endpoint, a: 1\n"),
+        Some("config :sh\u{1b}[31mop, ShopWeb.Endpoint, a: 1\n"),
+        Some("config :shop, Shop\u{1b}]0;x\u{7}Web.Endpoint, a: 1\n"),
+        Some("config :shop, Shöp\u{202E}Web.Endpoint, a: 1\n"),
+        Some("config :shop, @endpoint, a: 1\n"),
+        Some(long.as_str()),
+        // Two of them: which one is served is not known.
+        Some("config :shop, ShopWeb.Endpoint, a: 1\nconfig :shop, AdminWeb.Endpoint, a: 1\n"),
+        Some("config :shop, ShopWeb.Endpoint, a: 1\nconfig :shop, ShopWeb.AdminEndpoint, a: 1\n"),
+    ];
+    for config in odd {
+        let home = Home::new();
+        let mut files = vec![("config/runtime.exs", SHOP_RUNTIME)];
+        files.extend(config.map(|text| ("config/config.exs", text)));
+        let dir = mix_project(&home, "shop", &["phoenix"], &files);
+        let out = init_elixir(&home, &dir, &[]).stdout;
+        let case = config.map(|c| c.chars().take(80).collect::<String>());
+        assert!(
+            out.contains("  config :hello, HelloWeb.Endpoint,\n"),
+            "{case:?}: {out}"
+        );
+        assert!(out.contains("`:hello` and `HelloWeb.Endpoint` are examples"));
+        assert!(out.len() < 2000, "{case:?}: {} bytes", out.len());
+        let strange = |c: char| (c.is_control() && c != '\n') || !c.is_ascii();
+        assert!(!out.contains(strange), "{case:?}: {out:?}");
+        assert!(!out.contains("ShopWeb"), "{case:?}: {out}");
+    }
+}
+
+/// The settings an umbrella project is generated with do not read `PHX_HOST`,
+/// and without it LiveView refuses the visitors' WebSocket.
+#[test]
+fn init_adds_the_address_where_the_project_does_not_read_it() {
+    let home = Home::new();
+    let files = [
+        (
+            "config/config.exs",
+            "import Config\nconfig :shop_web,\n  ShopWeb.Endpoint,\n  a: 1\n",
+        ),
+        ("config/runtime.exs", "import Config\n# PHX_HOST\n"),
+        (
+            "apps/shop_web/mix.exs",
+            "defmodule ShopWeb.MixProject do\nend\n",
+        ),
+    ];
+    let dir = mix_project(&home, "shop", &["phoenix"], &files);
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    let lines = r#"
+if socket = System.get_env("OPENSEAT_SOCKET") do
+  config :shop_web, ShopWeb.Endpoint,
+    http: [ip: {:local, socket}, port: 0],
+    url: [host: System.get_env("PHX_HOST"), port: 443, scheme: "https"],
+    server: true
+end
+"#;
+    assert!(out.contains(lines), "{out}");
+
+    // A project from before `config/runtime.exs`: the file has to be made.
+    fs::remove_file(dir.join("config/runtime.exs")).unwrap();
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    assert!(out.contains(lines), "{out}");
+    assert!(
+        out.contains("There is no config/runtime.exs") && out.contains("`import Config`"),
+        "{out}"
+    );
+}
+
+/// A Plug project has no endpoint: its own code starts the web server.
+#[test]
+fn init_prints_other_lines_for_a_plug_project() {
+    let home = Home::new();
+    let bandit = "{Bandit, [plug: Hello.Router] ++ listen}";
+    let cowboy = "{Plug.Cowboy, scheme: :http, plug: Hello.Router, options: listen}";
+    for (package, child, other) in [("bandit", bandit, cowboy), ("plug_cowboy", cowboy, bandit)] {
+        let files = [("lib/shop.ex", "# OPENSEAT_SOCKET\ndefmodule Shop do\nend\n")];
+        let dir = mix_project(&home, package, &["plug", package], &files);
+        let out = init_elixir(&home, &dir, &[]).stdout;
+        assert!(out.contains(child), "{package}: {out}");
+        assert!(!out.contains(other), "{package}: {out}");
+        assert!(
+            out.contains("[ip: {:local, socket}, port: 0]"),
+            "{package}: {out}"
+        );
+        assert!(!out.contains("Endpoint"), "{package}: {out}");
+
+        // Its code may do that already.
+        let code = "defmodule Shop do\n  def at, do: System.get_env(\"OPENSEAT_SOCKET\")\nend\n";
+        fs::write(dir.join("lib/shop.ex"), code).unwrap();
+        let out = init_elixir(&home, &dir, &[]).stdout;
+        assert!(out.contains(IN_A_MODULE), "{package}: {out}");
+        assert!(out.contains(child), "{package}: {out}");
+        let ran = init_elixir(&home, &dir, &["--json"]);
+        let value: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+        let note = value["socket_note"].as_str().unwrap();
+        for part in [IN_A_MODULE, "starts its web server", "`Hello.Router`"] {
+            assert!(note.contains(part), "{package}: {note}");
+        }
+        // Its settings may read the variable instead.
+        let settings = "import Config\nconfig :shop, socket: System.get_env(\"OPENSEAT_SOCKET\")\n";
+        fs::create_dir_all(dir.join("config")).unwrap();
+        fs::write(dir.join("config/runtime.exs"), settings).unwrap();
+        let out = init_elixir(&home, &dir, &[]).stdout;
+        assert!(!out.contains("socket"), "{package}: {out}");
+    }
+}
+
 /// A server older than the types for Rust finds nothing in a Cargo project,
 /// which has the manifest already.
 #[test]
@@ -1157,6 +1560,90 @@ fn a_program_of_120_mib_is_in_the_bundle_and_the_rest_of_target_is_not() {
             .contains("Left out target/, except target/release/hello"),
         "{ran:#?}"
     );
+}
+
+/// The Hub makes both directories itself, whatever the bundle holds.
+#[test]
+fn an_elixir_upload_leaves_out_deps_and_build() {
+    let home = Home::new();
+    let files = [
+        ("deps/phoenix/mix.exs", "x"),
+        ("_build/prod/lib/x.beam", "x"),
+        ("apps/a/priv/deps/x", "x"),
+        ("apps/a/_build/x", "x"),
+        ("priv/static/assets/app.js", "x"),
+        ("notes.md", "x"),
+        // It cannot bring back what the server leaves out too, but it can
+        // send the finished assets that Phoenix's own rules leave out.
+        (".openseatignore", "*.md\n!deps/\n!/priv/static/assets/\n"),
+        (".gitignore", "/_build/\n/priv/static/assets/\n"),
+        // A crash dump may hold secrets.
+        ("erl_crash.dump", "x"),
+        ("apps/a/erl_crash.dump", "x"),
+        (".elixir_ls/build/x", "x"),
+        ("apps/a/.elixir_ls/x", "x"),
+    ];
+    let dir = mix_project(&home, "shop", &["phoenix"], &files);
+    let write = |content_type: &str| {
+        let text =
+            format!("schema_version = 1\n\n[space]\nname = \"shop\"\ntype = \"{content_type}\"\n");
+        fs::write(dir.join("openseat.toml"), text).unwrap();
+    };
+    write("elixir");
+    let (ran, bytes) = bundle_to(&home, &dir, "one.tar.gz");
+    let ran = ran.expect(0);
+    let elixir = [
+        ".gitignore",
+        ".openseatignore",
+        "apps/a/.elixir_ls/x",
+        "apps/a/_build/x",
+        "apps/a/priv/deps/x",
+        "mix.exs",
+        "mix.lock",
+        "openseat.toml",
+        "priv/static/assets/app.js",
+    ];
+    assert_eq!(archive_names(&bytes), elixir);
+    assert!(
+        ran.stderr
+            .contains("Left out _build/, deps/, .elixir_ls/ and erl_crash.dump: "),
+        "{ran:#?}"
+    );
+
+    // For another type they are directories like others.
+    fs::remove_file(dir.join(".gitignore")).unwrap();
+    write("static");
+    let (ran, bytes) = bundle_to(&home, &dir, "two.tar.gz");
+    let ran = ran.expect(0);
+    let names = archive_names(&bytes);
+    for name in [
+        "deps/phoenix/mix.exs",
+        "_build/prod/lib/x.beam",
+        ".elixir_ls/build/x",
+        "erl_crash.dump",
+    ] {
+        assert!(names.contains(&name.to_owned()), "{names:?}");
+    }
+    assert!(!ran.stderr.contains("Left out _build"), "{ran:#?}");
+}
+
+/// Two umbrella projects may share the packages through a link, which the
+/// server would refuse.
+#[cfg(unix)]
+#[test]
+fn an_elixir_upload_leaves_out_a_link_to_the_packages_too() {
+    let home = Home::new();
+    let toml = "schema_version = 1\n\n[space]\nname = \"shop\"\ntype = \"elixir\"\n";
+    let dir = mix_project(&home, "shop", &["phoenix"], &[("openseat.toml", toml)]);
+    let shared = home.project("shared");
+    std::os::unix::fs::symlink(&shared, dir.join("deps")).unwrap();
+    let (ran, bytes) = bundle_to(&home, &dir, "one.tar.gz");
+    let ran = ran.expect(0);
+    assert_eq!(
+        archive_names(&bytes),
+        ["mix.exs", "mix.lock", "openseat.toml"]
+    );
+    assert!(ran.stderr.contains("Left out deps/: "), "{ran:#?}");
 }
 
 #[test]
