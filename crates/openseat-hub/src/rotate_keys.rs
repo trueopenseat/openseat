@@ -535,7 +535,7 @@ mod tests {
     /// The value the Hub made for a space is sealed again under the new key
     /// as the secrets are, and opens to what it was; a second rotation takes
     /// it on once more. A row that holds the ciphertext of a secret of the
-    /// same name ends the rotation: it is bound to the other table.
+    /// same name is left and named: it is bound to the other table.
     #[tokio::test]
     async fn rotate_keys_seals_it_again() {
         use openseat_store::model::{GeneratedValue, SecretChange};
