@@ -12,6 +12,7 @@ pub mod cargo_lock;
 pub mod elf;
 pub mod interpreters;
 pub mod lock_hosts;
+pub mod mix_lock;
 pub mod prebuilt;
 pub mod python_uv;
 pub mod r_renv;
