@@ -752,6 +752,8 @@ async fn an_instance_that_never_listens_is_told_the_lines() {
         .await;
     let hint = error.message.strip_prefix(NOT_READY).unwrap();
     assert!(hint.contains("OPENSEAT_SOCKET") && hint.contains("`config/runtime.exs`"));
+    // A runtime.exs beside it would switch these settings off.
+    assert!(hint.contains("`config/releases.exs`, if it has only that"));
     assert!(hint.contains("If the project does not have them yet, add these lines"));
     assert!(
         hint.ends_with(

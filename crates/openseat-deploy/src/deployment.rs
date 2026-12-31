@@ -237,8 +237,8 @@ fn readiness_hint(environment: Option<&EnvironmentPlan>) -> String {
         Some(EnvironmentPlan::ElixirMix { .. }) => format!(
             ". An Elixir application must listen on the socket that `OPENSEAT_SOCKET` names. \
              If the project does not have them yet, add these lines at the end of \
-             `config/runtime.exs`, with its own names; without Phoenix, give Bandit or Plug.Cowboy the same `ip` and \
-             `port`:\n\n{ELIXIR_SOCKET_LINES}"
+             `config/runtime.exs` (or of `config/releases.exs`, if it has only that), with its \
+             own names; without Phoenix, give Bandit or Plug.Cowboy the same `ip` and `port`:\n\n{ELIXIR_SOCKET_LINES}"
         ),
         Some(
             EnvironmentPlan::PythonUv { .. }
