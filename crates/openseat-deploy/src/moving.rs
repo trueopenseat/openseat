@@ -454,6 +454,8 @@ impl<S: Store + 'static> Deployer<S> {
         }
         let store = &self.inner.store;
         let mut held = Vec::new();
+        // A value the Hub made for the space is none of its secrets, and
+        // does not hold the space back.
         if !store.list_secrets(space.id).await?.is_empty() {
             held.push("secrets");
         }

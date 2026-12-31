@@ -137,8 +137,8 @@ loopback `server.listen` and `server.hub_host = "localhost"`. With it,
 every publisher gets every external token. Every start logs a warning.
 
 `openseat-hub rotate-keys`, run while the Hub is stopped, adds a secret key
-and encrypts every stored secret again under it: space secrets, client
-secrets and connection tokens. Tokens that do not decrypt are left as they
+and encrypts every stored secret again under it: space secrets, the
+values the Hub made for spaces, client secrets and connection tokens. Tokens that do not decrypt are left as they
 are and reported; their users connect again.
 
 ## The Hub's calls to services

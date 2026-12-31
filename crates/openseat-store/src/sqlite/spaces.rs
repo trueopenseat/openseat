@@ -513,6 +513,7 @@ impl SpaceRepo for SqliteStore {
             "DELETE FROM variants_gone WHERE space_id = ?",
             "DELETE FROM space_offers WHERE space_id = ?",
             "DELETE FROM volume_mounts WHERE space_id = ?",
+            "DELETE FROM space_generated_values WHERE space_id = ?",
             "DELETE FROM spaces WHERE id = ?",
         ] {
             execute(sqlx::query(sql).bind(id.to_string()), &mut *tx).await?;
@@ -1268,6 +1269,7 @@ pub(crate) async fn delete_cascade_in(
         "DELETE FROM environments WHERE private_space_id = ?",
         "DELETE FROM space_offers WHERE space_id = ?",
         "DELETE FROM volume_mounts WHERE space_id = ?",
+        "DELETE FROM space_generated_values WHERE space_id = ?",
         RELEASING,
         "DELETE FROM spaces WHERE id = ?",
     ] {

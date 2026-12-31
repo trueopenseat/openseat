@@ -1315,8 +1315,9 @@ openseat-hub rotate-keys --config /etc/openseat/hub.toml
 ```
 
 Run while the Hub is stopped. Adds a secret-encryption key and encrypts every
-stored secret value again under it: space secrets, integrations' client
-secrets and connections' tokens. Older keys stay in `keys_dir`, so that a
+stored secret value again under it: space secrets, the values the Hub made for
+spaces, integrations' client secrets, connections' tokens, and the secrets of
+hooks and notifications. Older keys stay in `keys_dir`, so that a
 backup made before can still be opened. A connection whose tokens do not
 decrypt is left as it is and counted; its user connects again.
 

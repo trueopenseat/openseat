@@ -11,6 +11,7 @@ pub mod concurrency;
 pub mod crud;
 #[cfg(feature = "testing")]
 pub mod galaxies;
+pub mod generated;
 pub mod hooks;
 pub mod host_accounts;
 pub mod images;
@@ -350,6 +351,8 @@ where
     boxed(crud::typeless_spaces_and_external_names, &open().await).await;
     boxed(crud::foreign_bundles, &open().await).await;
     boxed(crud::secrets_changed_together, &open().await).await;
+    boxed(generated::a_generated_value_is_stored_once, &open().await).await;
+    boxed(generated::a_value_made_at_once_is_one, &open().await).await;
     boxed(runs::runs, &open().await).await;
     boxed(runs::a_runs_values_are_kept, &open().await).await;
     boxed(runs::outputs_and_the_pointer, &open().await).await;

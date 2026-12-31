@@ -45,7 +45,7 @@ use crate::model::{
 };
 use crate::model::{DeletedRole, DeploymentEnd, EndedDeployment, GroupWrite, GroupWritten};
 use crate::model::{FormerUser, Volume, VolumeMountRow, VolumeStep};
-use crate::model::{Galaxy, GalaxyMember};
+use crate::model::{Galaxy, GalaxyMember, GeneratedValue};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
 use crate::model::{MoveEvents, MoveTo, MovedSpace, SpaceOffer};
 use crate::model::{RoleRow, RoleUse, ServedTree, ServesUploaded, Written};
@@ -1056,6 +1056,43 @@ pub trait ForeignBundleRepo: Send + Sync {
     fn delete_foreign_bundle(
         &self,
         id: ForeignBundleId,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+}
+
+/// Values the Hub makes for spaces (EL-14 of the design of Elixir
+/// applications). They are none of the space's secrets: no write here moves
+/// a revision of the space or of its secrets, and no method of the secrets
+/// answers with one. They go with the space, and there is no other way to
+/// delete one.
+pub trait GeneratedRepo: Send + Sync {
+    /// The values of a space, by name.
+    fn generated_values(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Vec<GeneratedValue>>> + Send;
+    /// Stores a value unless the space has one of that name; the stored one
+    /// is never replaced. Returns whether it stored it. Two nodes may make
+    /// a value at once, so the caller uses what
+    /// [`GeneratedRepo::generated_values`] answers afterwards, not what it
+    /// made. [`StoreError::NotFound`] if the space does not exist.
+    fn insert_generated_value_if_absent(
+        &self,
+        value: &GeneratedValue,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// Every value of every space, for re-sealing under a new key.
+    fn list_all_generated_values(
+        &self,
+    ) -> impl Future<Output = StoreResult<Vec<GeneratedValue>>> + Send;
+    /// Replaces a sealed value, the same value under a new key, if it is
+    /// still sealed with `old_key_id`. Nothing else of the row changes.
+    /// Returns whether it did.
+    fn reseal_generated_value(
+        &self,
+        space: SpaceId,
+        name: &str,
+        old_key_id: &str,
+        key_id: &str,
+        ciphertext: &[u8],
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 }
 
@@ -4258,6 +4295,7 @@ pub trait Store:
     + ReviewRepo
     + SpaceRepo
     + ForeignBundleRepo
+    + GeneratedRepo
     + AddressRepo
     + AccessRepo
     + DeploymentRepo
@@ -4296,6 +4334,7 @@ impl<T> Store for T where
         + ReviewRepo
         + SpaceRepo
         + ForeignBundleRepo
+        + GeneratedRepo
         + AddressRepo
         + AccessRepo
         + DeploymentRepo

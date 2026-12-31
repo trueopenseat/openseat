@@ -510,6 +510,9 @@ cases! {
         conformance::crud::typeless_spaces_and_external_names,
     crud_foreign_bundles => conformance::crud::foreign_bundles,
     crud_secrets_changed_together => conformance::crud::secrets_changed_together,
+    generated_a_generated_value_is_stored_once =>
+        conformance::generated::a_generated_value_is_stored_once,
+    generated_a_value_made_at_once_is_one => conformance::generated::a_value_made_at_once_is_one,
     runs_runs => conformance::runs::runs,
     runs_a_runs_values_are_kept => conformance::runs::a_runs_values_are_kept,
     runs_outputs_and_the_pointer => conformance::runs::outputs_and_the_pointer,
@@ -1563,7 +1566,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
         applied,
         [
             17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
-            39, 40, 41
+            39, 40, 41, 42
         ]
     );
     assert_eq!(
@@ -2625,6 +2628,8 @@ const WRITE_METHODS: &[&str] = &[
     "record_sign_in",
     "delete_source",
     "set_deployment_source",
+    "insert_generated_value_if_absent",
+    "reseal_generated_value",
     "reseal_secret",
     "reseal_integration_secret",
     "reseal_connection",

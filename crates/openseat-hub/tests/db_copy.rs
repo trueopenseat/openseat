@@ -365,6 +365,89 @@ fn a_copied_installation_serves_on_postgres_and_its_old_database_is_barred() {
     std::fs::write(&kept, id).unwrap();
 }
 
+/// A value the Hub made for a space goes to PostgreSQL and comes back, as
+/// the space's secrets do: the same bytes, under the same key, and it still
+/// opens. `rotate-keys` on PostgreSQL seals it again.
+#[test]
+fn a_copied_database_has_it() {
+    use openseat_secrets::{Keys, generated_value_binding};
+    use openseat_store::model::GeneratedValue;
+    use openseat_store::repo::{GeneratedRepo, SpaceRepo, UserRepo};
+    const NAME: &str = "SECRET_KEY_BASE";
+    let Some(server) = server("a_copied_database_has_it") else {
+        return;
+    };
+    let db = fresh(server);
+    let hub = sqlite_hub();
+    hub.operator(&["init-admin"]).ok();
+    let text = std::fs::read_to_string(hub.config_path()).unwrap();
+    let config = openseat_types::config::HubConfig::parse(&text).unwrap();
+    let keys = || Keys::load_or_create(&config.server.keys_dir).unwrap();
+    let read = |config: &Path| {
+        runtime().block_on(async {
+            let store = store_of(config).await;
+            let all = store.list_all_generated_values().await.unwrap();
+            store.close().await;
+            all
+        })
+    };
+    let made = runtime().block_on(async {
+        let store = store_of(&hub.config_path()).await;
+        let admin = store.user_by_name("admin").await.unwrap().unwrap();
+        let space = openseat_store::conformance::space("sales", &admin);
+        store.insert_space(&space).await.unwrap();
+        let binding = generated_value_binding(&space.id.to_string(), NAME);
+        let (key_id, ciphertext) = keys().sealer().seal(b"made once", &binding).unwrap();
+        let made = GeneratedValue {
+            space_id: space.id,
+            name: NAME.to_owned(),
+            created_at: 7,
+            key_id,
+            ciphertext,
+        };
+        assert!(store.insert_generated_value_if_absent(&made).await.unwrap());
+        store.close().await;
+        made
+    });
+    let opens = |value: &GeneratedValue| {
+        let binding = generated_value_binding(&value.space_id.to_string(), NAME);
+        let sealer = keys().sealer();
+        let plain = sealer.open(&value.key_id, &value.ciphertext, &binding);
+        assert_eq!(plain.unwrap().as_slice(), b"made once");
+    };
+
+    let to = target_config(&hub, &db);
+    let copied = db_copy(&hub, &to);
+    assert_eq!(copied.code, 0, "{}", copied.all());
+    let there = read(&to);
+    assert_eq!(there, [made.clone()]);
+    opens(&there[0]);
+
+    let old = switch_to(&hub, &to);
+    let rotated = hub.operator(&["rotate-keys"]).ok();
+    assert!(
+        rotated.stdout.contains("1 value(s) the Hub made"),
+        "{}",
+        rotated.all()
+    );
+    let again = read(&hub.config_path()).remove(0);
+    assert_eq!((again.key_id.as_str(), again.created_at), ("2", 7));
+    opens(&again);
+
+    // And back to a new SQLite file.
+    for name in ["hub.db", "hub.db-wal", "hub.db-shm"] {
+        let path = hub.data_dir().join(name);
+        if path.exists() {
+            std::fs::rename(&path, hub.dir.path().join(format!("{name}.before"))).unwrap();
+        }
+    }
+    let copied = db_copy(&hub, &old);
+    assert_eq!(copied.code, 0, "{}", copied.all());
+    let back = read(&old);
+    assert_eq!(back, [again]);
+    opens(&back[0]);
+}
+
 /// [5.1-D1] What `db copy` refuses, each before anything is written to the
 /// target: a Hub holding the SQLite file; a source with U+0000, a long
 /// indexed value or a flag of 2, named by table, column and id; a target at

@@ -1,0 +1,20 @@
+-- Migration 42: the values the Hub makes for a space (EL-14 of the design of
+-- Elixir applications).
+--
+-- The PostgreSQL twin of this file has the same number and is its
+-- translation.
+--
+-- A row holds a value that the Hub made itself, such as the
+-- `SECRET_KEY_BASE` of a Phoenix application, sealed as a secret is but
+-- bound to this table. It is not one of the space's secrets: making one
+-- raises neither `spaces.secrets_revision` nor the space's revision. A row
+-- is stored once and changes only when its value is sealed under another
+-- key. It is deleted with its space.
+CREATE TABLE space_generated_values (
+    space_id TEXT NOT NULL REFERENCES spaces (id),
+    name TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    key_id TEXT NOT NULL,
+    ciphertext BLOB NOT NULL,
+    PRIMARY KEY (space_id, name)
+) STRICT;

@@ -583,6 +583,7 @@ impl SpaceRepo for PgStore {
                 "DELETE FROM variants_gone WHERE space_id = $1",
                 "DELETE FROM space_offers WHERE space_id = $1",
                 "DELETE FROM volume_mounts WHERE space_id = $1",
+                "DELETE FROM space_generated_values WHERE space_id = $1",
                 "DELETE FROM spaces WHERE id = $1",
             ] {
                 tx.execute(sql(text).bind(&id)).await?;
@@ -1161,6 +1162,7 @@ pub(crate) async fn delete_cascade_in(
         "DELETE FROM environments WHERE private_space_id = $1",
         "DELETE FROM space_offers WHERE space_id = $1",
         "DELETE FROM volume_mounts WHERE space_id = $1",
+        "DELETE FROM space_generated_values WHERE space_id = $1",
         RELEASING,
         "DELETE FROM spaces WHERE id = $1",
     ] {
