@@ -16,12 +16,14 @@ use openseat_store::repo::{
     AccessRepo, BackendRepo, DeploymentRepo, GeneratedRepo, IntegrationRepo,
 };
 use openseat_types::api::rebuilds::{RebuildRequest, RebuildState};
+use openseat_types::api::runs::RunState;
 use openseat_types::config::ElixirInterpreter;
 use openseat_types::error::ErrorCode;
 use openseat_types::id::{InstanceId, SpaceId};
 use openseat_types::plan::EnvironmentPlan;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 const NAME: &str = "SECRET_KEY_BASE";
 const MIX_LOCK: &str = r#"%{
@@ -363,6 +365,24 @@ async fn a_run_in_an_elixir_environment_gets_the_value() {
     let value = run(None).await.expect("the run has the variable");
     assert_eq!(value.len(), 64);
     assert_eq!(run(None).await, Some(value));
+
+    // A value that does not open: the run ends before anything starts, as
+    // each does that the Hub itself could not start, and says what to do, no other value is made, and the secret helps.
+    let sealed = lose_the_key(&hub, &space).await;
+    let refused = hub
+        .deployer
+        .request_run(space.id, Some(hub.user))
+        .await
+        .unwrap();
+    let refused = hub.run_ended(refused.id).await;
+    assert_eq!(refused.state, RunState::Lost);
+    assert_eq!(refused.reason, Some(ErrorCode::RunLost));
+    let message = refused.message.unwrap();
+    for part in ["`SECRET_KEY_BASE`", "id `77`", "set a secret of that name"] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert!(hub.fake.run_specs().iter().all(|s| s.run_id != refused.id));
+    assert_eq!(stored(&hub, &space).await, sealed);
     assert_eq!(run(Some(OWN)).await.as_deref(), Some(OWN));
 }
 
@@ -500,6 +520,7 @@ async fn a_value_that_does_not_open_is_said_and_a_secret_takes_its_place() {
         "`SECRET_KEY_BASE`",
         "set a secret of that name",
         "id `77`",
+        "a plain variable of that name in `[launch] env`",
         "sign in again",
     ] {
         assert!(error.message.contains(part), "{part}: {}", error.message);
@@ -579,8 +600,55 @@ fn holds(bytes: &[u8], text: &str) -> bool {
     bytes.windows(text.len()).any(|w| w == text.as_bytes())
 }
 
+/// Keeps all that the Hub's own crates trace, at every level: each field of
+/// each event and span, with where it was said.
+#[derive(Clone, Default)]
+struct Traced(Arc<Mutex<Vec<String>>>);
+
+struct Fields(String);
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!(" {}={value:?}", field.name()));
+    }
+}
+
+impl Traced {
+    fn keep(&self, of: &str, record: impl FnOnce(&mut Fields)) {
+        let mut fields = Fields(of.to_owned());
+        record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+
+    fn all(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl tracing::Subscriber for Traced {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target().starts_with("openseat")
+    }
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        self.keep(span.metadata().target(), |to| span.record(to));
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, more: &tracing::span::Record<'_>) {
+        self.keep("a span", |to| more.record(to));
+    }
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        self.keep(event.metadata().target(), |to| event.record(to));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn its_value_is_in_no_answer_no_log_and_no_event() {
+    // For the whole process: the Hub's tasks run on threads of their own.
+    let traced = Traced::default();
+    tracing::subscriber::set_global_default(traced.clone()).unwrap();
     let hub = hub().await;
     let space = deployed(&hub, "hello").await;
     let value = given(&hub, &space).await.expect("the variable is given");
@@ -623,6 +691,13 @@ async fn its_value_is_in_no_answer_no_log_and_no_event() {
         "{:?}",
         hub.deployer.provided_by_hub(&space).await.unwrap()
     ));
+    // What the Hub traces is seen, from any thread and down to TRACE.
+    std::thread::spawn(|| tracing::trace!(target: "openseat_deploy", "seen at TRACE"))
+        .join()
+        .unwrap();
+    let traced = traced.all();
+    assert!(traced.iter().any(|text| text.contains("seen at TRACE")));
+    said.extend(traced);
     for text in said {
         assert!(!text.contains(&value), "the value is said");
     }

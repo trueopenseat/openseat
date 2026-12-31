@@ -149,8 +149,9 @@ impl<S: Store + 'static> Deployer<S> {
                     format!(
                         "the value the Hub made for `{}` cannot be opened ({e}). Either the \
                          operator restores the key file with id `{}` in the keys directory, or \
-                         you set a secret of that name, which is used in its place; visitors \
-                         then sign in again",
+                         you set a secret of that name or, where the Hub refuses secrets, a \
+                         plain variable of that name in `[launch] env`, which is used in its \
+                         place; visitors then sign in again",
                         value.name, value.key_id
                     ),
                 )

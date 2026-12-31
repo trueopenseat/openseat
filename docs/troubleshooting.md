@@ -1598,9 +1598,10 @@ that the server runs and can be reached from the Hub's host, and reads the
 log line for the server's own message. A Hub that cannot reach the server
 at start refuses to start with this code.
 
-A deployment, a change, a start or a run can end with this code and a message
-of its own when a sealed value does not open, for example because the database
-was copied without its keys:
+A deployment, a change or a start can end with this code and a message of its
+own when a sealed value does not open, for example because the database was
+copied without its keys. A run then ends as `lost` with `run.lost` and the same
+message:
 
 *   For a **secret**, the message names it. The operator puts the key file it
     names back into `keys_dir`, or the secret is set again.
