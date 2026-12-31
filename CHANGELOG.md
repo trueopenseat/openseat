@@ -21,6 +21,18 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   and applies the limits of `[builds.elixir]`. The helper's protocol is now
   version 10; requests for everything else are written as before. The Hub
   does not ask for an Elixir build yet.
+- The built-in content type `elixir`, for Phoenix, Phoenix LiveView and Plug.
+  `openseat init` offers it for a project whose `mix.lock` names `phoenix`,
+  `bandit` or `plug_cowboy`. It is planned and not built yet: a deployment
+  ends with `plan.tool_unavailable`. A slot is a session, and a space has one
+  instance unless it sets `max_instances`. `[runtime] migrate` is refused for
+  now. See [docs/content-types.md](./docs/content-types.md#elixir).
+- An instance of a release gets `RELEASE_TMP`, a private directory that is
+  gone with the instance.
+- A content type of the operator can let a text setting be empty, with
+  `setting(type = "string", allow_empty = True)`. This part is unstable.
+- An operator's own content type named `elixir` is no longer loaded, because
+  the name is now that of a built-in type. Give it another name.
 
 ### Published outputs on an installed Hub
 

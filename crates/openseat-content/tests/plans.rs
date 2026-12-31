@@ -341,6 +341,7 @@ fn the_default_registry_holds_every_built_in_type_and_each_is_confirmed() {
     assert_eq!(
         names,
         [
+            "elixir",
             "fastapi",
             "plumber",
             "quarto",
@@ -373,19 +374,19 @@ fn the_default_registry_holds_every_built_in_type_and_each_is_confirmed() {
 fn the_list_of_types_is_stable() {
     let list = serde_json::to_value(all_types().list()).unwrap();
     assert_snapshot(".", "types.json", &list);
-    assert_eq!(list[0]["name"], "fastapi");
-    assert_eq!(list[0]["api_version"], 1);
-    assert_eq!(list[0]["kind"], "service");
-    assert_eq!(list[0]["slot_unit"], "request");
+    assert_eq!(list[1]["name"], "fastapi");
+    assert_eq!(list[1]["api_version"], 1);
+    assert_eq!(list[1]["kind"], "service");
+    assert_eq!(list[1]["slot_unit"], "request");
     assert_eq!(
-        list[0]["settings"][0],
+        list[1]["settings"][0],
         json!({
             "name": "entrypoint", "type": "string", "default": "main:app",
             "doc": "module:object of the ASGI application",
         })
     );
     assert_eq!(
-        list[0]["settings"][1],
+        list[1]["settings"][1],
         json!({"name": "python", "type": "version", "default": null, "doc": null})
     );
 }
@@ -533,7 +534,7 @@ fn an_unknown_type_is_refused_with_the_known_ones_listed() {
         let e = plan(&registry, name, &bundle("fastapi"), &[]).unwrap_err();
         assert_eq!(e.code, ErrorCode::PlanUnknownType, "{name:?}");
         assert!(e.message.contains(
-            "`fastapi`, `plumber`, `quarto`, `rmarkdown`, `rust`, `script-bash`, \
+            "`elixir`, `fastapi`, `plumber`, `quarto`, `rmarkdown`, `rust`, `script-bash`, \
                  `script-python`, `script-r`, `script-rust`, `shiny-python`, `shiny-r`, \
                  `static`, `streamlit`"
         ));
@@ -1552,4 +1553,438 @@ fn every_refusal_of_prebuilt_binary_is_met_by_the_built_ins_with_a_project_error
     assert_eq!(path.len(), 512);
     let planned = rust_plan(&with_program(&path), "rust", &[("binary", &path)]).unwrap();
     assert_eq!(planned.command, [format!("{{env}}/bin/{name}")]);
+}
+
+/// A small Elixir project: a `mix.exs` with these lines of aliases, a lock
+/// that names Bandit, and further files.
+fn elixir_project(aliases: &str, files: &[(&str, &str)]) -> MemoryBundle {
+    let mix = format!(
+        "defmodule Hello.MixProject do\n  defp aliases do\n    [\n{aliases}\n    ]\n  end\nend\n"
+    );
+    let mut bundle = MemoryBundle::new()
+        .with_file("mix.exs", mix)
+        .with_file("mix.lock", locked(&["bandit"]));
+    for (path, text) in files {
+        bundle = bundle.with_file(*path, *text);
+    }
+    bundle
+}
+
+/// The text of a `mix.lock` with these packages.
+fn locked(names: &[&str]) -> String {
+    let lines: String = names
+        .iter()
+        .map(|name| {
+            format!("  \"{name}\": {{:hex, :{name}, \"1.0.0\", \"aa\", [:mix], [{{:plug, \"~> 1.0\", [hex: :plug, repo: \"hexpm\", optional: false]}}, {{:phoenix, \"~> 1.7\", [hex: :phoenix, repo: \"hexpm\", optional: true]}}], \"hexpm\", \"bb\"}},\n")
+        })
+        .collect();
+    format!("%{{\n{lines}}}\n")
+}
+
+/// The options of an Elixir project's environment.
+struct Mix {
+    elixir: Option<String>,
+    tool_versions: Option<String>,
+    release: Option<String>,
+    assets: Option<String>,
+}
+
+fn elixir(bundle: &MemoryBundle, settings: &[(&str, &str)]) -> openseat_types::Result<Mix> {
+    match plan(&all_types(), "elixir", bundle, settings)?.environment {
+        EnvironmentPlan::ElixirMix {
+            lockfile,
+            elixir,
+            tool_versions,
+            release,
+            assets,
+        } => {
+            assert_eq!(lockfile, "mix.lock");
+            Ok(Mix {
+                elixir,
+                tool_versions,
+                release,
+                assets,
+            })
+        }
+        other => panic!("not an Elixir environment: {other:?}"),
+    }
+}
+
+const DEPLOY: &str = "      \"assets.deploy\": [\"phx.digest\"]";
+
+#[test]
+fn elixir_is_detected_by_its_web_library() {
+    let with_lock = |lock: String| {
+        MemoryBundle::new()
+            .with_file("mix.exs", "defmodule Hello.MixProject do\nend\n")
+            .with_file("mix.lock", lock)
+    };
+    for (names, reason) in [
+        (&["phoenix"][..], "mix.lock names phoenix"),
+        (&["bandit", "jason"], "mix.lock names bandit"),
+        (&["jason", "plug_cowboy"], "mix.lock names plug_cowboy"),
+        (&["bandit", "phoenix"], "mix.lock names phoenix"),
+    ] {
+        let found = all_types().detect(&with_lock(locked(names)));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].content_type, "elixir");
+        assert_eq!(found[0].priority, 0);
+        assert_eq!(found[0].reason, reason);
+    }
+    // The dependencies of a package are no entries, and neither is a package
+    // whose name only holds one of the names.
+    for names in [&["jason"][..], &["phoenix_html", "plug", "my_bandit"], &[]] {
+        let found = detected_types(&with_lock(locked(names)));
+        assert!(found.is_empty(), "{names:?}: {found:?}");
+    }
+    // An entry begins its line, or stands behind the `%{` that does: a
+    // comment, or a text inside another entry, is none.
+    for (lock, found) in [
+        ("%{\n\t\"phoenix\": {:hex}\n}\n", true),
+        ("%{\r\n  \"phoenix\": {:hex},\r\n}\r\n", true),
+        ("%{\"phoenix\": {:hex}}", true),
+        ("  %{ \"phoenix\": {:hex}}", true),
+        ("%{\n  # \"phoenix\": {:hex},\n}\n", false),
+        ("# %{\"phoenix\": {:hex}}\n%{\n}\n", false),
+        ("%{\n  \"jason\": {:hex}, # \"phoenix\": {:hex}\n}\n", false),
+    ] {
+        let types = detected_types(&with_lock(lock.to_owned()));
+        assert_eq!(types == ["elixir"], found, "{lock}");
+    }
+    // Both files are at the root.
+    for (exs, lock) in [("mix.exs", "x/mix.lock"), ("x/mix.exs", "mix.lock")] {
+        let bundle = MemoryBundle::new()
+            .with_file(exs, "")
+            .with_file(lock, locked(&["phoenix"]));
+        assert!(detected_types(&bundle).is_empty(), "{exs} {lock}");
+    }
+    // An umbrella project has both there too.
+    assert_eq!(detected_types(&bundle("elixir-umbrella")), ["elixir"]);
+}
+
+/// A NIF in Rust has its Cargo.toml below `native/`, and a Rust project may
+/// hold an Elixir client: what is at the root decides.
+#[test]
+fn a_project_of_rust_and_elixir_is_what_its_root_says() {
+    let cargo = "[package]\nname = \"web\"\nversion = \"0.1.0\"\n[dependencies]\naxum = \"0.8\"\n";
+    let rust = MemoryBundle::new()
+        .with_file("Cargo.toml", cargo)
+        .with_file("Cargo.lock", "version = 4\n")
+        .with_file("client/mix.exs", "")
+        .with_file("client/mix.lock", locked(&["phoenix"]));
+    assert_eq!(detected_types(&rust), ["rust", "script-rust"]);
+
+    let nif = elixir_project("", &[("native/fast/Cargo.toml", cargo)]);
+    assert_eq!(detected_types(&nif), ["elixir"]);
+
+    // Both at the root. The two services fit equally well, so both are
+    // offered, and `openseat init` asks.
+    let both = elixir_project(
+        "",
+        &[("Cargo.toml", cargo), ("Cargo.lock", "version = 4\n")],
+    );
+    let found = all_types().detect(&both);
+    let names: Vec<(&str, i32)> = found
+        .iter()
+        .map(|m| (m.content_type.as_str(), m.priority))
+        .collect();
+    assert_eq!(names, [("elixir", 0), ("rust", 0), ("script-rust", -10)]);
+    // A Cargo workspace for the NIFs alone names no web framework.
+    let workspace = "[workspace]\nmembers = [\"native/fast\"]\n";
+    let nifs = elixir_project("", &[("Cargo.toml", workspace)]);
+    assert_eq!(detected_types(&nifs), ["elixir", "script-rust"]);
+}
+
+#[test]
+fn the_plan_of_a_phoenix_project() {
+    let plan = check("elixir-phoenix", "elixir", &[]);
+    assert_eq!(plan.slot_unit, SlotUnit::Session);
+    assert_eq!(
+        plan.environment,
+        EnvironmentPlan::ElixirMix {
+            lockfile: "mix.lock".into(),
+            elixir: None,
+            tool_versions: Some("1.18.2-otp-27".into()),
+            release: None,
+            assets: Some("assets.deploy".into()),
+        }
+    );
+    assert_eq!(
+        command(&plan, &placeholders()),
+        ["/var/lib/openseat/envs/e1/bin/openseat-release", "start"]
+    );
+    assert_eq!(
+        plan.readiness,
+        Readiness::HttpGet {
+            path: "/".into(),
+            expect_status: vec![200, 204, 301, 302, 303, 307, 308, 401, 403, 404],
+            interval: "500ms".parse().unwrap(),
+            timeout: None,
+        }
+    );
+    assert!(plan.health.is_none());
+    assert!(plan.routing.websocket);
+
+    // One instance unless the project says otherwise (EL-15, EL-25).
+    let effective = |settings: SpaceSettings| {
+        resolve(
+            &settings,
+            &plan.defaults,
+            &ServerDefaults::default(),
+            &OperatorLimits::default(),
+        )
+        .unwrap()
+    };
+    let mut own = SpaceSettings::default();
+    assert_eq!(effective(own.clone()).max_instances, 1);
+    assert_eq!(effective(own.clone()).slots_per_instance, 100);
+    own.capacity.max_instances = Some(4);
+    assert_eq!(effective(own).max_instances, 4);
+
+    check("elixir-umbrella", "elixir", &[("release", "shop")]);
+}
+
+#[test]
+fn an_elixir_project_says_which_path_is_its_health() {
+    let bundle = bundle("elixir-plug");
+    let at = |path| {
+        plan(&all_types(), "elixir", &bundle, &[("health", path)])
+            .map(|plan| (plan.readiness, plan.health))
+    };
+    let probe = |interval: &str, timeout: Option<&str>| Readiness::HttpGet {
+        path: "/healthz?x=1".into(),
+        expect_status: vec![200],
+        interval: interval.parse().unwrap(),
+        timeout: timeout.map(|t| t.parse().unwrap()),
+    };
+    assert_eq!(
+        at("/healthz?x=1").unwrap(),
+        (probe("500ms", None), Some(probe("10s", Some("2s"))))
+    );
+    let long = format!("/{}", "a".repeat(1024));
+    for bad in ["healthz", "//x", "/a b", "/\u{e9}", &long] {
+        let e = at(bad).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile, "{bad}");
+        assert!(e.message.contains("`[runtime] health"), "{}", e.message);
+    }
+}
+
+#[test]
+fn assets_are_built_only_where_mix_exs_names_the_task() {
+    let assets = |bundle: &MemoryBundle, settings: &[(&str, &str)]| {
+        elixir(bundle, settings).map(|mix| mix.assets)
+    };
+    let task = |name: &str| -> openseat_types::Result<_> { Ok(Some(name.to_owned())) };
+    let with = elixir_project(DEPLOY, &[]);
+    let without = elixir_project("      setup: [\"deps.get\"]", &[]);
+    assert_eq!(assets(&with, &[]), task("assets.deploy"));
+    assert_eq!(assets(&without, &[]), Ok(None));
+    // Turned off.
+    assert_eq!(assets(&with, &[("assets", "")]), Ok(None));
+    assert_eq!(assets(&without, &[("assets", "")]), Ok(None));
+
+    // An umbrella project names it in the application that has it (EL-28),
+    // and only directly below `apps/`.
+    let app = format!("[\n{DEPLOY}\n]\n");
+    for (path, found) in [
+        ("apps/web/mix.exs", true),
+        ("apps/web/deps/x/mix.exs", false),
+        ("deps/x/mix.exs", false),
+        ("web/mix.exs", false),
+        ("apps/web/lib/mix.exs", false),
+    ] {
+        let bundle = elixir_project("", &[(path, &app)]);
+        assert_eq!(assets(&bundle, &[]).unwrap().is_some(), found, "{path}");
+    }
+
+    // A task of the project's own, as Elixir writes its keys: a name with a
+    // dot is quoted, and one without need not be.
+    for (aliases, name) in [
+        ("      \"web.build\": [\"x\"]", "web.build"),
+        ("      \"web.build\" => [\"x\"]", "web.build"),
+        ("      build_web: [\"x\"]", "build_web"),
+        ("      [build_web: [\"x\"]]", "build_web"),
+        ("      \"build_web\": [\"x\"]", "build_web"),
+        ("      a: 1,build_web: 2", "build_web"),
+        ("      build_web:\n        [\"x\"]", "build_web"),
+        ("      build_web:\r\n        [\"x\"]", "build_web"),
+        ("      build_web:\t[\"x\"]", "build_web"),
+    ] {
+        let bundle = elixir_project(aliases, &[]);
+        assert_eq!(
+            assets(&bundle, &[("assets", name)]),
+            task(name),
+            "{aliases}"
+        );
+    }
+
+    // One that is set and not named is a mistake, also the usual one.
+    for (aliases, name) in [
+        ("", "assets.deploy"),
+        (DEPLOY, "assets.build"),
+        ("      \"assets.deploy.all\": []", "assets.deploy"),
+        ("      rebuild_web: []", "build_web"),
+    ] {
+        let e = assets(&elixir_project(aliases, &[]), &[("assets", name)]).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile, "{aliases}");
+        assert!(
+            e.message.contains("`[runtime] assets`") && e.message.contains(&format!("`{name}`")),
+            "{}",
+            e.message
+        );
+    }
+}
+
+/// A `mix.exs` that cannot be read may name the task: the page would lose
+/// its style sheets without a word.
+#[test]
+fn a_mix_exs_that_cannot_be_read_is_refused_unless_the_assets_are_off() {
+    let unreadable =
+        |path: &str| elixir_project("", &[(path, "")]).with_file(path, vec![0xff, 0xfe]);
+    for path in ["mix.exs", "apps/web/mix.exs"] {
+        let e = elixir(&unreadable(path), &[]).err().expect(path);
+        assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
+        assert!(e.message.contains(&format!("`{path}`")), "{}", e.message);
+        assert_eq!(
+            elixir(&unreadable(path), &[("assets", "")]).unwrap().assets,
+            None
+        );
+    }
+    let large = elixir_project("", &[("apps/web/mix.exs", &"#".repeat(1024 * 1024 + 1))]);
+    let e = elixir(&large, &[]).err().unwrap();
+    assert!(e.message.contains("larger than 1024 KiB"), "{}", e.message);
+    // Named elsewhere, the task is known.
+    let named = elixir_project(DEPLOY, &[]).with_file("apps/web/mix.exs", vec![0xff]);
+    assert_eq!(
+        elixir(&named, &[]).unwrap().assets.as_deref(),
+        Some("assets.deploy")
+    );
+}
+
+#[test]
+fn an_elixir_project_without_its_lockfile_or_mix_exs_is_refused() {
+    for (path, missing) in [("mix.exs", "mix.lock"), ("mix.lock", "mix.exs")] {
+        let bundle = MemoryBundle::new()
+            .with_file(path, "")
+            .with_file("apps/a/mix.exs", "");
+        let e = elixir(&bundle, &[]).err().unwrap();
+        assert_eq!(e.code, ErrorCode::PlanLockfileMissing);
+        assert!(e.message.contains(missing), "{}", e.message);
+    }
+}
+
+#[test]
+fn the_elixir_version_is_the_setting_and_then_that_of_tool_versions() {
+    let bundle = |text: &str| elixir_project("", &[(".tool-versions", text)]);
+    let versions = |bundle: &MemoryBundle, settings: &[(&str, &str)]| {
+        let mix = elixir(bundle, settings).unwrap();
+        (mix.elixir, mix.tool_versions)
+    };
+    let both = bundle("erlang 27.2\nelixir 1.18.2-otp-27\n");
+    assert_eq!(versions(&both, &[]), (None, Some("1.18.2-otp-27".into())));
+    assert_eq!(
+        versions(&both, &[("elixir", "1.17")]),
+        (Some("1.17".into()), None)
+    );
+    assert_eq!(versions(&elixir_project("", &[]), &[]), (None, None));
+    // The setting also wins over a file that says nothing usable.
+    let broken = bundle("elixir 1.18`\n");
+    let e = elixir(&broken, &[]).err().unwrap();
+    assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
+    assert!(e.message.contains(".tool-versions"), "{}", e.message);
+    versions(&broken, &[("elixir", "1.18.4")]);
+}
+
+#[test]
+fn a_value_no_elixir_project_can_have_is_a_fault_of_the_project_file() {
+    let long = "a".repeat(65);
+    for (key, bad) in [
+        ("release", "--eval"),
+        ("release", "Hello"),
+        ("release", "a b"),
+        ("release", "a.b"),
+        ("release", "a-b"),
+        ("release", "1a"),
+        ("release", "\u{e9}"),
+        ("release", ""),
+        ("release", long.as_str()),
+        ("assets", "--all"),
+        ("assets", "Assets.deploy"),
+        ("assets", ".deploy"),
+        ("assets", "assets deploy"),
+        ("assets", long.as_str()),
+        ("elixir", "latest"),
+        ("elixir", ""),
+        ("migrate", ""),
+        ("health", ""),
+        ("package", "x"),
+    ] {
+        // The task stands in `mix.exs`, so that it is not refused for that.
+        let bundle = elixir_project(&format!("      \"{bad}\": []"), &[]);
+        let e = elixir(&bundle, &[(key, bad)])
+            .err()
+            .unwrap_or_else(|| panic!("{key} {bad}"));
+        assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile, "{key} {bad}");
+        assert!(
+            e.message.contains(&format!("`[runtime] {key}")),
+            "{}",
+            e.message
+        );
+    }
+    let longest = "a".repeat(64);
+    let mix = elixir(
+        &elixir_project(&format!("{longest}: []"), &[]),
+        &[("release", &longest), ("assets", &longest)],
+    )
+    .unwrap();
+    assert_eq!(
+        (mix.release, mix.assets),
+        (Some(longest.clone()), Some(longest))
+    );
+}
+
+/// The name of the function is checked already; what runs it is not built.
+#[test]
+fn a_migration_is_checked_and_not_supported_yet() {
+    let bundle = bundle("elixir-phoenix");
+    let refused = |value: &str| {
+        let e = elixir(&bundle, &[("migrate", value)]).err().expect(value);
+        assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile, "{value}");
+        assert!(e.message.contains("`[runtime] migrate`"), "{}", e.message);
+        e.message
+    };
+    let long = format!("{}.migrate", ["Abcdefghij"; 26].join("."));
+    for good in [
+        "Hello.Release.migrate",
+        "Release.migrate",
+        "A1.B_c._run2",
+        "A.up!",
+        "A.ok?",
+    ] {
+        assert!(refused(good).contains("not supported yet"), "{good}");
+    }
+    for bad in [
+        "migrate",
+        "Hello.Release",
+        "hello.migrate",
+        "Hello..migrate",
+        ".migrate",
+        "Hello.",
+        "Hello.Release.migrate()",
+        "Hello.Release.migrate; System.halt",
+        "Hello.Release.Migrate",
+        "Hello.release.migrate",
+        "Hello.mi!grate",
+        "Hello.!",
+        "Hello.1up",
+        "1Hello.up",
+        "H\u{e9}llo.up",
+        "Hello.\u{e9}",
+        ":hello.up",
+        &long,
+    ] {
+        let message = refused(bad);
+        assert!(message.contains("Module.function"), "{bad}: {message}");
+        assert!(message.len() < 400, "{}", message.len());
+    }
 }

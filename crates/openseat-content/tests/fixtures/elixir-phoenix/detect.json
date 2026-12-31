@@ -1,0 +1,7 @@
+[
+  {
+    "content_type": "elixir",
+    "priority": 0,
+    "reason": "mix.lock names phoenix"
+  }
+]

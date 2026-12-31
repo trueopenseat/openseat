@@ -52,6 +52,7 @@ const CONTENT_FILES: &[&str] = &[
     "requirements.txt",
     "pyproject.toml",
     CARGO_MANIFEST,
+    "mix.lock",
     "rust-toolchain.toml",
     "rust-toolchain",
     "manifest.json",
@@ -594,8 +595,13 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
                         } else {
                             ", a Rust project a Cargo.toml"
                         };
+                        let elixir = if tree.has(CARGO_MANIFEST) {
+                            ""
+                        } else {
+                            ", an Elixir project a mix.lock that names phoenix, bandit or plug_cowboy"
+                        };
                         return Err(Failure::usage(format!(
-                            "no installed content type fits this directory. A Python project needs a uv.lock or pylock.toml, an R project a renv.lock{rust}. \
+                            "no installed content type fits this directory. A Python project needs a uv.lock or pylock.toml, an R project a renv.lock{rust}{elixir}. \
                              See the types with `openseat content-types list` and choose one with `openseat init --type <name>`.",
                         )));
                     }
@@ -657,8 +663,12 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
     );
     let is_rust = bundle::is_rust_type(&content_type);
     // A shell script has no environment, and a Quarto document needs one
-    // only if it runs code. Cargo has a lockfile of its own.
-    let no_lock = is_rust || matches!(content_type.as_str(), "script-bash" | "quarto" | "static");
+    // only if it runs code. Cargo and Mix have a lockfile of their own.
+    let no_lock = is_rust
+        || matches!(
+            content_type.as_str(),
+            "elixir" | "script-bash" | "quarto" | "static"
+        );
     if is_rust && let Some(warning) = bundle::cargo_lock_warning(dir, &tree) {
         eprintln!("warning: {warning}");
     }

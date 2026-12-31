@@ -1053,6 +1053,7 @@ async fn roles_scopes_revisions_and_limits_are_enforced() {
     assert_eq!(
         names,
         [
+            "elixir",
             "fastapi",
             "plumber",
             "quarto",
