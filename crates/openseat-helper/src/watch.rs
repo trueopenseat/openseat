@@ -1,14 +1,18 @@
-//! `openseat-helper watch-disk BYTES DIRECTORY... -- COMMAND [ARGUMENT]...`:
-//! runs a command of a Rust build and stops it when the directories it
-//! writes to (the build's scratch directory and the environment) hold more
-//! than the limit together (`builds.rust.disk`), or when the disk they are
-//! on is nearly full.
+//! `openseat-helper watch-disk [KIND] BYTES DIRECTORY... -- COMMAND
+//! [ARGUMENT]...`: runs a command of a Rust or Elixir build and stops it
+//! when the directories it writes to (the build's scratch directory and the
+//! environment) hold more than the limit together (`builds.rust.disk`,
+//! `builds.elixir.disk`), or when the disk they are on is nearly full. KIND
+//! is one of [`Kind`]'s words; without it the build is a Rust one.
 //!
 //! It runs inside the build's unit, as the build's user. The command runs
 //! in a process group of its own, which is ended when it is stopped. A
 //! command that starts a process of its own group, or one that leaves one
 //! behind, is not reached by this: on `systemd` the unit's stop ends every
-//! process of the unit's control group. The measure is a soft limit: the
+//! process of the unit's control group. But systemd leaves alone what one
+//! command of a unit left when it starts the next, so for an Elixir build
+//! the watch ends all of that before it ends itself: see
+//! [`end_what_is_left`]. The measure is a soft limit: the
 //! size is taken every 15 seconds, so a build may pass the limit a little
 //! before it is stopped. A directory the build's user cannot read counts as
 //! over the limit, because what it holds cannot be measured. The free-space
@@ -22,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use openseat_types::helper_protocol::{BUILD_STEP_STATUS_BASE, ELIXIR_COMPILE_STEPS};
 pub use openseat_types::helper_protocol::{DISK_LIMIT_STATUS, DISK_LOW_STATUS};
 
 /// How often the scratch directory is measured.
@@ -283,13 +288,136 @@ pub fn fetched_crates(dirs: &[PathBuf]) -> (u64, u64) {
     (crates, bytes)
 }
 
+/// What the command belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Rust,
+    /// `openseat-mix fetch`.
+    ElixirFetch,
+    /// The command with this number of an Elixir build's compile phase.
+    Elixir(u8),
+}
+
+impl Kind {
+    /// Its word on the command line; a Rust build has none.
+    pub fn word(self) -> Option<String> {
+        match self {
+            Kind::Rust => None,
+            Kind::ElixirFetch => Some("elixir-fetch".to_owned()),
+            Kind::Elixir(step) => Some(format!("elixir-{step}")),
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Kind> {
+        (1..=ELIXIR_COMPILE_STEPS)
+            .filter_map(|step| u8::try_from(step).ok().map(Kind::Elixir))
+            .chain([Kind::ElixirFetch])
+            .find(|kind| kind.word().as_deref() == Some(word))
+    }
+
+    fn disk_key(self) -> &'static str {
+        match self {
+            Kind::Rust => "builds.rust.disk",
+            Kind::ElixirFetch | Kind::Elixir(_) => "builds.elixir.disk",
+        }
+    }
+}
+
+/// Ends every process the command started and left, and returns when none
+/// is there any more. This process is their reaper (`PR_SET_CHILD_SUBREAPER`),
+/// so whatever loses its parent becomes its child, a process of another
+/// group or session too, and none can leave: a unit can make no namespace.
+/// A program that goes on starting others faster than they are ended keeps
+/// this waiting, until the build's time is over; the next command does not
+/// start then.
+///
+/// `reap` takes the end of one child if there is one, and `children` lists
+/// them: [`reap_any`] and [`children`], but in a test.
+fn end_what_is_left(
+    mut reap: impl FnMut() -> rustix::io::Result<bool>,
+    mut children: impl FnMut() -> std::io::Result<Vec<i32>>,
+) -> Result<(), String> {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, Signal, kill_process};
+    loop {
+        match reap() {
+            Err(Errno::CHILD) => return Ok(()),
+            Ok(true) | Err(Errno::INTR) => continue,
+            Ok(false) => {}
+            Err(e) => return Err(format!("cannot wait for them: {e}")),
+        }
+        // Children not yet waited for: their numbers are nobody else's.
+        for pid in children().map_err(|e| format!("cannot list them: {e}"))? {
+            if let Some(pid) = Pid::from_raw(pid) {
+                let _ = kill_process(pid, Signal::KILL);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn reap_any() -> rustix::io::Result<bool> {
+    rustix::process::wait(rustix::process::WaitOptions::NOHANG).map(|ended| ended.is_some())
+}
+
+/// Takes the end of every child but the command itself, whose status is
+/// [`Child::try_wait`]'s to take. Those are processes that lost their
+/// parent: as zombies they would count against the unit's process limit
+/// until the command ends. What fails here is left to
+/// [`end_what_is_left`].
+///
+/// [`Child::try_wait`]: std::process::Child::try_wait
+fn reap_adopted(command: u32) {
+    use rustix::process::{Pid, WaitOptions, waitpid};
+    let others = children().unwrap_or_default();
+    for pid in others
+        .into_iter()
+        .filter(|pid| pid.unsigned_abs() != command)
+    {
+        let _ = waitpid(Pid::from_raw(pid), WaitOptions::NOHANG);
+    }
+}
+
+/// The status the watch ends with: the command's, or a failure where what it
+/// left behind could not be ended, since the next command would then run
+/// beside it. A numbered command of an Elixir build is named by it.
+fn final_status(kind: Kind, command: u8, left: Result<(), String>) -> u8 {
+    let status = match left {
+        Ok(()) => command,
+        Err(why) => {
+            eprintln!("openseat-helper: the command left processes behind, and {why}");
+            1
+        }
+    };
+    match kind {
+        Kind::Elixir(step) if status != 0 => BUILD_STEP_STATUS_BASE + step,
+        Kind::Rust | Kind::ElixirFetch | Kind::Elixir(_) => status,
+    }
+}
+
+/// The children of this process, as the kernel lists them for each thread.
+/// Unlike a look through `/proc` it shows those that hide.
+fn children() -> std::io::Result<Vec<i32>> {
+    let mut found = Vec::new();
+    for thread in std::fs::read_dir("/proc/self/task")? {
+        let list = std::fs::read_to_string(thread?.path().join("children"))?;
+        found.extend(
+            list.split_whitespace()
+                .filter_map(|pid| pid.parse::<i32>().ok()),
+        );
+    }
+    Ok(found)
+}
+
 /// Runs `argv`, measuring `dirs` together every `interval`. Returns the
 /// status to end with: the command's own (a signal is `128 + n`), `126`
 /// when it could not be run, [`DISK_LIMIT_STATUS`] when it was stopped for
 /// writing more than `limit` bytes, and [`DISK_LOW_STATUS`] when it was
 /// stopped because a disk of the directories had less than `reserve` bytes
-/// free.
+/// free. The failure of a numbered command of an Elixir build is
+/// [`BUILD_STEP_STATUS_BASE`] and its number.
 pub fn watch_disk(
+    kind: Kind,
     dirs: &[PathBuf],
     limit: u64,
     reserve: u64,
@@ -304,6 +432,13 @@ pub fn watch_disk(
         eprintln!("openseat-helper: `watch-disk` needs a command");
         return 2;
     };
+    let ends_the_rest = kind != Kind::Rust;
+    if ends_the_rest
+        && let Err(e) = rustix::process::set_child_subreaper(Some(rustix::process::getpid()))
+    {
+        eprintln!("openseat-helper: cannot become the reaper of the command: {e}");
+        return NOT_RUN;
+    }
     let mut child = match Command::new(program)
         .args(arguments)
         .process_group(0)
@@ -350,6 +485,9 @@ pub fn watch_disk(
                 break 1;
             }
         }
+        if ends_the_rest {
+            reap_adopted(child.id());
+        }
         if Instant::now() >= next {
             next = Instant::now() + interval;
             let size = measure();
@@ -368,9 +506,9 @@ pub fn watch_disk(
                     );
                 } else {
                     eprintln!(
-                        "openseat: the build wrote more than {} GiB (builds.rust.disk); it is \
-                         stopped",
-                        gib(limit)
+                        "openseat: the build wrote more than {} GiB ({}); it is stopped",
+                        gib(limit),
+                        kind.disk_key()
                     );
                 }
                 if let Some(pid) = group {
@@ -388,13 +526,20 @@ pub fn watch_disk(
         }
         std::thread::sleep(Duration::from_millis(10).min(interval));
     };
+    let left = if ends_the_rest {
+        end_what_is_left(reap_any, children)
+    } else {
+        Ok(())
+    };
     peak = peak.max(measure());
-    // For the Hub's log, which cannot read the build user's directories.
-    let (crates, bytes) = fetched_crates(dirs);
-    // Always: a Hub that finds no such line knows the helper is older.
-    eprintln!("openseat: fetched {crates} crates, {bytes} bytes");
+    if kind == Kind::Rust {
+        // For the Hub's log, which cannot read the build user's directories.
+        let (crates, bytes) = fetched_crates(dirs);
+        // Always: a Hub that finds no such line knows the helper is older.
+        eprintln!("openseat: fetched {crates} crates, {bytes} bytes");
+    }
     eprintln!("openseat: peak scratch {peak}");
-    status
+    final_status(kind, status, left)
 }
 
 #[cfg(test)]
@@ -413,12 +558,36 @@ mod tests {
 
     const STEP: Duration = Duration::from_millis(50);
 
+    /// No child is made here: `wait` for any would take those of the other
+    /// tests of this program.
+    #[test]
+    fn a_command_whose_children_cannot_be_listed_has_failed() {
+        let denied = || Err(std::io::ErrorKind::PermissionDenied.into());
+        let left = end_what_is_left(|| Ok(false), denied);
+        let why = left.clone().unwrap_err();
+        assert!(why.starts_with("cannot list them: "), "{why}");
+        // A command that ended well has failed then, and is named.
+        assert_eq!(final_status(Kind::Elixir(4), 0, left.clone()), 94);
+        assert_eq!(final_status(Kind::ElixirFetch, 0, left), 1);
+
+        let left = end_what_is_left(|| Err(rustix::io::Errno::INVAL), denied);
+        assert!(left.unwrap_err().starts_with("cannot wait for them: "));
+
+        // With no child left nothing is listed.
+        let mut ends = [Ok(true), Err(rustix::io::Errno::INTR)].into_iter();
+        let reap = || ends.next().unwrap_or(Err(rustix::io::Errno::CHILD));
+        let left = end_what_is_left(reap, denied);
+        assert_eq!(left, Ok(()));
+        assert_eq!(final_status(Kind::Elixir(4), 0, left), 0);
+    }
+
     #[test]
     fn a_command_that_writes_past_the_limit_is_stopped_with_the_disk_status() {
         let dir = tempfile::tempdir().unwrap();
         let script = "head -c 4000000 /dev/zero > \"$0/big\"; sleep 5";
         let started = Instant::now();
         let status = watch_disk(
+            Kind::Rust,
             &paths(&[dir.path()]),
             1 << 20,
             0,
@@ -431,6 +600,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let run = |script: &str| {
             watch_disk(
+                Kind::Rust,
                 &paths(&[dir.path()]),
                 16 << 20,
                 0,
@@ -443,7 +613,7 @@ mod tests {
         assert_eq!(run("kill -TERM $$"), 128 + 15);
         let missing = ["/nonexistent/program".into()];
         assert_eq!(
-            watch_disk(&paths(&[dir.path()]), 1, 0, STEP, &missing),
+            watch_disk(Kind::Rust, &paths(&[dir.path()]), 1, 0, STEP, &missing),
             NOT_RUN
         );
     }
@@ -456,6 +626,7 @@ mod tests {
         let script = "head -c 3000000 /dev/zero > \"$0/a\"; head -c 3000000 /dev/zero > \"$1/b\"; \
                       sleep 5";
         let status = watch_disk(
+            Kind::Rust,
             &paths(&[scratch.path(), env.path()]),
             4_000_000,
             0,
@@ -465,6 +636,7 @@ mod tests {
         assert_eq!(status, DISK_LIMIT_STATUS);
         // Only the environment is written, and it is over the limit alone.
         let status = watch_disk(
+            Kind::Rust,
             &paths(&[scratch.path(), env.path()]),
             2_000_000,
             0,
@@ -611,6 +783,7 @@ mod tests {
         assert!((4_000_000..5_000_000).contains(&size), "{size}");
         let started = Instant::now();
         let status = watch_disk(
+            Kind::Rust,
             &paths(&[dir.path()]),
             1 << 20,
             0,
@@ -627,6 +800,7 @@ mod tests {
         let started = Instant::now();
         // A reserve no disk has free.
         let status = watch_disk(
+            Kind::Rust,
             &paths(&[dir.path()]),
             u64::MAX - 1,
             u64::MAX,
@@ -645,6 +819,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for own in [88, 89, 126] {
             let status = watch_disk(
+                Kind::Rust,
                 &paths(&[dir.path()]),
                 u64::MAX,
                 0,

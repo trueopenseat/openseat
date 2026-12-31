@@ -3579,7 +3579,7 @@ fn as_numbers(version: &str) -> [u32; 3] {
 /// Whether a build unit can be shown `path` as it is written: absolute,
 /// below `/`, without `.`, `..`, a trailing `/`, a `:` (which separates
 /// paths) or a control character.
-fn is_plain_path(path: &Path) -> bool {
+pub(crate) fn is_plain_path(path: &Path) -> bool {
     path.to_str().is_some_and(|text| {
         text.strip_prefix('/').is_some_and(|rest| {
             rest.split('/')

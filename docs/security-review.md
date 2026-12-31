@@ -1726,3 +1726,116 @@ an installed Hub always takes, and the shim's probe. A test of
 Not run: the host test in the packaged helper's sandbox (`host_systemd.rs`)
 and the published page of `tests/e2e/install.sh`, which need a booted
 systemd. The other tests give `openat2` the same answer with a seccomp filter.
+
+## The helper's units of an Elixir build (protocol 10, 2026-12-31)
+
+An Elixir build is two requests `start_build` with the procedure
+`elixir_mix`, one for each phase. The commands are the helper's; a request
+adds a release and a task at most. The Hub does not send this request yet.
+
+### What a request can choose
+
+*   **The toolchain**, among those the helper's own configuration lists.
+    Elixir's directory, Erlang's and `mix_home` must together be one entry of
+    `[[interpreters.elixir]]`. The request names real places and an entry may
+    be a link, so the helper opens the entry, following links, reads its real
+    place from the open handle, and compares that. It then opens the
+    directory without following a link and checks that `bin/elixir` and
+    `bin/erl` there are the very files it opened. Each directory is refused
+    near the root of the host and where it meets the data directory, the
+    runtime directory, the volumes or the keys, by its path and by its device
+    and inode. systemd mounts by name, later. So the first program of
+    every command compares the mounted directories with the numbers the
+    helper read, as for every other directory of a unit: a name that changes
+    in between ends the unit before anything of the build runs.
+*   **`release`** (`[a-z][a-z0-9_]{0,63}`) and **`assets`**
+    (`[a-z][a-z0-9_.]{0,63}`). The helper checks both itself. Neither can be
+    an option, a path or a second task.
+*   **No variable.** The request has no field for one.
+
+### The two units
+
+| | Fetch | Compile |
+| --- | --- | --- |
+| Commands | The relay, and in it `openseat-mix fetch` | `mix deps.compile`, `mix compile`, the assets if asked for, `mix release`, `openseat-mix finish` |
+| Code of the project or of a package | None | Yes |
+| Toolchain | Not mounted | Read-only |
+| Network | A namespace of its own; the relay leads to the build's proxy | A namespace of its own with its loopback; no relay, no proxy variable, no proxy directory |
+| Socket families | Every build's | `AF_UNIX`, `AF_INET` |
+
+Mix opens TCP sockets on `127.0.0.1` and does not compile without them. That
+is why this compile unit has `AF_INET` and `IPAddressAllow=127.0.0.0/8`,
+which Rust's has not. Rust's unit is unchanged, and a test pins it.
+
+A toolchain in `/usr`, from a distribution's packages, can be read in the
+fetch phase too, because every unit sees `/usr`. Nothing starts it there.
+
+### Variables
+
+A unit's variables come from the helper's list and from systemd's manager
+(`DefaultEnvironment=`, `systemctl set-environment`). Both units remove, with
+`UnsetEnvironment=`, the names that could change what a command starts or
+reads: those of the loader, of `erl` (`ERL_FLAGS` and its relatives,
+`ERL_LIBS`), of Elixir and Mix (`ELIXIR_ERL_OPTIONS`, `MIX_EXS`,
+`MIX_ARCHIVES`, `MIX_PATH`), of Hex and of Rebar. `ERL_OTP<number>_FLAGS`
+is removed for the releases 24 to 40, since systemd takes no pattern.
+
+The compile unit sets `MIX_ENV`, `MIX_HOME`, `HEX_HOME`, `HEX_OFFLINE` and
+`PATH`, and no other variable of Mix or Erlang. The project's code runs there
+and can set what it likes for programs it starts itself. The next command
+begins with the unit's variables again.
+
+The one value from outside is `SSL_CERT_FILE` (with `UV_NATIVE_TLS` and
+`UV_SYSTEM_CERTS`, which nothing here reads): the operator sets it for the
+helper, and every build unit gets it.
+
+### Processes a command leaves behind
+
+systemd starts the next command of a unit when the first process of the one
+before has ended. It does not end what that one left running: tried with
+systemd 255, a process that `mix compile` had started in a session of its own
+still wrote files during the assets command. It could have changed the
+release while `openseat-mix finish` looked at it.
+
+So `watch-disk`, which runs each command, is the reaper of all its
+descendants for an Elixir build. When the command has ended it kills
+whatever is left and waits until it has no child, and only then ends itself.
+In the same trial the process was gone. If the children cannot be listed the
+command fails. A program that starts others faster than they are killed keeps
+the watch waiting until the build's time is over.
+
+While the command runs, the watch also takes the end of every process that
+lost its parent. As zombies they would count against the unit's process limit.
+
+The project's code runs as the same user, as a descendant of the watch, but it
+cannot trace the watch or write into its memory:
+
+*   The first statement of the watch, before it starts the command, makes it
+    not dumpable (`project_filter::out_of_reach`). The kernel then gives its
+    files in `/proc`, `mem` among them, to root, and refuses `ptrace` and
+    `process_vm_writev` to its own user.
+*   Before that statement no process of the project is alive to try it: the
+    watch of the command before has ended them all. The mode of the installed
+    program, root's 0711, protects it too: the kernel makes a process not
+    dumpable when its user may not read the program it runs. The helper
+    insists on that mode only for a volume with a hard quota
+    (`project_filter::readable_by_others`), not for a build.
+
+A test tries `/proc/$PPID/mem` and `/proc/$PPID/environ` from a command under
+`watch-disk elixir-1`.
+
+What the project's code can do is signal the watch. That ends the unit as
+failed, with `SIGTERM` as with `SIGKILL` (both tried), and no later command
+starts.
+
+Builds of the other kinds have no such reaper. Rust's second command,
+`openseat-cargo install`, can therefore still run beside a process that a
+build script left.
+
+### Not tested
+
+*   The trial ran the packaged paths, the helper as a plain root unit and both
+    units under systemd 255 booted in namespaces, with Elixir 1.18 and Erlang
+    27 and a project with nine packages. CPU, memory and process limits are
+    not enforced there, and the packaged unit file of the helper was not used.
+*   No host test starts these units yet.
