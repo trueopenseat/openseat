@@ -1568,6 +1568,7 @@ text_enum! {
         Converting => "converting",
         Planning => "planning",
         Restoring => "restoring",
+        Migrating => "migrating",
         Starting => "starting",
         Activating => "activating",
         Succeeded => "succeeded",

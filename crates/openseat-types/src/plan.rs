@@ -703,6 +703,12 @@ pub struct Plan {
     /// interface.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build: Vec<PlanStep>,
+    /// A command a deployment runs once, before the first instance of its
+    /// version starts and while the version before still serves (EL5). Only
+    /// a plan of the built-in type `elixir` has one. It is not in the spec
+    /// hash: a change of it replaces no instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_start: Option<Vec<String>>,
 }
 
 impl Plan {
@@ -786,6 +792,24 @@ impl Plan {
             )));
         }
         validate_steps(&self.build)?;
+        if let Some(command) = &self.before_start {
+            if !matches!(self.environment, EnvironmentPlan::ElixirMix { .. }) {
+                return Err(bad(
+                    "before_start belongs to the environment elixir_mix() alone".to_owned(),
+                ));
+            }
+            if command.first().is_none_or(String::is_empty) {
+                return Err(bad("the command of before_start is empty".to_owned()));
+            }
+            // It listens on nothing, so `{socket}` has no value in it.
+            let probe = Placeholders {
+                socket: None,
+                ..Placeholders::probe()
+            };
+            for text in command {
+                probe.substitute(text)?;
+            }
+        }
         // Every placeholder must be known, whatever its value will be.
         let probe = Placeholders::probe();
         for text in self.texts() {
@@ -1547,6 +1571,7 @@ mod tests {
             health: None,
             warmup: None,
             build: Vec::new(),
+            before_start: None,
             plan_version: PLAN_VERSION,
             slot_unit: SlotUnit::Request,
             environment: EnvironmentPlan::PythonUv {
@@ -1693,6 +1718,7 @@ mod tests {
     pub(crate) fn quarto_plan() -> JobPlan {
         JobPlan {
             build: Vec::new(),
+            before_start: None,
             kind: JobMark::Job,
             plan_version: PLAN_VERSION,
             environment: Some(EnvironmentPlan::RRenv {

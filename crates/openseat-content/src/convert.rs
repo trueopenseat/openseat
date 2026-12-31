@@ -1093,6 +1093,14 @@ fn service_plan_from(slot_unit: SlotUnit, value: &Json, listing: &Listing) -> Re
     let build = steps(object, "service_plan").map_err(script)?;
     no_steps_for_programs(&environment, build.len()).map_err(script)?;
 
+    let before_start = match object.get("before_start") {
+        None | Some(Json::Null) => None,
+        Some(command) => Some(
+            Vec::<String>::deserialize(command)
+                .map_err(|e| script(format!("service_plan(): `before_start`: {e}")))?,
+        ),
+    };
+
     let plan = Plan {
         plan_version: PLAN_VERSION,
         slot_unit,
@@ -1104,6 +1112,7 @@ fn service_plan_from(slot_unit: SlotUnit, value: &Json, listing: &Listing) -> Re
         health,
         warmup,
         build,
+        before_start,
     };
     plan.validate()?;
     // `{r}` has a value only where the environment is R.
@@ -1113,7 +1122,8 @@ fn service_plan_from(slot_unit: SlotUnit, value: &Json, listing: &Listing) -> Re
             .command
             .iter()
             .chain(plan.launch.env.values())
-            .chain(std::iter::once(&plan.launch.workdir));
+            .chain(std::iter::once(&plan.launch.workdir))
+            .chain(plan.before_start.iter().flatten());
         for text in texts {
             if text.replace("{{", "").contains("{r}") {
                 return Err(script(format!(

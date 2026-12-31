@@ -186,6 +186,7 @@ fn api_state(state: DeploymentState) -> ApiState {
         DeploymentState::Converting => ApiState::Converting,
         DeploymentState::Planning => ApiState::Planning,
         DeploymentState::Restoring => ApiState::Restoring,
+        DeploymentState::Migrating => ApiState::Migrating,
         DeploymentState::Starting => ApiState::Starting,
         DeploymentState::Activating => ApiState::Activating,
         DeploymentState::Succeeded => ApiState::Succeeded,

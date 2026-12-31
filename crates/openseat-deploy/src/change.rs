@@ -145,6 +145,7 @@ fn stand_in_plan() -> Plan {
         health: None,
         warmup: None,
         build: Vec::new(),
+        before_start: None,
         plan_version: PLAN_VERSION,
         slot_unit: SlotUnit::Request,
         environment: openseat_types::plan::EnvironmentPlan::PythonUv {

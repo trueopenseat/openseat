@@ -70,7 +70,7 @@ fn take_gate(run: &Run, settings: &EffectiveSettings, per_space: u32) -> TakeGat
     let one = settings.nodes == openseat_types::settings::Nodes::One;
     match run.trigger {
         // It belongs to its deployment, not to `concurrency`.
-        RunTrigger::Deploy | RunTrigger::Rollback => TakeGate {
+        RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Migrate => TakeGate {
             one,
             per_space: None,
             concurrency: Concurrency::Allow,
@@ -527,9 +527,11 @@ fn will_retry(run: &Run, ending: &Ending, retries: Option<u32>) -> bool {
         // (C34).
         // `Unknown` is never stored; if it were met, nothing is repeated
         // on a guess.
-        RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Refresh | RunTrigger::Unknown => {
-            false
-        }
+        RunTrigger::Deploy
+        | RunTrigger::Rollback
+        | RunTrigger::Migrate
+        | RunTrigger::Refresh
+        | RunTrigger::Unknown => false,
     };
     let retried = match run.reason {
         Some(ErrorCode::RunFailed | ErrorCode::RunLost) => true,
@@ -851,7 +853,7 @@ impl<S: Store + 'static> Deployer<S> {
     /// error is then the answer: a run left for that would be watched by
     /// nothing until the next start.
     async fn leave_run(&self, run: &Run, tries: u32) -> Result<bool> {
-        let of_deployment = matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback);
+        let of_deployment = run.trigger.is_a_step();
         let leave = if of_deployment && locked(&self.inner.jobs.versions).contains_key(&run.id) {
             false
         } else {
@@ -1683,10 +1685,7 @@ impl<S: Store + 'static> Deployer<S> {
         };
         let mut failed = 0;
         for run in runs {
-            if run.state != RunState::Queued
-                || !matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
-                || run.node_id != me
-            {
+            if run.state != RunState::Queued || !run.trigger.is_a_step() || run.node_id != me {
                 continue;
             }
             let taken_elsewhere =
@@ -1791,8 +1790,8 @@ impl<S: Store + 'static> Deployer<S> {
                 }
             }
             let _ = self.track(run.id);
-            let of_deployment = matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
-                && !locked(&inner.jobs.versions).contains_key(&run.id);
+            let of_deployment =
+                run.trigger.is_a_step() && !locked(&inner.jobs.versions).contains_key(&run.id);
             if of_deployment {
                 of_deployments.push(run);
                 continue;
@@ -1871,7 +1870,7 @@ impl<S: Store + 'static> Deployer<S> {
                 Err(e) => {
                     tracing::warn!("{}", e.message);
                     tries = 1;
-                    if matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback) {
+                    if run.trigger.is_a_step() {
                         continue;
                     }
                 }
@@ -2298,7 +2297,7 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     async fn carry_now(&self, run: Run, report: &mut ResumeReport) {
-        if matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback) {
+        if run.trigger.is_a_step() {
             let id = run.id;
             if let Err(e) = self.abandon_runs(vec![run], report).await {
                 tracing::warn!(
@@ -2805,10 +2804,10 @@ impl<S: Store + 'static> Deployer<S> {
         // the run (C102).
         {
             let mut stored: HashSet<RunId> = HashSet::new();
-            for run in waiting.iter().filter(|run| {
-                matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
-                    && run.node_id != me.0
-            }) {
+            for run in waiting
+                .iter()
+                .filter(|run| run.trigger.is_a_step() && run.node_id != me.0)
+            {
                 // Only the holder of the space takes it: another node
                 // that finds the version in the database does not (a
                 // rollback's target always is there).
@@ -2822,7 +2821,7 @@ impl<S: Store + 'static> Deployer<S> {
             }
             let versions = locked(&inner.jobs.versions);
             waiting.retain(|run| {
-                !matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
+                !run.trigger.is_a_step()
                     || run.node_id == me.0
                     || versions.contains_key(&run.id)
                     || stored.contains(&run.id)
@@ -3007,7 +3006,7 @@ impl<S: Store + 'static> Deployer<S> {
                     // or of a rollback is not held: the kind refuses it,
                     // and its deployment fails at once (C149(4)).
                     let on = budget_of(&context.version);
-                    let render = matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback);
+                    let render = run.trigger.is_a_step();
                     let mut as_test = false;
                     if !render && let Ok(Some(why)) = inner.backends.runtime_refusal(on) {
                         as_test = room
@@ -3507,7 +3506,7 @@ impl<S: Store + 'static> Deployer<S> {
                 match &started {
                     Err((error, _))
                         if !asked_again
-                            && matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
+                            && run.trigger.is_a_step()
                             && openseat_exec::error::waited_at_gate(error)
                             && !inner.jobs.released() =>
                     {
@@ -3568,7 +3567,7 @@ impl<S: Store + 'static> Deployer<S> {
             // liveness saw (C149(1)), which is removed first. A render of
             // a deployment or of a rollback ends with the refusal
             // (C149(4)), below.
-            let render = matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback);
+            let render = run.trigger.is_a_step();
             let test = openseat_exec::error::test_start_refused(&error);
             if test && let Ok(on) = backend_of(&context.version) {
                 // Also a test the scheduler did not choose, of sources
@@ -3864,7 +3863,7 @@ impl<S: Store + 'static> Deployer<S> {
         // or after the run was stored as waiting again.
         if asked == Some(false)
             && !cancelled
-            && !matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
+            && !run.trigger.is_a_step()
             && matches!(inner.backends.start_record_lasts(&target).await, Ok(true))
             && let Some(clearing) = self.requeue(&run, true, None).await
         {
@@ -5029,7 +5028,10 @@ impl<S: Store + 'static> Deployer<S> {
                 | RunTrigger::Refresh => true,
                 // A deployment's render is published by the deployment;
                 // `Unknown` is never stored.
-                RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Unknown => false,
+                RunTrigger::Deploy
+                | RunTrigger::Rollback
+                | RunTrigger::Migrate
+                | RunTrigger::Unknown => false,
             }
         {
             // The store does not publish the output of a run whose row says

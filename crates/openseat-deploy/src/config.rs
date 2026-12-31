@@ -287,6 +287,10 @@ pub struct RunLimits {
     /// reached, are not counted and do not clear the count: it is asked
     /// until it answers.
     pub status_refusals: u32,
+    /// How long the migration of a deployment may run (EL5):
+    /// `elixir.migrate_timeout`, and never longer than the operator lets
+    /// any run go (`limits.run_timeout`), which the helper enforces.
+    pub migrate_timeout: Duration,
 }
 
 impl Default for RunLimits {
@@ -305,6 +309,7 @@ impl Default for RunLimits {
             sweep_batch: 100,
             // A quarter of a minute at the default interval.
             status_refusals: 30,
+            migrate_timeout: Duration::from_mins(10),
         }
     }
 }
@@ -434,6 +439,11 @@ impl DeployConfig {
                 concurrent: config.limits.concurrent_runs,
                 per_space: config.limits.runs_per_space,
                 queue: config.limits.run_queue,
+                migrate_timeout: config
+                    .elixir
+                    .migrate_timeout
+                    .min(config.limits.run_timeout)
+                    .as_std(),
                 ..RunLimits::default()
             },
             aliases_per_space: config.limits.aliases_per_space,

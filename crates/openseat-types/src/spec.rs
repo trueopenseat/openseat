@@ -429,10 +429,18 @@ pub struct SpecHashInput<'a> {
 
 /// The spec hash: SHA-256, as lower-case hexadecimal, over the canonical
 /// JSON of the input. Canonical means object keys sorted and no white space.
+///
+/// The plan's `before_start` is left out: a deployment runs it, and no
+/// instance was started with it (EL5).
 pub fn spec_hash(input: &SpecHashInput<'_>) -> String {
     let mut volumes = input.volumes.to_vec();
     volumes.sort_by(|a, b| (&a.target, a.volume_id).cmp(&(&b.target, b.volume_id)));
+    let plan = Plan {
+        before_start: None,
+        ..input.plan.clone()
+    };
     let input = SpecHashInput {
+        plan: &plan,
         volumes: &volumes,
         ..input.clone()
     };
@@ -530,6 +538,7 @@ mod tests {
             health: None,
             warmup: None,
             build: Vec::new(),
+            before_start: None,
             plan_version: PLAN_VERSION,
             slot_unit: SlotUnit::Session,
             environment: EnvironmentPlan::PythonUv {
