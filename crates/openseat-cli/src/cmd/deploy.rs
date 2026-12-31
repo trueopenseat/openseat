@@ -10,8 +10,8 @@ use crate::config::{DeployedSources, RememberedSource};
 use crate::output::{self, Failure, Output, Result};
 use openseat_types::api::bundles::{Bundle, bundles_path};
 use openseat_types::api::deployments::{
-    CreateDeployment, DeploymentLogQuery, DeploymentState, PhaseStatus, deployment_path,
-    deployments_path, log_path,
+    CreateDeployment, DeploymentLogQuery, DeploymentState, PhaseStatus, cancel_path,
+    deployment_path, deployments_path, log_path,
 };
 use openseat_types::api::galaxies::spaces_path;
 use openseat_types::api::roles::Answered;
@@ -44,6 +44,10 @@ pub struct DeployArgs {
     /// Follow a deployment that was started before, by its id.
     #[arg(long, value_name = "ID", conflicts_with_all = ["wait", "detach", "output"])]
     follow: Option<DeploymentId>,
+    /// Cancel a deployment, by its id, until its version is being
+    /// activated. The version that is active stays active.
+    #[arg(long, value_name = "ID", conflicts_with_all = ["wait", "detach", "output", "follow", "from_source", "keep_settings", "galaxy"])]
+    cancel: Option<DeploymentId>,
     /// Write the bundle to a file and stop; nothing is sent.
     #[arg(long, short, value_name = "FILE")]
     output: Option<PathBuf>,
@@ -378,7 +382,7 @@ fn follow_hint(id: DeploymentId) -> String {
 /// What Ctrl-C says: nothing is cancelled by it.
 fn stopped_hint(id: DeploymentId, migrating: bool) -> String {
     let mut hint = format!(
-        "{} It can be cancelled in the dashboard, on the deployment's own screen.",
+        "{} Cancel it with `openseat deploy --cancel {id}`.",
         follow_hint(id)
     );
     if migrating {
@@ -388,6 +392,44 @@ fn stopped_hint(id: DeploymentId, migrating: bool) -> String {
         );
     }
     hint
+}
+
+/// `--cancel`: asks the Hub to stop a deployment, and says what came of it.
+/// Does not wait for the end.
+fn cancel(ctx: &Ctx, id: DeploymentId) -> Result<()> {
+    let client = ctx.client()?;
+    let deployment: Deployment = client.call_empty(Method::Post, &cancel_path(id))?;
+    ctx.out.emit(&deployment, || {
+        match deployment.state.known() {
+            Some(DeploymentState::Cancelled) => println!("Deployment {id} is cancelled."),
+            Some(DeploymentState::Activating) => {
+                println!("Deployment {id} is not cancelled: its version is being activated.");
+            }
+            Some(state) if state.can_cancel() => println!(
+                "Deployment {id} is being stopped; it is `cancelled` when the step under way has \
+                 ended."
+            ),
+            _ if deployment.is_over() => println!(
+                "Deployment {id} had ended already: it is `{}`.",
+                state_word(&deployment.state)
+            ),
+            _ => println!(
+                "Deployment {id} is now `{}`.",
+                state_word(&deployment.state)
+            ),
+        }
+        let stops = deployment
+            .state
+            .known()
+            .is_some_and(|state| state == DeploymentState::Cancelled || state.can_cancel());
+        if stops && deployment.phase.as_deref().is_some_and(is_migrate) {
+            println!(
+                "It was migrating the database: a part of the changes may already be in the \
+                 database, and the Hub does not undo them."
+            );
+        }
+    });
+    Ok(())
 }
 
 /// Follows a deployment to its end and reports how it ended.
@@ -490,6 +532,9 @@ fn follow(ctx: &Ctx, client: &Client, deployment: &Deployment, had_version: bool
 }
 
 pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
+    if let Some(id) = args.cancel {
+        return cancel(ctx, id);
+    }
     if let Some(id) = args.follow {
         let client = ctx.client()?;
         let deployment: Deployment = client.get(&deployment_path(id))?;

@@ -2309,7 +2309,7 @@ fn interrupting_deploy_leaves_the_deployment_running_and_says_how_to_follow() {
     assert!(stderr.contains("continues on the server"), "{stderr}");
     assert!(stderr.contains("openseat deploy --follow"), "{stderr}");
     assert!(
-        stderr.contains("It can be cancelled in the dashboard, on the deployment's own screen."),
+        stderr.contains("Cancel it with `openseat deploy --cancel "),
         "{stderr}"
     );
     // It is migrating: what a cancel would leave behind is said.
@@ -2537,6 +2537,83 @@ fn a_cancelled_deployment_is_not_called_failed() {
         "{ran:#?}"
     );
     assert!(!ran.stderr.contains("failed"), "{ran:#?}");
+}
+
+#[test]
+fn deploy_cancel_asks_the_hub_and_says_what_came_of_it() {
+    const MIGRATING: &str = "It was migrating the database: a part of the changes may already be \
+                             in the database, and the Hub does not undo them.\n";
+    let id = DeploymentId::new();
+    for (state, phase, says, migrating) in [
+        ("queued", None, "is being stopped", false),
+        ("restoring", Some("restore"), "is being stopped", false),
+        ("migrating", Some("migrate"), "is being stopped", true),
+        ("cancelled", Some("migrate"), "is cancelled.\n", true),
+        ("cancelled", None, "is cancelled.\n", false),
+        (
+            "activating",
+            Some("activate"),
+            "is not cancelled: its version is being activated.\n",
+            false,
+        ),
+        (
+            "succeeded",
+            None,
+            "had ended already: it is `succeeded`.\n",
+            false,
+        ),
+        (
+            "failed",
+            Some("migrate"),
+            "had ended already: it is `failed`.\n",
+            false,
+        ),
+        ("eclipsed", None, "is now `eclipsed`.\n", false),
+    ] {
+        let sent = serde_json::json!({
+            "id": id, "space": "demo", "state": state, "phase": phase, "version": null,
+            "error": null, "user": "alice", "created_at": ts(), "finished_at": null,
+        });
+        let mock = Mock::start(move |r| {
+            r.is("POST", &format!("/api/v1/deployments/{id}/cancel"))
+                .then(|| json(202, &sent))
+                .flatten()
+        });
+        let home = Home::new();
+        let cancel = |more: &[&str]| {
+            let mut command = home.signed_in(&mock);
+            run(
+                command
+                    .args(["deploy", "--cancel", &id.to_string()])
+                    .args(more),
+                "",
+            )
+        };
+        let ran = cancel(&[]).expect(0);
+        let begins = format!("Deployment {id} {says}");
+        assert!(ran.stdout.starts_with(&begins), "{state}: {ran:#?}");
+        assert_eq!(
+            ran.stdout.contains(MIGRATING),
+            migrating,
+            "{state}: {ran:#?}"
+        );
+        let asked: serde_json::Value = cancel(&["--json"]).expect(0).parse();
+        assert_eq!(asked["id"], id.to_string());
+        // It goes with nothing that starts or follows a deployment.
+        let before = mock.requests().len();
+        for other in [
+            &["--wait"][..],
+            &["--detach"],
+            &["--output", "x.tar.gz"],
+            &["--follow", &id.to_string()],
+            &["--from-source"],
+            &["--keep-settings"],
+            &["--galaxy", "analytics"],
+        ] {
+            cancel(other).expect(2);
+        }
+        assert_eq!(mock.requests().len(), before, "nothing is sent");
+    }
 }
 
 /// A run as the API gives it, with these words.

@@ -715,6 +715,30 @@ fn a_plug_application_migrates_its_data() {
     assert_eq!(files_with(world.hub.dir.path(), &secret), settings);
     assert_eq!(left_in_shared_tmp(&shared, &secret), Vec::<PathBuf>::new());
 
+    // The fourth is cancelled from the command line while it migrates.
+    migrates(&project, "    Process.sleep(:infinity)");
+    let begun = world.cli(&project, &["deploy", "--detach", "--json"], None);
+    let begun: serde_json::Value = serde_json::from_str(&begun.stdout).unwrap();
+    let id = begun["id"].as_str().unwrap();
+    within(Duration::from_secs(180), "the fourth migration", || {
+        data.join("variables").exists().then_some(())
+    });
+    let had = its_variables(&data);
+    let cancelled = world.cli(&project, &["deploy", "--cancel", id], None);
+    for part in [
+        "is being stopped",
+        "It was migrating the database: a part of the changes may",
+    ] {
+        assert!(cancelled.stdout.contains(part), "{}", cancelled.all());
+    }
+    world.nothing_is_left_of(&had["RELEASE_TMP"]);
+    within(Duration::from_secs(20), "the end of the deployment", || {
+        let again = world.cli(&project, &["deploy", "--cancel", id], None);
+        again.stdout.contains("is cancelled.").then_some(())
+    });
+    assert_eq!(world.get("/"), "hello three");
+    assert_eq!(world.serving().id, three.id);
+
     let asked = Instant::now();
     let delete = ["delete", "--space", SPACE, "--yes"];
     world.cli(&project, &delete, None);
