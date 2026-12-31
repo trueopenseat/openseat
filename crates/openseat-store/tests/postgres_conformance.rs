@@ -5848,6 +5848,13 @@ async fn an_owner_of_both_kinds_or_none_is_unknown() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_build_deletes_a_space_with_a_value() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    conformance::generated::an_older_build_deletes_a_space_with_a_value(&store).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_database_without_galaxies_reads_as_before() {
     let Some(store) = fresh().await else { return };
     let store = openseat_store::HubStore::from(store);

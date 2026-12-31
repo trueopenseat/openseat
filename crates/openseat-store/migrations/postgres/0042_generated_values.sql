@@ -9,9 +9,13 @@
 -- bound to this table. It is not one of the space's secrets: making one
 -- raises neither `spaces.secrets_revision` nor the space's revision. A row
 -- is stored once and changes only when its value is sealed under another
--- key. It is deleted with its space.
+-- key.
+--
+-- It is deleted with its space. The Hub deletes it by name, as every other
+-- row of a space. This reference alone also cascades: a build that does not
+-- know this table can still delete a space that has such a value.
 CREATE TABLE space_generated_values (
-    space_id text COLLATE "C" NOT NULL REFERENCES spaces (id) DEFERRABLE INITIALLY IMMEDIATE,
+    space_id text COLLATE "C" NOT NULL REFERENCES spaces (id) ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE,
     name text COLLATE "C" NOT NULL,
     created_at bigint NOT NULL,
     key_id text COLLATE "C" NOT NULL,

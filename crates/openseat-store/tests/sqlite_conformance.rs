@@ -3275,6 +3275,13 @@ async fn an_owner_of_both_kinds_or_none_is_unknown() {
 }
 
 #[tokio::test]
+async fn an_older_build_deletes_a_space_with_a_value() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    conformance::generated::an_older_build_deletes_a_space_with_a_value(&store).await;
+}
+
+#[tokio::test]
 async fn a_database_without_galaxies_reads_as_before() {
     let dir = TempDir::new().unwrap();
     let store = hub_store(&dir).await;

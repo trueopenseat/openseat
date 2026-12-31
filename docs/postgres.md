@@ -593,10 +593,10 @@ Its version must be the server's or newer. The dump is consistent while
 the Hub runs.
 
 The printed command runs `pg_dump` under `umask 077`, so `backup.dump`
-has mode 0600 too, whatever the shell's mask: it holds every user's data
-and the sealed secrets, and the values the Hub made for spaces. Keep it as
-private as the keys beside it. The command leaves out the rows of `leases`: a dump made while the Hub runs
-would otherwise hold that Hub's lease, and a restored Hub would wait for
+has mode 0600 too, whatever the shell's mask: it holds every user's data,
+the sealed secrets and the values the Hub made for spaces, which are sealed
+too. Keep it as private as the keys beside it. The command leaves out the
+rows of `leases`: a dump made while the Hub runs would otherwise hold that Hub's lease, and a restored Hub would wait for
 a holder that is gone.
 
 To restore, with the Hub stopped:

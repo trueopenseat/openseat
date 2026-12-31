@@ -4,7 +4,8 @@
 use super::concurrency::{Rounds, at_once};
 use super::{T0, space, user};
 use crate::model::{GeneratedValue, SecretChange, Space, User};
-use crate::repo::{Store, StoreError};
+use crate::repo::{GeneratedRepo, Store, StoreError};
+use crate::{HubStore, testing_galaxies};
 use openseat_types::id::SpaceId;
 
 const NAME: &str = "SECRET_KEY_BASE";
@@ -139,6 +140,25 @@ pub async fn a_generated_value_is_stored_once<S: Store>(store: &S) {
         .unwrap();
     assert_eq!(store.generated_values(sales.id).await.unwrap(), []);
     store.delete_space(late.id, late.revision).await.unwrap();
+    assert_eq!(store.list_all_generated_values().await.unwrap(), [theirs]);
+}
+
+/// A build older than migration 42 deletes a space without naming this
+/// table: the space goes, its values with it, and another space's stay.
+pub async fn an_older_build_deletes_a_space_with_a_value(store: &HubStore) {
+    let ada = user("ada");
+    crate::repo::UserRepo::insert_user(store, &ada)
+        .await
+        .unwrap();
+    let sales = stored(store, &ada, "sales").await;
+    let api = stored(store, &ada, "api-1").await;
+    let theirs = generated(api.id, NAME, b"theirs");
+    for value in [&generated(sales.id, NAME, b"made"), &theirs] {
+        assert!(store.insert_generated_value_if_absent(value).await.unwrap());
+    }
+    testing_galaxies::delete_space_as_before_42(store, sales.id)
+        .await
+        .unwrap();
     assert_eq!(store.list_all_generated_values().await.unwrap(), [theirs]);
 }
 

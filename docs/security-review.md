@@ -99,6 +99,18 @@ count them and name their spaces, so that the operator replaces them.
 A `process` Hub whose configuration file its own user can change lets
 content set `allow_unprotected`; `check` warns of it.
 
+The safeguards leave out one kind of sealed value on purpose: those the Hub
+makes for a space itself (`space_generated_values`, such as the
+`SECRET_KEY_BASE` of a Phoenix application; this release makes none yet).
+They neither stop the start (`Stored::of` and `safeguard_facts`) nor hold a
+space back from a move (`unprotected_refusal` in `moving.rs`), and no warning
+counts them. They are not entrusted to the Hub by anyone and open nothing
+outside their application, and a `process` Hub that counted them would not
+start again after it had made one. What is accepted with this: content on an
+unprotected backend can read such a value and forge sessions of that
+application. A reader should look at whether a value the Hub makes ever opens
+more than that.
+
 **Not read by either reading:** connecting to an instance without
 following links (stage 4, piece 4.3-A, C74). Found while designing the
 `podman` backend, from the code, not from an exploit. Every kind reaches

@@ -389,6 +389,63 @@ async fn two_connections_that_make_a_value_at_once_read_the_same() {
     .await;
 }
 
+/// A value made while its space is deleted: whichever is first, no value
+/// is left without its space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_value_and_the_delete_of_its_space_wait_for_each_other() {
+    both_ways(|store, guarded| async move {
+        if !guarded {
+            store.without_guard("insert_generated_value_if_absent");
+        }
+        // The value first: the delete waits for it and takes it along.
+        let (owner, space) = owner_and_space(&store).await;
+        let (id, revision) = (space.id, space.revision);
+        let made = fx::generated::generated(id, "SECRET_KEY_BASE", b"made");
+        let (a, b) = (store.clone(), store.clone());
+        let (stored, deleted, waited) = race(
+            &store,
+            "insert_generated_value_if_absent",
+            Point::BeforeCommit,
+            async move { a.insert_generated_value_if_absent(&made).await },
+            async move { b.delete_space(id, revision).await },
+        )
+        .await;
+        // The reference of the new row holds the space without the guard
+        // too.
+        assert!(waited);
+        assert_eq!((stored, deleted), (Ok(true), Ok(())));
+        assert_eq!(store.list_all_generated_values().await.unwrap(), []);
+
+        // The delete first, held once this table's rows are deleted and
+        // before the space is: statement 24, after the five that
+        // `a_deleted_space_is_locked_before_its_rows_go` counts and
+        // nineteen deletes.
+        let space = fx::space(&format!("t{}", &random_hex()[..10]), &owner);
+        store.insert_space(&space).await.unwrap();
+        let (id, revision) = (space.id, space.revision);
+        let late = fx::generated::generated(id, "SECRET_KEY_BASE", b"late");
+        let (a, b) = (store.clone(), store.clone());
+        let (deleted, stored, waited) = race(
+            &store,
+            "delete_space",
+            Point::AfterStatement(24),
+            async move { a.delete_space(id, revision).await },
+            async move { b.insert_generated_value_if_absent(&late).await },
+        )
+        .await;
+        assert!(waited);
+        assert_eq!(deleted, Ok(()));
+        if guarded {
+            assert_eq!(stored, Err(StoreError::NotFound));
+        } else {
+            // It read the space before it was gone; the reference refuses.
+            assert_eq!(stored, Err(StoreError::InUse));
+        }
+        assert_eq!(store.list_all_generated_values().await.unwrap(), []);
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deleted_space_is_locked_before_its_rows_go() {
     both_ways(|store, guarded| async move {

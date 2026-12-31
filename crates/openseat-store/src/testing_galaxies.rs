@@ -883,6 +883,76 @@ pub async fn remove_viewers(store: &HubStore, space: SpaceId) -> StoreResult<()>
     changed(rows.map_err(failed)?)
 }
 
+/// The tables whose rows a build older than migration 42 deletes with a
+/// space, in its order; the space's own row is deleted after them.
+const DELETED_BEFORE_42: [&str; 18] = [
+    "addresses",
+    "sources",
+    "grants",
+    "space_integrations",
+    "space_hub",
+    "stray_units",
+    "schedules",
+    "space_mail",
+    "mail_outbox",
+    "space_hooks",
+    "notify_outbox",
+    "space_notify",
+    "mail_counts",
+    "foreign_bundles",
+    "variant_outputs",
+    "variants_gone",
+    "space_offers",
+    "volume_mounts",
+];
+
+/// Deletes a space as a build older than migration 42 does: with the same
+/// statements, none of which names `space_generated_values`.
+pub async fn delete_space_as_before_42(store: &HubStore, space: SpaceId) -> StoreResult<()> {
+    let space = space.to_string();
+    let of_tables = |mark: &str| {
+        let mut texts: Vec<String> = DELETED_BEFORE_42
+            .iter()
+            .map(|table| format!("DELETE FROM {table} WHERE space_id = {mark}"))
+            .collect();
+        texts.push(format!("DELETE FROM spaces WHERE id = {mark}"));
+        texts
+    };
+    let mut rows = 0;
+    match store.pinned() {
+        HubStore::Sqlite(s) => {
+            let mut tx = s.writer_pool().begin().await.map_err(failed)?;
+            for text in of_tables("?") {
+                rows = sqlx::query(&text)
+                    .bind(&space)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(failed)?
+                    .rows_affected();
+            }
+            tx.commit().await.map_err(failed)?;
+        }
+        HubStore::Postgres(s) => {
+            let mut tx = s
+                .pool_for_tests()
+                .begin_with(crate::postgres::tx::BEGIN_WRITING)
+                .await
+                .map_err(failed)?;
+            for text in of_tables("$1") {
+                rows = sqlx::query(&text)
+                    .bind(&space)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(failed)?
+                    .rows_affected();
+            }
+            tx.commit().await.map_err(failed)?;
+        }
+        HubStore::Following(_) => return Err(PINNED),
+    }
+    changed(rows)
+}
+
 /// Leaves the attachment of a space unreadable: who attached it is no id.
 pub async fn break_attachment(store: &HubStore, space: SpaceId) -> StoreResult<()> {
     let rows = match store.pinned() {

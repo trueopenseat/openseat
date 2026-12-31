@@ -1123,9 +1123,9 @@ application, sealed with the keys in `keys_dir`. It changes no row of another
 table. No release makes such a value yet, so the table stays empty. `db copy`
 and a backup carry it, `rotate-keys` seals its values again, and a value goes
 with its space. A build without this migration runs beside this one, but does
-not know the table: it cannot delete a space that has such a value, its
-`rotate-keys` leaves these values under the older key, and its `db copy`
-refuses the database. Do these with this release.
+not know the table. It can delete a space that has such a value, and the value
+goes too. Its `rotate-keys` leaves these values under the older key, and its
+`db copy` refuses the database: do these two with this release.
 
 A build of serial 1 can run beside this release only if it knows that a
 space may have an owner other than an account. The first builds of serial 1

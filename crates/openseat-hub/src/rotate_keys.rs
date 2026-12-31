@@ -1,7 +1,8 @@
 //! `openseat-hub rotate-keys`: adds a secret-encryption key and seals every
 //! stored secret value again under it: space secrets, the values the Hub made
 //! for spaces, integrations' client secrets, connections' tokens, push hooks'
-//! secrets and notifications' addresses and secrets. Run while the Hub is stopped.
+//! secrets and notifications' addresses and secrets. Run while the Hub is
+//! stopped.
 //!
 //! With `--agent-authority STEP` (or `--compromised`) it rotates the
 //! authority of the agents instead, in the three steps of C27 (stage 6,
@@ -21,7 +22,7 @@ use openseat_secrets::{
 };
 use openseat_store::HubStore;
 use openseat_store::model::NotifySealed;
-use openseat_store::repo::{GeneratedRepo, HookRepo, IntegrationRepo, NotifyRepo};
+use openseat_store::repo::{GeneratedRepo, HookRepo, IntegrationRepo, NotifyRepo, SpaceRepo};
 use openseat_types::config::HubConfig;
 
 /// Rotates the keys. Returns what to print.
@@ -67,8 +68,12 @@ async fn rotate(config: &HubConfig, store: &HubStore) -> Result<String, String> 
             secrets += 1;
         }
     }
-    // The values the Hub made for spaces, each bound to their own table.
+    // The values the Hub made for spaces, each bound to their own table. One
+    // that does not open (a database copied without its keys) is left and
+    // named: nobody can delete it but with its space, so it must not keep
+    // the rest from being sealed again.
     let mut generated = 0;
+    let mut left = Vec::new();
     for value in store
         .list_all_generated_values()
         .await
@@ -78,9 +83,15 @@ async fn rotate(config: &HubConfig, store: &HubStore) -> Result<String, String> 
             continue;
         }
         let binding = generated_value_binding(&value.space_id.to_string(), &value.name);
-        let plain = sealer
-            .open(&value.key_id, &value.ciphertext, &binding)
-            .map_err(|e| format!("a value the Hub made for a space cannot be opened: {e}"))?;
+        let Ok(plain) = sealer.open(&value.key_id, &value.ciphertext, &binding) else {
+            let space = store
+                .space(value.space_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .map_or_else(|| value.space_id.to_string(), |s| s.name.to_string());
+            left.push(format!("{} of the space {space}", value.name));
+            continue;
+        };
         let (key_id, ciphertext) = sealer
             .seal(&plain, &binding)
             .map_err(|e| format!("a value the Hub made for a space cannot be sealed: {e}"))?;
@@ -163,6 +174,15 @@ async fn rotate(config: &HubConfig, store: &HubStore) -> Result<String, String> 
             }
         }
     }
+    let left = if left.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n{} value(s) the Hub made could not be opened and were left as they are: {}.",
+            left.len(),
+            left.join(", ")
+        )
+    };
     crate::listener::install_crypto_provider();
     let integrations = openseat_integrations::Integrations::new(
         store.clone(),
@@ -180,9 +200,10 @@ async fn rotate(config: &HubConfig, store: &HubStore) -> Result<String, String> 
     };
     Ok(format!(
         "Added key {added}. Sealed again under it: {secrets} space secret(s), {generated} \
-         value(s) the Hub made for a space, {hooks} push hook secret(s), {notifications} notification address(es) and secret(s), and {others} \
-         client secret(s) and connection token set(s).{skipped}\nOlder keys stay in {} so that a backup \
-         made before can still be opened; remove one only when no backup needs it.\n",
+         value(s) the Hub made for a space, {hooks} push hook secret(s), {notifications} \
+         notification address(es) and secret(s), and {others} client secret(s) and connection \
+         token set(s).{left}{skipped}\nOlder keys stay in {} so that a backup made before can \
+         still be opened; remove one only when no backup needs it.\n",
         dir.display()
     ))
 }
@@ -518,7 +539,7 @@ mod tests {
     #[tokio::test]
     async fn rotate_keys_seals_it_again() {
         use openseat_store::model::{GeneratedValue, SecretChange};
-        use openseat_store::repo::{AccessRepo, SpaceRepo, UserRepo};
+        use openseat_store::repo::{AccessRepo, UserRepo};
         const NAME: &str = "SECRET_KEY_BASE";
         let dir = tempfile::tempdir().unwrap();
         let config = HubConfig::parse(&format!(
@@ -576,6 +597,9 @@ mod tests {
             assert_eq!(plain.as_slice(), b"made once");
         }
 
+        // A value that does not open, here a secret moved into its place,
+        // is left and named; what comes after it is sealed again: another
+        // space's value, whose id is greater, and a push hook.
         let secret = store.secret(space.id, NAME).await.unwrap().unwrap();
         assert!(
             store
@@ -583,11 +607,58 @@ mod tests {
                 .await
                 .unwrap()
         );
-        let refused = rotate(&config, &store).await.unwrap_err();
+        let broken = store.generated_values(space.id).await.unwrap();
+        let mut other = openseat_store::conformance::space("api-1", &ada);
+        while other.id.to_string() <= id {
+            other.id = openseat_types::id::SpaceId::new();
+        }
+        store.insert_space(&other).await.unwrap();
+        let sealer = Keys::load_or_create(&config.server.keys_dir)
+            .unwrap()
+            .sealer();
+        let binding = generated_value_binding(&other.id.to_string(), NAME);
+        let (key_id, ciphertext) = sealer.seal(b"theirs", &binding).unwrap();
+        let theirs = GeneratedValue {
+            space_id: other.id,
+            key_id,
+            ciphertext,
+            ..made
+        };
         assert!(
-            refused.contains("a value the Hub made for a space cannot be opened"),
-            "{refused}"
+            store
+                .insert_generated_value_if_absent(&theirs)
+                .await
+                .unwrap()
         );
+        let mut hook = openseat_store::conformance::hooks::git_hook(other.id, &ada, "push");
+        let hook_binding = hook_secret_binding(&hook.id.to_string());
+        let (key_id, ciphertext) = sealer.seal(b"the hook's", &hook_binding).unwrap();
+        (hook.secret_key_id, hook.secret_ciphertext) = (Some(key_id), Some(ciphertext));
+        store.insert_hook(&hook, 8).await.unwrap();
+
+        let said = rotate(&config, &store).await.unwrap();
+        assert!(
+            said.contains("1 value(s) the Hub made for a space, 1 push hook secret(s)")
+                && said.contains(&format!(
+                    "1 value(s) the Hub made could not be opened and were left as they are: \
+                     {NAME} of the space sales."
+                )),
+            "{said}"
+        );
+        assert!(!said.contains("the publisher's"), "{said}");
+        assert_eq!(store.generated_values(space.id).await.unwrap(), broken);
+        let sealer = Keys::load_or_create(&config.server.keys_dir)
+            .unwrap()
+            .sealer();
+        let now = store.generated_values(other.id).await.unwrap().remove(0);
+        assert_eq!(now.key_id, "4");
+        let plain = sealer.open("4", &now.ciphertext, &binding).unwrap();
+        assert_eq!(plain.as_slice(), b"theirs");
+        let now = store.hook(hook.id).await.unwrap().unwrap();
+        assert_eq!(now.secret_key_id.as_deref(), Some("4"));
+        let sealed = now.secret_ciphertext.unwrap();
+        let plain = sealer.open("4", &sealed, &hook_binding).unwrap();
+        assert_eq!(plain.as_slice(), b"the hook's");
         store.close().await;
     }
 

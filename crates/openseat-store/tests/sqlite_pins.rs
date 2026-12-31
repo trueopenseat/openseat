@@ -220,7 +220,7 @@ const PINS: &[(&str, usize, &str)] = &[
     (
         "migrations/sqlite/0042_generated_values.sql",
         0,
-        "9eb1d179292721b6c337d8454b82538ac82bf1545a264813ed5f2f8e7e04b13d",
+        "a17f86e509e84094a79c0d29025ec84f063d2b37ccd8bc76c8eb253239329c0d",
     ),
     (
         "src/sqlite/accounts.rs",
