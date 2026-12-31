@@ -93,17 +93,36 @@ fn invalid(why: String) -> Error {
     Error::new(ErrorCode::PlanInvalidProjectFile, why)
 }
 
+/// The directories of a bundle that a build does not copy.
+#[derive(Clone, Copy, Debug)]
+pub struct LeftOut {
+    /// Whose build it is, for a message: `a Rust build`.
+    pub build: &'static str,
+    /// Left out at the root of the bundle.
+    pub at_root: &'static [&'static str],
+    /// Left out wherever they are.
+    pub anywhere: &'static [&'static str],
+}
+
+/// What a Rust build leaves out: its target directory, and the configuration
+/// Cargo would read.
+pub const RUST_LEFT_OUT: LeftOut = LeftOut {
+    build: "a Rust build",
+    at_root: &["target"],
+    anywhere: &[".cargo"],
+};
+
 /// The regular files a build copies, sorted by path. Left out: `openseat.toml`
-/// and `target/` at the root, and every directory named `.cargo`. A link or a
-/// special file is refused, naming its path.
-pub fn walk_source(bundle: &Path) -> Result<Vec<SourceFile>> {
+/// at the root, and the directories of `left_out`. A link or a special file is
+/// refused, naming its path.
+pub fn walk_source(bundle: &Path, left_out: &LeftOut) -> Result<Vec<SourceFile>> {
     let mut files = Vec::new();
-    walk(bundle, "", &mut files)?;
+    walk(bundle, "", left_out, &mut files)?;
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
 }
 
-fn walk(dir: &Path, prefix: &str, out: &mut Vec<SourceFile>) -> Result<()> {
+fn walk(dir: &Path, prefix: &str, left_out: &LeftOut, out: &mut Vec<SourceFile>) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let unreadable = |path: &str, e: std::io::Error| {
         invalid(format!("the bundle's `{path}` cannot be read: {e}"))
@@ -122,11 +141,12 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<SourceFile>) -> Result<()> {
         };
         let meta = std::fs::symlink_metadata(entry.path()).map_err(|e| unreadable(&relative, e))?;
         let at_root = prefix.is_empty();
+        let anywhere = left_out.anywhere.contains(&name.as_str());
         if meta.is_dir() {
-            if name == ".cargo" || (at_root && name == "target") {
+            if anywhere || (at_root && left_out.at_root.contains(&name.as_str())) {
                 continue;
             }
-            walk(&entry.path(), &relative, out)?;
+            walk(&entry.path(), &relative, left_out, out)?;
         } else if meta.is_file() {
             if at_root && name == "openseat.toml" {
                 continue;
@@ -145,9 +165,10 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<SourceFile>) -> Result<()> {
                 size: meta.len(),
                 path: relative,
             });
-        } else if name != ".cargo" {
+        } else if !anywhere {
             return Err(invalid(format!(
-                "the bundle holds `{relative}`, which is not a regular file or a directory; a Rust build copies files and directories only"
+                "the bundle holds `{relative}`, which is not a regular file or a directory; {} copies files and directories only",
+                left_out.build
             )));
         }
     }
@@ -325,7 +346,7 @@ impl EnvBuilder {
             ));
         }
 
-        let files = walk_source(bundle_dir)?;
+        let files = walk_source(bundle_dir, &RUST_LEFT_OUT)?;
         let source = source_digest(&files);
         let selection = Selection {
             package: package.clone(),
@@ -375,6 +396,7 @@ impl EnvBuilder {
                 vendor: vendor.as_deref().unwrap_or(""),
                 registries: &registries,
             }),
+            elixir: None,
         });
         Ok(EnvironmentSpec {
             key,
@@ -400,6 +422,7 @@ impl EnvBuilder {
                 asked: rust.clone(),
             }),
             prebuilt: None,
+            elixir: None,
         })
     }
 }
@@ -1230,7 +1253,7 @@ pub(super) async fn build(
     // The source: the files that were planned, and nothing else.
     let (from, into) = (bundle.to_path_buf(), dirs.project.clone());
     let copied = blocking(move || {
-        let files = walk_source(&from)?;
+        let files = walk_source(&from, &RUST_LEFT_OUT)?;
         copy_source(&from, &files, &into)
     })
     .await??;
@@ -1789,7 +1812,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = bundle(tmp.path());
-        let digest = |root: &Path| source_digest(&walk_source(root).unwrap());
+        let digest = |root: &Path| source_digest(&walk_source(root, &RUST_LEFT_OUT).unwrap());
         let d0 = digest(&root);
         for (path, text) in [
             ("openseat.toml", "type = \"rust\"\n"),
@@ -1802,7 +1825,7 @@ mod tests {
             std::fs::write(file, text).unwrap();
         }
         assert_eq!(digest(&root), d0);
-        let listed: Vec<String> = walk_source(&root)
+        let listed: Vec<String> = walk_source(&root, &RUST_LEFT_OUT)
             .unwrap()
             .into_iter()
             .map(|f| f.path)
@@ -1824,11 +1847,11 @@ mod tests {
         .unwrap();
         let d3 = digest(&root);
         assert_ne!(d3, d2);
-        let modes: Vec<u32> = walk_source(&root).unwrap().iter().map(|f| f.mode).collect();
+        let modes: Vec<u32> = walk_source(&root, &RUST_LEFT_OUT).unwrap().iter().map(|f| f.mode).collect();
         assert!(modes.iter().all(|m| *m == 0o644 || *m == 0o755));
 
         std::os::unix::fs::symlink("/etc/passwd", root.join("src/l")).unwrap();
-        let e = walk_source(&root).unwrap_err();
+        let e = walk_source(&root, &RUST_LEFT_OUT).unwrap_err();
         assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
         assert!(e.message.contains("src/l"), "{}", e.message);
     }
@@ -2175,7 +2198,7 @@ mod tests {
             ),
             Ok(())
         );
-        let e = walk_source(&root).unwrap_err();
+        let e = walk_source(&root, &RUST_LEFT_OUT).unwrap_err();
         assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
         assert!(e.message.contains("src/pipe"), "{}", e.message);
     }
@@ -2431,7 +2454,7 @@ mod tests {
     fn a_source_that_changed_after_it_was_planned_is_not_copied() {
         let tmp = tempfile::tempdir().unwrap();
         let root = bundle(tmp.path());
-        let files = walk_source(&root).unwrap();
+        let files = walk_source(&root, &RUST_LEFT_OUT).unwrap();
         let into = tmp.path().join("copy");
         let digest = copy_source(&root, &files, &into).unwrap();
         assert_eq!(digest, source_digest(&files));

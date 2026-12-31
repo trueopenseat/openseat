@@ -46,6 +46,7 @@ pub fn platform() -> Platform {
         r_versions: vec!["4.5.1".to_owned()],
         tools: vec!["quarto".to_owned(), "pandoc".to_owned()],
         rust_versions: Vec::new(),
+        elixir_versions: Vec::new(),
     }
 }
 

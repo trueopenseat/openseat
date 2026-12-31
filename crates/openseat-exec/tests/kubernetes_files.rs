@@ -479,6 +479,27 @@ async fn a_rust_plan_is_refused_on_kubernetes_at_plan() {
             .plan_with_steps(&rust, bundle.path(), space, &[], "b")
             .unwrap_err(),
     );
+    // Elixir is refused in the same ways (EL-20).
+    let elixir = EnvironmentPlan::ElixirMix {
+        lockfile: "mix.lock".into(),
+        elixir: None,
+        tool_versions: None,
+        release: None,
+        assets: None,
+    };
+    for e in [
+        backend.plan(&elixir, bundle.path(), space).unwrap_err(),
+        backend
+            .plan_on_image(&elixir, bundle.path(), space, &[], "b", &image)
+            .unwrap_err(),
+        backend
+            .plan_with_steps(&elixir, bundle.path(), space, &[], "b")
+            .unwrap_err(),
+        backend.refused_on_image(&elixir, &[]).unwrap_err(),
+    ] {
+        assert!(e.message.contains("Elixir content"), "{e}");
+        said(e);
+    }
     // An uploaded program is refused in the same ways (RS6).
     let uploaded = EnvironmentPlan::PrebuiltBinary {
         path: "dist/hello".into(),

@@ -409,6 +409,12 @@ impl DeployConfig {
                     .iter()
                     .map(|i| i.version.clone())
                     .collect(),
+                elixir_versions: config
+                    .interpreters
+                    .elixir
+                    .iter()
+                    .map(|i| i.version.clone())
+                    .collect(),
             },
             timeouts,
             retention: RetentionPeriods {

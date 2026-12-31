@@ -84,6 +84,10 @@ pub struct Platform {
     /// configuration's order: `ctx.platform.rust`.
     #[serde(default)]
     pub rust_versions: Vec<String>,
+    /// The `version` texts of the listed Elixir toolchains, in the
+    /// configuration's order: `ctx.platform.elixir`.
+    #[serde(default)]
+    pub elixir_versions: Vec<String>,
 }
 
 /// A content type that fits a bundle.
@@ -135,7 +139,7 @@ fn tools_listed(subject: &str, plan: &VersionPlan, platform: &Platform) -> Resul
 /// What `convert.rs` holds a plan made in this process to about its
 /// program, asked again of a plan that another process made: only the Hub
 /// says that an uploaded program was checked, its path is a plain one of the
-/// bundle, and neither it nor a Rust build takes steps. Whether the bundle
+/// bundle, and neither it nor a build of the Hub's own takes steps. Whether the bundle
 /// has the file is seen when the Hub opens it.
 fn program_as_declared(subject: &str, plan: &VersionPlan) -> Result<()> {
     let refused = |why: String| {
