@@ -1294,8 +1294,10 @@ openseat-hub containers setup --print --config /etc/openseat/hub.toml > podman-s
 
 ### `openseat-hub detect-interpreters`
 
-Find installed Python and R and print them as `[[interpreters.*]]` entries
-for the configuration. Without `--image` it reads no configuration
+Find installed Python, R, Rust and Elixir and print them as
+`[[interpreters.*]]` entries for the configuration. Elixir is looked for in
+`/usr`, `/usr/local` and up to two levels below `/opt`, with an Erlang and a
+`MIX_HOME` from the same places; one that lacks a part is said in a comment. Without `--image` it reads no configuration
 (`--config` is not used).
 
 `openseat-hub detect-interpreters --image <NAME> [--config <FILE>]`

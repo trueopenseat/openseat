@@ -7,8 +7,10 @@ use crate::state::{established_text, has_protection, warnings};
 use crate::{config, listener, startup};
 use openseat_exec::Capabilities;
 use openseat_exec::backend::{Established, REUSED_FOR_RUNS};
-use openseat_exec::env::{elf, toolchain};
-use openseat_types::config::{BackendConfig, HubConfig, Interpreter, Protection};
+use openseat_exec::env::{elf, elixir_toolchain, toolchain};
+use openseat_types::config::{
+    BackendConfig, ElixirInterpreter, ElixirTool, HubConfig, Interpreter, Protection,
+};
 use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome};
 use openseat_types::paths::Layout;
 use std::fmt::Write;
@@ -657,6 +659,140 @@ async fn check_rust(out: &mut String, list: &[Interpreter], problems: &mut u32) 
         None => {
             let _ = writeln!(out, "  C library: not glibc, or not found");
         }
+    }
+}
+
+/// The Elixir toolchains of `[[interpreters.elixir]]`: what each part is, and
+/// whether they compile a small project of the Hub's own; and the C compiler
+/// that packages with C code need. Prints nothing when none is listed.
+async fn check_elixir(out: &mut String, list: &[ElixirInterpreter], problems: &mut u32) {
+    if list.is_empty() {
+        return;
+    }
+    for entry in list {
+        let listed = &entry.version;
+        let asked = entry.clone();
+        let examined = tokio::task::spawn_blocking(move || {
+            let found = elixir_toolchain::probe(&asked)?;
+            let compiled =
+                Scratch::new().and_then(|dir| elixir_toolchain::compile_sample(&found, &dir.0));
+            Ok::<_, String>((found, compiled))
+        })
+        .await
+        .unwrap_or_else(|_| Err("the check did not finish".to_owned()));
+        let (found, compiled) = match examined {
+            Ok(examined) => examined,
+            Err(why) => {
+                *problems += 1;
+                let _ = writeln!(
+                    out,
+                    "  elixir {listed}: NOT USABLE: {why}. The entry is in [[interpreters.elixir]]"
+                );
+                continue;
+            }
+        };
+        let mix_home = found.mix_home.display();
+        let digest: String = found.rebar.chars().take(12).collect();
+        for line in [
+            format!("{} at {}", found.release, found.elixir_dir.display()),
+            format!("Erlang/OTP {} at {}", found.otp, found.erlang_dir.display()),
+            format!("Hex {} in {mix_home}", found.hex),
+            format!("Rebar, sha256 {digest}, in {mix_home}"),
+        ] {
+            let _ = writeln!(out, "  elixir {listed}: {line}");
+        }
+        if found.release != *listed && !found.release.starts_with(&format!("{listed}.")) {
+            *problems += 1;
+            let _ = writeln!(
+                out,
+                "  elixir {listed}: elixir reports {}, which is not this version; correct \
+                 `version` or `path` in [[interpreters.elixir]]",
+                found.release
+            );
+        }
+        match compiled {
+            Ok(()) => {
+                let _ = writeln!(out, "  elixir {listed}: compiles a small project offline");
+            }
+            Err(why) => {
+                *problems += 1;
+                let _ = writeln!(
+                    out,
+                    "  elixir {listed}: DOES NOT COMPILE a small project: {why}"
+                );
+            }
+        }
+    }
+    match toolchain::find_linker() {
+        Some(compiler) => {
+            let _ = writeln!(out, "  C compiler: {}", compiler.display());
+        }
+        None => {
+            *problems += 1;
+            let _ = writeln!(
+                out,
+                "  C compiler: NOT FOUND: Elixir packages with C code are compiled with cc; \
+                 install the distribution's C compiler"
+            );
+        }
+    }
+}
+
+/// The asset tools of `[[elixir.tools]]`. A project looks for a tool of an
+/// exact version, so the listed one must be what the program says.
+async fn check_elixir_tools(out: &mut String, list: &[ElixirTool], problems: &mut u32) {
+    for tool in list {
+        let asked = tool.clone();
+        let said = tokio::task::spawn_blocking(move || elixir_toolchain::tool_version(&asked))
+            .await
+            .unwrap_or_else(|_| Err("the check did not finish".to_owned()));
+        let (name, version, path) = (tool.name, &tool.version, tool.path.display());
+        let _ = match said {
+            Ok(said) if said == *version => {
+                writeln!(out, "  {name} {version}: found at {path}")
+            }
+            Ok(said) => {
+                *problems += 1;
+                writeln!(
+                    out,
+                    "  {name} {version}: PROBLEM: {path} reports {said}; correct `version` or \
+                     `path` in [[elixir.tools]]"
+                )
+            }
+            Err(why) => {
+                *problems += 1;
+                writeln!(
+                    out,
+                    "  {name} {version}: NOT FOUND: {why}; `path` in [[elixir.tools]] is the \
+                     program itself"
+                )
+            }
+        };
+    }
+}
+
+/// A new directory of this process alone, removed when it is dropped.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new() -> Result<Self, String> {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!(
+            "openseat-check-{}",
+            openseat_types::id::BuildId::new()
+        ));
+        // It fails where the name exists, so it is never another's.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("cannot make {}: {}", dir.display(), e.kind()))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -2854,6 +2990,7 @@ async fn report_and_identity(
     .await;
     check_interpreters(&mut out, "r", &config.interpreters.r, &mut problems).await;
     check_rust(&mut out, &config.interpreters.rust, &mut problems).await;
+    check_elixir(&mut out, &config.interpreters.elixir, &mut problems).await;
     let _ = writeln!(out, "tools:");
     match tool_version(&config.tools.uv).await {
         Some(version) => {
@@ -2880,6 +3017,7 @@ async fn report_and_identity(
     }
 
     check_tools(&mut out, config, &mut problems).await;
+    check_elixir_tools(&mut out, &config.elixir.tools, &mut problems).await;
 
     if !config.interpreters.r.is_empty() {
         let _ = writeln!(out, "R packages:");
@@ -4251,7 +4389,10 @@ mod tests {
         assert!(!plain.contains("C compiler"), "{plain}");
         // The python that does not run is a problem of every report here.
         let problems = |text: &str| -> u32 {
-            let line = text.lines().rfind(|l| l.starts_with("result:")).unwrap_or("");
+            let line = text
+                .lines()
+                .rfind(|l| l.starts_with("result:"))
+                .unwrap_or("");
             line.split_whitespace()
                 .find_map(|w| w.parse().ok())
                 .unwrap_or(0)

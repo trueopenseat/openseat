@@ -483,6 +483,9 @@ pub fn build_settings(config: &HubConfig) -> BuildSettings {
         python: interpreters(&config.interpreters.python),
         r: interpreters(&config.interpreters.r),
         rust: interpreters(&config.interpreters.rust),
+        elixir: config.interpreters.elixir.clone(),
+        elixir_tools: config.elixir.tools.clone(),
+        hex_repository: config.repositories.hex.clone(),
         cargo_repository: config.repositories.cargo.clone(),
         cargo_registries: config
             .repositories
@@ -506,6 +509,16 @@ pub fn build_settings(config: &HubConfig) -> BuildSettings {
                 cpu: rust.cpu,
                 memory: rust.memory.as_bytes(),
                 disk: rust.disk.as_bytes(),
+            }
+        },
+        max_elixir_concurrent: config.builds.elixir.concurrent as usize,
+        elixir_limits: {
+            let elixir = &config.builds.elixir;
+            openseat_exec::env::ElixirLimits {
+                timeout: elixir.timeout.as_std(),
+                cpu: elixir.cpu,
+                memory: elixir.memory.as_bytes(),
+                disk: elixir.disk.as_bytes(),
             }
         },
         backend: backend.to_owned(),

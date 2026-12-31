@@ -8021,6 +8021,24 @@ path = "/usr/bin/python3.12"
         );
     }
 
+    /// The commented tables of the example can be used as they stand, and
+    /// show the defaults.
+    #[test]
+    fn the_example_shows_the_elixir_tables() {
+        let from = EXAMPLE.find("#   [[interpreters.elixir]]").unwrap();
+        let tables: String = EXAMPLE[from..]
+            .lines()
+            .take_while(|line| line.starts_with('#'))
+            .map(|line| line.trim_start_matches(['#', ' ']).to_owned() + "\n")
+            .collect();
+        let config = HubConfig::parse(&format!("{MINIMAL}\n{tables}")).unwrap();
+        assert_eq!(config.interpreters.elixir.len(), 1);
+        assert_eq!(config.elixir.tools.len(), 1);
+        assert_eq!(config.elixir.migrate_timeout, Duration::from_mins(10));
+        assert!(config.builds.elixir.is_default());
+        assert!(EXAMPLE.contains(&format!("#   hex = \"{DEFAULT_HEX_REPOSITORY}\"")));
+    }
+
     #[test]
     fn elixir_limits_have_their_own_defaults() {
         let gib = ByteSize::from_gib;

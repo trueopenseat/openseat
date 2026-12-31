@@ -359,7 +359,7 @@ fn deadlines_of(config: &HubConfig) -> String {
 /// installation behaves, without the node's own settings and without the
 /// values that have an item of their own. Reported, not enforced.
 fn rest_of_configuration(config: &HubConfig) -> String {
-    let parts = vec![
+    let mut parts = vec![
         part("access", &config.access, &[]),
         part("auth", &config.auth, &[]),
         part("builds", &config.builds, &[]),
@@ -416,6 +416,11 @@ fn rest_of_configuration(config: &HubConfig) -> String {
             ],
         ),
     ];
+    // Only when it is set, so that an upgraded node with the defaults is
+    // like the older ones.
+    if !config.elixir.is_default() {
+        parts.push(part("elixir", &config.elixir, &[]));
+    }
     serde_json::to_string(&parts).unwrap_or_default()
 }
 

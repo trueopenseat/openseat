@@ -1076,7 +1076,9 @@ HTTP none. Fault: operator.
 No interpreter in `hub.toml` fits the version the project asks for, through
 the type setting `python` or the lockfile's `requires-python`. The operator
 adds an `[[interpreters.python]]` entry; `openseat-hub detect-interpreters`
-lists what is installed. Or the publisher widens the version the project
+lists what is installed. For Elixir the version comes from the type setting
+`elixir` or from `.tool-versions`, and the entry is an
+`[[interpreters.elixir]]` one. Or the publisher widens the version the project
 accepts.
 
 ### `restore.repository_denied`
