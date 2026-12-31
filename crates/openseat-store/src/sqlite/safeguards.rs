@@ -15,6 +15,8 @@ use crate::repo::StoreResult;
 pub struct SafeguardFacts {
     pub integrations: u64,
     pub connections: u64,
+    /// The secrets that people set, without the values the Hub made for
+    /// spaces.
     pub secrets: u64,
     /// The spaces that hold secrets, by name, with the backend each is on
     /// (`None`: none yet, or a database from before stage 4).

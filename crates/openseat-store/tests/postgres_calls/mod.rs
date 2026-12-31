@@ -2,7 +2,9 @@
 //! made first with recording off: the kinds table test (C37) records the
 //! first statement each sends.
 
-use openseat_store::conformance::{self as fx, backends, hooks, integrations, mail, notify, runs};
+use openseat_store::conformance::{
+    self as fx, backends, generated::generated, hooks, integrations, mail, notify, runs,
+};
 use openseat_store::model::{
     AccessRule, Approved, BackendsAtStart, ChangeKind, DeploymentSource, EndWrites, Firing,
     ForeignBundle, HookRotation, MailCount, NodeId, NotifyCaps, NotifySealed, NotifyWait,
@@ -11,9 +13,9 @@ use openseat_store::model::{
 };
 use openseat_store::postgres::PgStore;
 use openseat_store::repo::{
-    AccessRepo, AddressRepo, BackendRepo, DeploymentRepo, ForeignBundleRepo, HookRepo, ImageRepo,
-    IntegrationRepo, MailRepo, NotifyRepo, RebuildRepo, RemainsRepo, RunRepo, ScheduleRepo,
-    SpaceRepo, VariantRepo,
+    AccessRepo, AddressRepo, BackendRepo, DeploymentRepo, ForeignBundleRepo, GeneratedRepo,
+    HookRepo, ImageRepo, IntegrationRepo, MailRepo, NotifyRepo, RebuildRepo, RemainsRepo, RunRepo,
+    ScheduleRepo, SpaceRepo, VariantRepo,
 };
 use openseat_types::ErrorCode;
 use openseat_types::api::backends::BackendState;
@@ -581,6 +583,18 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
                 ),
             }
         }
+        "insert_generated_value_if_absent" => assert!(
+            store
+                .insert_generated_value_if_absent(&generated(sp.id, "MADE", b"sealed"))
+                .await
+                .unwrap()
+        ),
+        "reseal_generated_value" => ignore(
+            store
+                .reseal_generated_value(sp.id, "MADE", "k1", "k2", &[1])
+                .await
+                .unwrap(),
+        ),
         "reseal_secret" => ignore(
             store
                 .reseal_secret(sp.id, "TOKEN", "k1", "k2", &[1])

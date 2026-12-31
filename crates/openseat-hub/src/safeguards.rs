@@ -214,6 +214,9 @@ fn capitalized(text: &str) -> String {
 pub struct Stored {
     pub integrations: usize,
     pub connections: usize,
+    /// The secrets that people set. The values the Hub made for spaces are
+    /// not counted: a Hub on an unprotected backend may make one, and must
+    /// start again afterwards.
     pub secrets: usize,
     /// The names of the spaces that hold the secrets.
     pub secret_spaces: Vec<String>,

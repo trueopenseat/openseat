@@ -946,6 +946,11 @@ pub async fn the_facts_of_the_safeguards(store: &crate::HubStore) -> crate::sqli
         .change_secret(api.id, &set("TOKEN"), T0 + 3)
         .await
         .unwrap();
+    // A value the Hub made is no secret that somebody gave it: a space that
+    // holds nothing else is not counted, or a Hub on an unprotected backend
+    // would not start again after it made one.
+    let made = super::generated::generated(bare.id, "SECRET_KEY_BASE", b"sealed");
+    assert!(store.insert_generated_value_if_absent(&made).await.unwrap());
 
     store
         .sync_backends(&configured(&[("default", "systemd"), ("gpu", "test")]), T0)
