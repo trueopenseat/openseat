@@ -2428,6 +2428,14 @@ fn the_helper_refuses_a_toolchain_it_does_not_list() {
         change(&|e| e.erlang_dir = other.erlang_dir.clone());
         change(&|e| e.mix_home = other.mix_home.clone());
     }
+    // A directory whose program is a listed one under a second name.
+    std::fs::remove_file(&unlisted.path).unwrap();
+    std::fs::hard_link(&one.path, &unlisted.path).unwrap();
+    let hard = change_elixir(start(&unlisted), |e| {
+        e.erlang_dir = one.erlang.canonicalize().unwrap();
+        e.mix_home = one.mix_home.canonicalize().unwrap();
+    });
+    world.refused(hard, Refused, word);
     // By another program of the listed directory, and by a name that is
     // refused before the disk is looked at.
     let mut program = start(&one);
