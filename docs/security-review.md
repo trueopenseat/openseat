@@ -1838,7 +1838,20 @@ build script left.
     units under systemd 255 booted in namespaces, with Elixir 1.18 and Erlang
     27 and a project with nine packages. CPU, memory and process limits are
     not enforced there, and the packaged unit file of the helper was not used.
-*   No host test starts these units yet.
+
+### Tested through the Hub
+
+`host_elixir.rs` of `openseat-exec` builds through the real helper. A hostile
+project tries, in three commands of the compile, listeners of the host on TCP
+and on Unix sockets, the helper's socket, the place of the build's proxy, an
+address outside, and files of the Hub, of another space and of another build.
+The test reaches each itself (but the address outside and the ended proxy),
+the project reaches none, and it does reach a listener of its own.
+
+The status of the compile unit names the command that failed. The project's
+code can end the unit with another command's status, for example by leaving the
+wrong files for the last one: this chooses the words of a message and nothing
+else. A status that is no command's gives a message that blames none.
 
 ## An Elixir build on the `process` backend (2026-12-31)
 

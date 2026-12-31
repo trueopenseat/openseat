@@ -364,8 +364,8 @@ A Rust web program, built by Cargo from `Cargo.lock`.
 ## `elixir`
 
 A web application made with Phoenix, Phoenix LiveView or Plug, built by Mix
-from `mix.lock` into a release. This release plans the type and does not
-build it yet: a deployment ends with `plan.tool_unavailable`.
+from `mix.lock` into a release. It is built on a `systemd` or `process`
+backend; on another one a deployment ends with `plan.tool_unavailable`.
 
 *   **Detects:** `mix.exs` and `mix.lock` at the top of the bundle, where
     `mix.lock` has an entry `phoenix`, `bandit` or `plug_cowboy`. The

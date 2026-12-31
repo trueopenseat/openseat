@@ -14,29 +14,30 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 - A build that is cancelled, or stopped by the deployment's time limit, no
   longer leaves its scratch directory until the Hub starts again. This is so
   for every kind of environment.
-- On a `process` backend the Hub builds an environment of `elixir_mix(...)`:
-  it fetches the packages that `mix.lock` names, then compiles them, the
-  project and its assets without a proxy, and keeps the release that
+- On a `systemd` or `process` backend the Hub builds an environment of
+  `elixir_mix(...)`: it fetches the packages that `mix.lock` names, then
+  compiles them, the project and its assets, and keeps the release that
   `mix release` makes. The limits are those of `[builds.elixir]`. A step that
-  fails says what to change, for example an asset tool that is not listed. On
-  a `systemd` backend such a deployment still ends with
-  `plan.tool_unavailable`.
+  fails says what to change, for example an asset tool that is not listed.
+- On a `systemd` backend the project's code runs in a unit without a network,
+  as a user of the build's own. `openseat-helper` must be of this release: with
+  an older one a deployment of Elixir ends in its plan with
+  `plan.tool_unavailable`, and the message names the helper. Upgrade it
+  together with the Hub.
 - The package and the image hold a new program,
   `/usr/lib/openseat/openseat-mix`. It fetches the packages of an Elixir
   build, checks them against `mix.lock` and unpacks them, in the first of the
-  build's two steps. No built-in content type uses it yet.
+  build's two steps.
 - `openseat-helper` can run the two steps of an Elixir build, each in a unit
   of its own: fetching without Elixir, and compiling without a way to the
   network. It accepts only a toolchain that `[[interpreters.elixir]]` lists
   and applies the limits of `[builds.elixir]`. The helper's protocol is now
-  version 10; requests for everything else are written as before. The Hub
-  does not ask for an Elixir build yet.
+  version 10; requests for everything else are written as before.
 - The built-in content type `elixir`, for Phoenix, Phoenix LiveView and Plug.
   `openseat init` offers it for a project whose `mix.lock` names `phoenix`,
-  `bandit` or `plug_cowboy`. It is planned and not built yet: a deployment
-  ends with `plan.tool_unavailable`. A slot is a session, and a space has one
-  instance unless it sets `max_instances`. `[runtime] migrate` is refused for
-  now. See [docs/content-types.md](./docs/content-types.md#elixir).
+  `bandit` or `plug_cowboy`. It is built on a `systemd` or `process` backend.
+  A slot is a session, and a space has one instance unless it sets
+  `max_instances`. `[runtime] migrate` is refused for now. See [docs/content-types.md](./docs/content-types.md#elixir).
 - An instance of a release gets `RELEASE_TMP`, a private directory that is
   gone with the instance.
 - A content type of the operator can let a text setting be empty, with
