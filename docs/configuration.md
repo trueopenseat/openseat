@@ -512,8 +512,16 @@ an `[[interpreters.elixir]]` entry is listed or a key of this table is set.
 | `allowed_hosts` | list of host names | `["pypi.org", "files.pythonhosted.org"]` | The hosts a build may reach. A lockfile that names another host fails with `restore.repository_denied`. A repository may answer with a redirect to a second host, which must be listed too: Posit Package Manager (`packagemanager.posit.co`) redirects some downloads to `rspm-sync.rstudio.com`. |
 | `r` | URL | unset | The R package repository. No default: without it an R build fails with `restore.repository_denied`. An `https` URL on port 443 whose host is in `allowed_hosts`. A lockfile's own repositories are not used. |
 | `r_platform` | text | `"noble"` | The platform part of a binary repository path. One path segment. It is given to renv, which uses it only for a Posit Package Manager repository. |
-| `cargo` | text | `"sparse+https://index.crates.io/"` | The Cargo registry of a Rust build: `sparse+https://` or `registry+https://`, a host name and an optional port, with no user name or password (a `sparse+` URL ends in `/`). For a Rust build that uses crates.io, its host `index.crates.io` and `static.crates.io` must be in `allowed_hosts`. |
-| `hex` | text | `"https://repo.hex.pm"` | The Hex repository of an Elixir build: `https://`, a host name, and an optional port and path, with no user name or password and no `/` at the end. For an Elixir build its host must be in `allowed_hosts`, and `github.com` too for a standard Phoenix project, which has packages from there. |
+| `cargo` | text | `"sparse+https://index.crates.io/"` | The Cargo registry of a Rust build: `sparse+https://` or `registry+https://`, a host name and an optional port, with no user name or password (a `sparse+` URL ends in `/`). For a Rust build that uses crates.io, its host `index.crates.io` and `static.crates.io` must be in `allowed_hosts`. A port other than 443: see below. |
+| `hex` | text | `"https://repo.hex.pm"` | The Hex repository of an Elixir build: `https://`, a host name, and an optional port and path, with no user name or password and no `/` at the end. For an Elixir build its host must be in `allowed_hosts`, and `github.com` too for a standard Phoenix project, which has packages from there. A port other than 443: see below. |
+
+A build reaches port 443 only. `cargo`, `hex` and the `index` of a private
+registry may name another port, and the Hub starts with it, but a project
+that would fetch from there fails with `restore.repository_denied` before
+its build. Serve the repository on port 443, for example behind a reverse
+proxy. A Rust project with vendored packages fetches nothing and builds.
+`openseat-hub check` names each such key, once an interpreter that would use
+it is listed.
 
 With the `process` backend a build is asked to use the Hub's build proxy, but
 nothing forces it to: the build uses the host's network.
@@ -531,7 +539,7 @@ A private Cargo registry, besides `cargo`. One entry for each registry.
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `name` | text | none, required | The name Cargo uses for it: 1 to 64 letters, digits, `_` or `-`, not starting with `-`. Not `crates-io`. Listed once. It must be the same name the project's `Cargo.toml` gives the registry (`registry = "<name>"`): the Hub writes the registry's name from this entry, and a project that uses another name for the same index is not given the token, and Cargo fails with "registry index was not found in any configuration". |
-| `index` | text | none, required | `sparse+https://` or `registry+https://`, with a host name and an optional port, and no user name or password (a `sparse+` URL ends in `/`). Listed once, and not the same as `cargo`. |
+| `index` | text | none, required | `sparse+https://` or `registry+https://`, with a host name and an optional port, and no user name or password (a `sparse+` URL ends in `/`). Listed once, and not the same as `cargo`. A port other than 443: see `[repositories]`. |
 | `token_file` | path | unset | The file that holds the registry's token. A plain absolute path. Leave it out for a registry that needs no token. Only a `sparse+` index can have one, and at most 16 entries may. |
 
 ```toml

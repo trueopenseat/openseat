@@ -6,7 +6,7 @@
 //! part that is used later, as a file name, an address or an argument of
 //! `git`, is checked here first.
 
-use super::lock_hosts::host_of;
+use super::lock_hosts::{host_of, port_problem};
 use openseat_types::config::https_url_host;
 use openseat_types::error::{Error, ErrorCode, Result};
 use serde::Serialize;
@@ -428,8 +428,14 @@ impl MixLock {
     /// The hosts the fetch phase needs, sorted, each once. A host that is
     /// not in `allowed_hosts` is refused; the message names all of them, as
     /// far as [`MAX_MESSAGE`] allows.
-    /// `hex_repository` is `repositories.hex`.
-    pub fn check(&self, hex_repository: &str, allowed_hosts: &[String]) -> Result<Vec<String>> {
+    /// `hex_repository` is `repositories.hex`, and `ports` are those the
+    /// build's proxy serves.
+    pub fn check(
+        &self,
+        hex_repository: &str,
+        allowed_hosts: &[String],
+        ports: &[u16],
+    ) -> Result<Vec<String>> {
         let mut hosts = BTreeSet::new();
         if !self.hex.is_empty() {
             // Read as the configuration reads the other repositories.
@@ -439,6 +445,9 @@ impl MixLock {
                     "`repositories.hex` is not an `https://` address with a host. The operator corrects it in `hub.toml`",
                 )
             })?);
+            if let Some(why) = port_problem(&[("repositories.hex", hex_repository)], ports) {
+                return Err(Error::new(ErrorCode::RestoreRepositoryDenied, why));
+            }
         }
         for package in &self.git {
             hosts.insert(git_host(&package.url).map_err(|why| {

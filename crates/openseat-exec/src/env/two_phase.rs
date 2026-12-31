@@ -398,20 +398,24 @@ pub(super) fn denied(report: &ProxyReport) -> Option<Error> {
     if report.denied.is_empty() {
         return None;
     }
-    let each = report
-        .denied
-        .iter()
-        .map(|h| format!("`{h}`"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let (ports, hosts): (Vec<&String>, Vec<&String>) =
+        report.denied.iter().partition(|h| super::names_a_port(h));
+    let mut said = Vec::new();
+    for (names, advice) in [
+        (hosts, "; add it to `repositories.allowed_hosts`".to_owned()),
+        (ports, format!(": {}", super::ONLY_PORT_443)),
+    ] {
+        if !names.is_empty() {
+            let each: Vec<String> = names.iter().map(|h| format!("`{h}`")).collect();
+            said.push(format!(
+                "the build was refused a connection to {} during the fetch{advice}",
+                each.join(", ")
+            ));
+        }
+    }
     Some(
-        Error::new(
-            ErrorCode::RestoreRepositoryDenied,
-            format!(
-                "the build was refused a connection to {each} during the fetch; add it to `repositories.allowed_hosts`"
-            ),
-        )
-        .with_detail(serde_json::json!({ "denied_hosts": report.denied })),
+        Error::new(ErrorCode::RestoreRepositoryDenied, said.join(". Also, "))
+            .with_detail(serde_json::json!({ "denied_hosts": report.denied })),
     )
 }
 

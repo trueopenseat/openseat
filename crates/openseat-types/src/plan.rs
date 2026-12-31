@@ -135,6 +135,17 @@ pub const RUST_LOCKFILE: &str = "Cargo.lock";
 /// The lockfile of an `elixir_mix` environment, at the root of the bundle.
 pub const MIX_LOCKFILE: &str = "mix.lock";
 
+/// What a Phoenix project adds at the end of `config/runtime.exs` to listen
+/// on the socket the Hub names (EL-12). `:hello` and `HelloWeb.Endpoint` are
+/// examples: a project has names of its own.
+pub const ELIXIR_SOCKET_LINES: &str = "\
+if socket = System.get_env(\"OPENSEAT_SOCKET\") do
+  config :hello, HelloWeb.Endpoint,
+    http: [ip: {:local, socket}, port: 0],
+    server: true
+end
+";
+
 /// Where an instance listens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

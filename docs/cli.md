@@ -125,6 +125,16 @@ If the directory has a `requirements.txt` and no `uv.lock` or `pylock.toml`,
 `init` offers to run uv to write `pylock.toml`. Without uv on the machine it
 prints the command to run.
 
+For the type `elixir` it also prints the lines that let the application listen
+on the socket the Hub names, with the names of the project's application and
+endpoint if `config/config.exs` shows them. It prints nothing when
+`config/runtime.exs` names `"OPENSEAT_SOCKET"` already. In an older project
+without that file, `config/releases.exs` takes its place. `init` does not
+change these files: add the lines yourself. With `--json` the lines are in the
+field `socket_lines`, and what is said of them, such as which names are
+examples, in `socket_note`. See
+[content-types.md](./content-types.md#elixir).
+
 ### `openseat deploy`
 
 Bundle the project, upload it, deploy it, and follow the deployment to its
@@ -162,6 +172,8 @@ The bundle holds the files of the directory, except:
 *   the directories `.git`, `.venv`, `__pycache__` and `.Rproj.user`, and
     any Python virtual environment;
 *   `renv/library` and `renv/staging`;
+*   for the type `elixir`, `deps/`, `_build/` and `.elixir_ls/` at the top and
+    `erl_crash.dump` in any directory, whatever `.openseatignore` says;
 *   files larger than 100 MiB.
 
 ### `openseat run`

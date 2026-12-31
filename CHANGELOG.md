@@ -29,6 +29,17 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Elixir builds
 
+- `openseat init` prints the lines an Elixir project needs to listen on the
+  socket the Hub names, with the project's own names, and changes none of its
+  files. A deployment whose Elixir instance is not ready in time shows the
+  lines in its message. See
+  [docs/content-types.md](./docs/content-types.md#elixir).
+- `openseat deploy` leaves `deps/`, `_build/` and `.elixir_ls/` at the top, and
+  `erl_crash.dump` in any directory, out of the bundle of a space of the type
+  `elixir`. For other types they are sent as before.
+- The message of an error that the CLI prints may now have several lines, at
+  most 20. The first line begins with `error: ` and the code as before. A
+  script should use `--json`, which gives the whole message.
 - A build that is cancelled, or stopped by the deployment's time limit, no
   longer leaves its scratch directory until the Hub starts again. This is so
   for every kind of environment.
@@ -70,6 +81,22 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   the deployment's plan had succeeded. It is now refused in the plan, as
   [docs/troubleshooting.md](./docs/troubleshooting.md#plantool_unavailable)
   says.
+
+### Package repositories on another port than 443
+
+- A build reaches port 443 only, but `repositories.cargo`, `repositories.hex`
+  and the `index` of a `[[repositories.cargo_registries]]` entry may name
+  another port. A project that would fetch from such an address is now refused
+  before its build, with a message that names the key and says what to do:
+  serve the repository on port 443, for example behind a reverse proxy, or
+  vendor the packages of a Rust project. Such a build failed before too, later.
+  The Hub still starts with such an address, and a vendored Rust project
+  still builds.
+- `openseat-hub check` names each such key as a problem, once a Rust or an
+  Elixir toolchain is listed.
+- Fixed: when a build was refused a connection to another port, the message
+  asked the operator to add `<host>:<port>` to `repositories.allowed_hosts`,
+  which takes no port. It now says what helps.
 
 ### Published outputs on an installed Hub
 
