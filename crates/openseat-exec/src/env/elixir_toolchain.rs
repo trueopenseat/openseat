@@ -364,8 +364,10 @@ pub fn tool_version(tool: &ElixirTool) -> std::result::Result<String, String> {
 const QUESTION: &str = "IO.puts([\"rebar=\", Mix.Rebar.local_rebar_path(:rebar3)]); \
      IO.puts([\"hex=\", if(Code.ensure_loaded?(Hex), do: apply(Hex, :version, []), else: \"none\")])";
 
+/// Mix shows a project only the applications of Erlang's that it names.
 const SAMPLE_PROJECT: &str = "defmodule Sample.MixProject do\n  use Mix.Project\n  \
-     def project, do: [app: :sample, version: \"0.1.0\"]\nend\n";
+     def project, do: [app: :sample, version: \"0.1.0\"]\n  \
+     def application, do: [extra_applications: [:public_key]]\nend\n";
 
 /// It reads a header of Erlang's, as common packages do: a distribution has
 /// the headers in a package of their own.
