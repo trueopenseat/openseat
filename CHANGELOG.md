@@ -303,6 +303,12 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Fixes
 
+- A Rust build gets the time that `builds.rust.timeout` says, an hour by
+  default. The restore step of a deployment ended after `builds.timeout` and
+  five minutes, 35 minutes by default, and with it any longer Rust build. The
+  step now waits for the longer of the two on a Hub that lists a Rust
+  toolchain or sets a key of `[builds.rust]`, and its message names the key
+  that limits the kind of build.
 - A Hub on PostgreSQL starts again on a database whose schema is between 21
   and 32. It joins such a database before it migrates it, and its join read
   what later migrations add (`nodes.drained_at`, and below 24 the tables of
@@ -358,6 +364,13 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Changes
 
+- The configuration lists Elixir toolchains (`[[interpreters.elixir]]`), the
+  tools that build a project's assets (`[[elixir.tools]]`), the Hex repository
+  (`repositories.hex`), the limits of a build (`[builds.elixir]`) and
+  `elixir.migrate_timeout`. `openseat-hub check` examines what is listed, and
+  `openseat-hub detect-interpreters` finds Elixir in `/usr` and `/opt`. Nothing
+  is built with them yet. In a cluster, upgrade every node before you set one:
+  an older Hub or helper refuses a file with a key it does not know.
 - Galaxies: a group of spaces that belongs to a team, with members and
   roles of its own ([docs/galaxies.md](docs/galaxies.md)). An administrator
   makes one with `openseat galaxy create`. `openseat deploy --galaxy` makes

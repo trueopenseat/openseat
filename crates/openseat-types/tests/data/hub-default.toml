@@ -1,0 +1,130 @@
+[server]
+hub_host = ""
+listen = "0.0.0.0:443"
+trusted_proxies = []
+forwarded_host = true
+data_dir = "/var/lib/openseat"
+keys_dir = "/etc/openseat/keys"
+allow_insecure_cookies = false
+
+[content]
+mode = "subdomain"
+allow_insecure_same_origin = false
+custom_domains = "off"
+tls_terminated_upstream = false
+reserved_labels = ["www", "mail", "login", "auth", "sso", "api", "admin", "hub"]
+
+[isolation]
+uid_range = [61184, 65519]
+require = ["fs_isolation", "distinct_identity", "resource_limits", "peer_isolation", "network_policy", "survives_hub_restart"]
+
+[limits]
+max_instances = 20
+slots_per_instance = 200
+cpu = 8.0
+memory = "16GiB"
+pids = 512
+allow_launch_override = true
+host_instances = 200
+bundle_size = "1GiB"
+bundle_files = 50000
+uploads_per_user = 2
+concurrent_uploads = 32
+upload_time = "2h"
+upload_min_per_minute = "64KiB"
+concurrent_runs = 4
+runs_per_space = 2
+run_queue = 10
+run_timeout = "6h"
+schedule_firings_per_day = 288
+output_size = "1GiB"
+output_files = 50000
+aliases_per_space = 5
+domains_per_space = 3
+source_download = "1GiB"
+source_download_time = "10m"
+hub_socket_connections = 4096
+mail_per_space_per_hour = 200
+mail_per_hour = 2000
+
+[defaults.resources]
+cpu = 1.0
+memory = "2GiB"
+pids = 256
+network = "allow"
+
+[defaults.env]
+
+[builds]
+concurrent = 2
+cpu = 4.0
+memory = "8GiB"
+timeout = "30m"
+
+[repositories]
+allowed_hosts = ["pypi.org", "files.pythonhosted.org"]
+r_platform = "noble"
+
+[interpreters]
+python = []
+r = []
+
+[tools]
+uv = "/usr/lib/openseat/uv"
+renv_version = "1.1.5"
+
+[access]
+cache_ttl = "30s"
+max_stale = "5m"
+
+[dispatch]
+crash_threshold = 3
+crash_window = "5m"
+
+[content_types]
+eval_timeout = "2s"
+eval_memory = "64MiB"
+max_file = "1MiB"
+dir = "/etc/openseat/content-types"
+check_without_limits = false
+
+[retention]
+env_unused = "30d"
+logs = "14d"
+events = "90d"
+
+[telemetry]
+
+[auth]
+local = "all"
+session_max = "7d"
+providers = []
+token_max_lifetime = "365d"
+
+[integrations]
+allow_private_hosts = []
+
+[integrations.download_hosts]
+github = ["codeload.github.com"]
+gitlab = []
+
+[email]
+encryption = "starttls"
+allowed_domains = []
+verified_addresses_only = false
+
+[sources]
+follow = true
+poll_interval = "5m"
+follow_max_idle = "90d"
+
+[extensions.connect]
+enabled = false
+
+[[backends]]
+name = "default"
+kind = "systemd"
+default = true
+
+[safeguards]
+allow_unprotected = false
