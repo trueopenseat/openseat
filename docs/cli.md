@@ -1111,6 +1111,18 @@ be used, and the names custom domains are served for), each interpreter and uv a
 protections with how it is established. It ends with a result line. The exit
 status is 0 when the Hub would serve deployments, and 1 otherwise.
 
+For each `[[interpreters.elixir]]` entry it runs `elixir --version` and
+prints the versions and places of Elixir, Erlang/OTP, Hex and Rebar; a
+release that is not the listed one is a problem. It then asks that Elixir's
+Mix which Hex and Rebar it finds, and compiles a small project of the Hub's
+own, offline, in a new directory `openseat-check-<id>` of the temporary
+directory (`TMPDIR`, else `/tmp`). Each of these commands may take 60 seconds.
+A toolchain that fails is printed as `NOT USABLE` or `DOES NOT WORK` with the
+reason, and is a problem, as is a missing C compiler. For each
+`[[elixir.tools]]` entry it runs the program and compares the version it
+reports. The directory is removed at the end; `check` stopped with Ctrl-C can
+leave it behind, and it may then be deleted.
+
 Under `node:` it prints the node's name, the directory of the lock
 `member.lock` (the runtime directory, or what `node.runtime_dir` names),
 and which process last took the lock. Such a directory outside the data
@@ -1297,8 +1309,10 @@ openseat-hub containers setup --print --config /etc/openseat/hub.toml > podman-s
 Find installed Python, R, Rust and Elixir and print them as
 `[[interpreters.*]]` entries for the configuration. Elixir is looked for in
 `/usr`, `/usr/local` and up to two levels below `/opt`, with an Erlang and a
-`MIX_HOME` from the same places; one that lacks a part is said in a comment. Without `--image` it reads no configuration
-(`--config` is not used).
+`MIX_HOME` from the same places. One that works with none of them is named in
+a comment, with the reason for each pair of Erlang and `MIX_HOME` tried. The
+search for Elixir begins nothing more after 60 seconds, and says what it left
+out. Without `--image` it reads no configuration (`--config` is not used).
 
 `openseat-hub detect-interpreters --image <NAME> [--config <FILE>]`
 looks inside the image of the `[[images]]` entry `<NAME>` of the `podman`

@@ -663,8 +663,9 @@ async fn check_rust(out: &mut String, list: &[Interpreter], problems: &mut u32) 
 }
 
 /// The Elixir toolchains of `[[interpreters.elixir]]`: what each part is, and
-/// whether Mix finds them and compiles a small project of the Hub's own; and the C compiler
-/// that packages with C code need. Prints nothing when none is listed.
+/// whether Mix finds them and compiles a small project of the Hub's own; and
+/// the C compiler that packages with C code need. Prints nothing when none is
+/// listed.
 async fn check_elixir(out: &mut String, list: &[ElixirInterpreter], problems: &mut u32) {
     if list.is_empty() {
         return;

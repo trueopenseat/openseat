@@ -8,9 +8,9 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// What `cargo -V` and `rustc -vV` say about a listed toolchain.
@@ -116,8 +116,8 @@ pub fn probe(cargo: &Path) -> Result<Toolchain, String> {
 /// How long `cargo -V` and `rustc -vV` may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The most a probe reads from a program.
-const PROBE_OUTPUT_MAX: u64 = 64 * 1024;
+/// The most a probe reads from each of a program's two outputs.
+const PROBE_OUTPUT_MAX: usize = 64 * 1024;
 
 fn run(program: &Path, args: &[&str]) -> Result<String, String> {
     run_within(program, args, PROBE_TIMEOUT)
@@ -127,16 +127,100 @@ fn run_within(program: &Path, args: &[&str], limit: Duration) -> Result<String, 
     run_with(program, args, limit, |_| {})
 }
 
-/// Runs a program with an empty environment from `/`, and reads at most
-/// [`PROBE_OUTPUT_MAX`] bytes of its output. A program that takes longer
-/// than `limit`, or says more, is killed. `set` may give it variables,
-/// another directory and a place for its errors.
+/// How long what a program wrote is waited for once it was ended: one that
+/// left its process group may hold the output open.
+const LAST_WORDS: Duration = Duration::from_secs(1);
+
+/// Runs a program with an empty environment from `/`, and gives its standard
+/// output. A program that takes longer than `limit`, or writes more than
+/// [`PROBE_OUTPUT_MAX`] bytes, is killed with its process group. Its standard
+/// error is thrown away; [`run_hearing`] keeps it. `set` may give the program
+/// variables and another directory.
 pub(super) fn run_with(
     program: &Path,
     args: &[&str],
     limit: Duration,
     set: impl FnOnce(&mut Command),
 ) -> Result<String, String> {
+    run_reading(program, args, limit, Stdio::null(), set).map_err(|failed| failed.why)
+}
+
+/// As [`run_with`], and a program that fails is given with what it wrote to
+/// its standard error. That is read as its output is: a program that writes
+/// more than [`PROBE_OUTPUT_MAX`] bytes there is killed too.
+pub(super) fn run_hearing(
+    program: &Path,
+    args: &[&str],
+    limit: Duration,
+    set: impl FnOnce(&mut Command),
+) -> Result<String, Failed> {
+    run_reading(program, args, limit, Stdio::piped(), set)
+}
+
+/// A run that gave nothing to use.
+#[derive(Debug)]
+pub(super) struct Failed {
+    pub why: String,
+    /// The first [`PROBE_OUTPUT_MAX`] bytes of its standard error, if kept.
+    pub errors: Vec<u8>,
+}
+
+impl From<String> for Failed {
+    fn from(why: String) -> Self {
+        let errors = Vec::new();
+        Self { why, errors }
+    }
+}
+
+/// One output of a program, read in a thread of its own.
+struct Heard {
+    text: Arc<Mutex<Vec<u8>>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Heard {
+    /// Keeps the first [`PROBE_OUTPUT_MAX`] bytes of `from`, and says in
+    /// `flooded` that there was more.
+    fn new(mut from: impl Read + Send + 'static, flooded: &Arc<AtomicBool>) -> Self {
+        let text = Arc::new(Mutex::new(Vec::new()));
+        let (kept, flooded) = (text.clone(), flooded.clone());
+        let thread = std::thread::spawn(move || {
+            let mut part = [0; 8 * 1024];
+            loop {
+                let n = match from.read(&mut part) {
+                    Ok(0) => return,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return,
+                };
+                let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+                let room = PROBE_OUTPUT_MAX - kept.len();
+                kept.extend_from_slice(&part[..n.min(room)]);
+                if n > room {
+                    flooded.store(true, Ordering::SeqCst);
+                    return;
+                }
+            }
+        });
+        Self { text, thread }
+    }
+
+    /// What was read, waiting until `until` for the end of it.
+    fn take(self, until: Instant) -> Vec<u8> {
+        while !self.thread.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::mem::take(&mut *self.text.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+fn run_reading(
+    program: &Path,
+    args: &[&str],
+    limit: Duration,
+    errors: Stdio,
+    set: impl FnOnce(&mut Command),
+) -> Result<String, Failed> {
     let shown = program.display();
     let mut command = Command::new(program);
     command
@@ -147,31 +231,51 @@ pub(super) fn run_with(
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(errors);
     set(&mut command);
     let mut child = command
         .spawn()
         .map_err(|e| format!("{shown} does not run: {}", e.kind()))?;
-    let stdout = child.stdout.take();
     let flooded = Arc::new(AtomicBool::new(false));
-    let flag = flooded.clone();
-    let reader = std::thread::spawn(move || {
-        let mut text = Vec::new();
-        if let Some(out) = stdout {
-            let _ = out.take(PROBE_OUTPUT_MAX + 1).read_to_end(&mut text);
+    let output = child.stdout.take().map(|from| Heard::new(from, &flooded));
+    let errors = child.stderr.take().map(|from| Heard::new(from, &flooded));
+    let ended = wait_or_kill(&mut child, limit, &flooded);
+    let until = Instant::now() + LAST_WORDS;
+    let heard = |from: Option<Heard>| from.map(|from| from.take(until)).unwrap_or_default();
+    let (output, errors) = (heard(output), heard(errors));
+    let why = match ended {
+        Err(e) => format!("{shown} cannot be waited for: {}", e.kind()),
+        Ok(_) if flooded.load(Ordering::SeqCst) => format!("{shown} says too much"),
+        Ok(None) => format!(
+            "{shown} took longer than {} seconds",
+            limit.as_secs().max(1)
+        ),
+        Ok(Some(status)) if !status.success() => {
+            format!("{shown} {} failed: {status}", args.join(" "))
         }
-        if text.len() as u64 > PROBE_OUTPUT_MAX {
-            flag.store(true, Ordering::SeqCst);
-        }
-        text
-    });
+        Ok(Some(_)) => return Ok(String::from_utf8_lossy(&output).into_owned()),
+    };
+    Err(Failed { why, errors })
+}
+
+/// Waits for a program that leads its own process group, and ends the group:
+/// when the program ended, after `limit`, or once it is `flooded`. `None`: it
+/// did not end by itself.
+fn wait_or_kill(
+    child: &mut Child,
+    limit: Duration,
+    flooded: &AtomicBool,
+) -> std::io::Result<Option<ExitStatus>> {
     let started = Instant::now();
     let Some(group) = rustix::process::Pid::from_raw(child.id() as i32) else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(format!("{shown} has no process number"));
+        return Err(std::io::ErrorKind::NotFound.into());
     };
-    let status = loop {
+    let kill = || {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    };
+    loop {
         // The end is looked at without reaping the child: until it is
         // reaped its process id is its own, so the group below is certainly
         // the program's and not a new process's of the same number.
@@ -184,46 +288,20 @@ pub(super) fn run_with(
             Ok(seen) => seen.is_some(),
             Err(rustix::io::Errno::INTR) => continue,
             Err(e) => {
-                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+                kill();
                 let _ = child.wait();
-                return Err(format!(
-                    "{shown} cannot be waited for: {}",
-                    std::io::Error::from(e).kind()
-                ));
+                return Err(e.into());
             }
         };
-        let overdue = started.elapsed() >= limit || flooded.load(Ordering::SeqCst);
-        if ended || overdue {
+        if ended || started.elapsed() >= limit || flooded.load(Ordering::SeqCst) {
             // Whatever the program started and left behind may hold its
             // output open: the group is ended first, then the child reaped.
-            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-            let waited = child.wait();
-            if ended {
-                match waited {
-                    Ok(status) => break status,
-                    Err(e) => return Err(format!("{shown} cannot be waited for: {}", e.kind())),
-                }
-            }
-            let text = reader.join().unwrap_or_default();
-            return Err(if text.len() as u64 > PROBE_OUTPUT_MAX {
-                format!("{shown} says too much")
-            } else {
-                format!(
-                    "{shown} took longer than {} seconds",
-                    limit.as_secs().max(1)
-                )
-            });
+            kill();
+            let status = child.wait()?;
+            return Ok(ended.then_some(status));
         }
         std::thread::sleep(Duration::from_millis(5));
-    };
-    let text = reader.join().unwrap_or_default();
-    if text.len() as u64 > PROBE_OUTPUT_MAX {
-        return Err(format!("{shown} says too much"));
     }
-    if !status.success() {
-        return Err(format!("{shown} {} failed: {status}", args.join(" ")));
-    }
-    Ok(String::from_utf8_lossy(&text).into_owned())
 }
 
 /// The C linker a Rust build links with.
@@ -296,6 +374,21 @@ pub(crate) mod tests {
         script(&here, "pwd; env | wc -l");
         let said = run_within(&here, &[], Duration::from_secs(10)).unwrap();
         assert!(said.starts_with("/\n"), "{said}");
+    }
+
+    /// A program in a session of its own is not ended with the group.
+    #[test]
+    fn one_that_left_the_group_with_the_output_does_not_hold_the_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let leaves = tmp.path().join("leaves");
+        script(
+            &leaves,
+            "/usr/bin/setsid /bin/sleep 8 &\n/bin/sleep 0.3\necho done",
+        );
+        let started = Instant::now();
+        let said = run_within(&leaves, &[], Duration::from_secs(5)).unwrap();
+        assert_eq!(said, "done\n");
+        assert!(started.elapsed() < Duration::from_secs(6));
     }
 
     #[test]
