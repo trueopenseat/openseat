@@ -468,10 +468,12 @@ impl Drop for EndsTheBrowser {
 /// default a project has [`DEFAULT_GRACE`] from then on.
 pub fn ends_on_sigterm(site: &Site, instance: &str, asked: Instant, runs: impl Fn() -> bool) {
     const SAYS: &str = "SIGTERM received - shutting down";
-    let mut told = None;
+    // The last time that its log did not say so yet.
+    let mut before = asked;
     while runs() {
-        if told.is_none() && site.log_of(instance).contains(SAYS) {
-            told = Some(Instant::now());
+        let now = Instant::now();
+        if !site.log_of(instance).contains(SAYS) {
+            before = now;
         }
         assert!(
             asked.elapsed() < STOP_GRACE,
@@ -480,7 +482,7 @@ pub fn ends_on_sigterm(site: &Site, instance: &str, asked: Instant, runs: impl F
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    let stop = told.map_or(Duration::ZERO, |since| since.elapsed());
+    let stop = before.elapsed();
     eprintln!(
         "MEASURED: ended {:?} after the restart, {stop:?} after SIGTERM",
         asked.elapsed()
