@@ -3,6 +3,7 @@
 
 use super::Ctx;
 use crate::bundle::{self, Entry, Kind, Tree};
+use crate::mix;
 use crate::output::{self, Failure, Result};
 use ignore::overrides::OverrideBuilder;
 use openseat_types::api::Method;
@@ -52,6 +53,7 @@ const CONTENT_FILES: &[&str] = &[
     "requirements.txt",
     "pyproject.toml",
     CARGO_MANIFEST,
+    "mix.lock",
     "rust-toolchain.toml",
     "rust-toolchain",
     "manifest.json",
@@ -594,8 +596,13 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
                         } else {
                             ", a Rust project a Cargo.toml"
                         };
+                        let elixir = if tree.has(CARGO_MANIFEST) {
+                            ""
+                        } else {
+                            ", an Elixir project a mix.lock that names phoenix, bandit or plug_cowboy"
+                        };
                         return Err(Failure::usage(format!(
-                            "no installed content type fits this directory. A Python project needs a uv.lock or pylock.toml, an R project a renv.lock{rust}. \
+                            "no installed content type fits this directory. A Python project needs a uv.lock or pylock.toml, an R project a renv.lock{rust}{elixir}. \
                              See the types with `openseat content-types list` and choose one with `openseat init --type <name>`.",
                         )));
                     }
@@ -657,8 +664,12 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
     );
     let is_rust = bundle::is_rust_type(&content_type);
     // A shell script has no environment, and a Quarto document needs one
-    // only if it runs code. Cargo has a lockfile of its own.
-    let no_lock = is_rust || matches!(content_type.as_str(), "script-bash" | "quarto" | "static");
+    // only if it runs code. Cargo and Mix have a lockfile of their own.
+    let no_lock = is_rust
+        || matches!(
+            content_type.as_str(),
+            "elixir" | "script-bash" | "quarto" | "static"
+        );
     if is_rust && let Some(warning) = bundle::cargo_lock_warning(dir, &tree) {
         eprintln!("warning: {warning}");
     }
@@ -672,12 +683,25 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
         Lockfile::NotNeeded
     };
 
-    let summary = serde_json::json!({
+    let is_elixir = bundle::is_elixir_type(&content_type);
+    let socket = is_elixir.then(|| mix::advice(dir, &tree)).flatten();
+    let database = is_elixir
+        .then(|| mix::database_advice(dir, &tree))
+        .flatten();
+
+    let mut summary = serde_json::json!({
         "path": path.display().to_string(),
         "project": file,
         "matches": matches,
         "lockfile": lockfile,
     });
+    for (name, advice) in [("socket", &socket), ("database", &database)] {
+        if let Some(advice) = advice {
+            summary[format!("{name}_lines")] = advice.lines.as_str().into();
+            let note = format!("{}\n{}", advice.before, advice.after);
+            summary[format!("{name}_note")] = note.trim_end().into();
+        }
+    }
     ctx.out.emit(&summary, || {
         for note in &foreign.notes {
             println!("Read {note}");
@@ -696,6 +720,12 @@ pub fn init(ctx: &Ctx, args: InitArgs) -> Result<()> {
         }
         if is_r && !dir.join("renv.lock").is_file() {
             println!("There is no renv.lock yet; write one in R with `renv::snapshot()`.");
+        }
+        for advice in socket.iter().chain(&database) {
+            println!("{}\n\n{}", advice.before, advice.lines);
+            if !advice.after.is_empty() {
+                println!("{}", advice.after);
+            }
         }
         if is_script {
             println!("Deploy with `openseat deploy`, then start a run with `openseat run`.");

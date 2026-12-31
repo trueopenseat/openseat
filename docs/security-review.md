@@ -99,6 +99,18 @@ count them and name their spaces, so that the operator replaces them.
 A `process` Hub whose configuration file its own user can change lets
 content set `allow_unprotected`; `check` warns of it.
 
+The safeguards leave out one kind of sealed value on purpose: those the Hub
+makes for a space itself (`space_generated_values`, such as the
+`SECRET_KEY_BASE` of a Phoenix application).
+They neither stop the start (`Stored::of` and `safeguard_facts`) nor hold a
+space back from a move (`unprotected_refusal` in `moving.rs`), and no warning
+counts them. They are not entrusted to the Hub by anyone and open nothing
+outside their application, and a `process` Hub that counted them would not
+start again after it had made one. What is accepted with this: content on an
+unprotected backend can read such a value and forge sessions of that
+application. A reader should look at whether a value the Hub makes ever opens
+more than that.
+
 **Not read by either reading:** connecting to an instance without
 following links (stage 4, piece 4.3-A, C74). Found while designing the
 `podman` backend, from the code, not from an exploit. Every kind reaches
@@ -1726,3 +1738,180 @@ an installed Hub always takes, and the shim's probe. A test of
 Not run: the host test in the packaged helper's sandbox (`host_systemd.rs`)
 and the published page of `tests/e2e/install.sh`, which need a booted
 systemd. The other tests give `openat2` the same answer with a seccomp filter.
+
+## The helper's units of an Elixir build (protocol 10, 2026-12-31)
+
+An Elixir build is two requests `start_build` with the procedure
+`elixir_mix`, one for each phase. The commands are the helper's; a request
+adds a release and a task at most.
+
+### What a request can choose
+
+*   **The toolchain**, among those the helper's own configuration lists.
+    Elixir's directory, Erlang's and `mix_home` must together be one entry of
+    `[[interpreters.elixir]]`. The request names real places and an entry may
+    be a link, so the helper opens the entry, following links, reads its real
+    place from the open handle, and compares that. It then opens the
+    directory without following a link and checks that `bin/elixir` and
+    `bin/erl` there are the very files it opened. Each directory is refused
+    near the root of the host and where it meets the data directory, the
+    runtime directory, the volumes or the keys, by its path and by its device
+    and inode. systemd mounts by name, later. So the first program of
+    every command compares the mounted directories with the numbers the
+    helper read, as for every other directory of a unit: a name that changes
+    in between ends the unit before anything of the build runs.
+*   **`release`** (`[a-z][a-z0-9_]{0,63}`) and **`assets`**
+    (`[a-z][a-z0-9_.]{0,63}`). The helper checks both itself. Neither can be
+    an option, a path or a second task.
+*   **No variable.** The request has no field for one.
+
+### The two units
+
+| | Fetch | Compile |
+| --- | --- | --- |
+| Commands | The relay, and in it `openseat-mix fetch` | `mix deps.compile`, `mix compile`, the assets if asked for, `mix release`, `openseat-mix finish` |
+| Code of the project or of a package | None | Yes |
+| Toolchain | Not mounted | Read-only |
+| Network | A namespace of its own; the relay leads to the build's proxy | A namespace of its own with its loopback; no relay, no proxy variable, no proxy directory |
+| Socket families | Every build's | `AF_UNIX`, `AF_INET` |
+
+Mix opens TCP sockets on `127.0.0.1` and does not compile without them. That
+is why this compile unit has `AF_INET` and `IPAddressAllow=127.0.0.0/8`,
+which Rust's has not. Rust's unit is unchanged, and a test pins it.
+
+A toolchain in `/usr`, from a distribution's packages, can be read in the
+fetch phase too, because every unit sees `/usr`. Nothing starts it there.
+
+### Variables
+
+A unit's variables come from the helper's list and from systemd's manager
+(`DefaultEnvironment=`, `systemctl set-environment`). Both units remove, with
+`UnsetEnvironment=`, the names that could change what a command starts or
+reads: those of the loader, of `erl` (`ERL_FLAGS` and its relatives,
+`ERL_LIBS`), of Elixir and Mix (`ELIXIR_ERL_OPTIONS`, `MIX_EXS`,
+`MIX_ARCHIVES`, `MIX_PATH`), of Hex and of Rebar. `ERL_OTP<number>_FLAGS`
+is removed for the releases 24 to 40, since systemd takes no pattern.
+
+The compile unit sets `MIX_ENV`, `MIX_HOME`, `HEX_HOME`, `HEX_OFFLINE` and
+`PATH`, and no other variable of Mix or Erlang. The project's code runs there
+and can set what it likes for programs it starts itself. The next command
+begins with the unit's variables again.
+
+The one value from outside is `SSL_CERT_FILE` (with `UV_NATIVE_TLS` and
+`UV_SYSTEM_CERTS`, which nothing here reads): the operator sets it for the
+helper, and every build unit gets it.
+
+### Processes a command leaves behind
+
+systemd starts the next command of a unit when the first process of the one
+before has ended. It does not end what that one left running: tried with
+systemd 255, a process that `mix compile` had started in a session of its own
+still wrote files during the assets command. It could have changed the
+release while `openseat-mix finish` looked at it.
+
+So `watch-disk`, which runs each command, is the reaper of all its
+descendants for an Elixir build. When the command has ended it kills
+whatever is left and waits until it has no child, and only then ends itself.
+In the same trial the process was gone. If the children cannot be listed the
+command fails.
+
+What was left can write until it is ended, and a program that starts others
+faster than they are killed can put that off. So the watch goes on measuring
+meanwhile, every 15 seconds, and once more when nothing is left. Over the
+limit of `[builds.elixir] disk`, or with too little free space, it ends with
+the status that says so, as while a command runs, and no later command starts.
+Before that it kills for one more second what it still finds. The end of the
+unit does the rest: systemd ends every process of the control group
+(`KillMode=control-group`), those that ignore `SIGTERM` after two seconds.
+That was tried with systemd 255 and the unit's properties, with a process in a
+session of its own that ignores `SIGTERM`, under a watch that kills nothing:
+the process was gone and the next command had not run.
+
+The limit stays a soft one: between two measures, and in the seconds of the
+stop, a build can write more than it may.
+
+While the command runs, the watch also takes the end of every process that
+lost its parent. As zombies they would count against the unit's process limit.
+
+The project's code runs as the same user, as a descendant of the watch, but it
+cannot trace the watch or write into its memory:
+
+*   The first statement of the watch, before it starts the command, makes it
+    not dumpable (`project_filter::out_of_reach`). The kernel then gives its
+    files in `/proc`, `mem` among them, to root, and refuses `ptrace` and
+    `process_vm_writev` to its own user.
+*   Before that statement no process of the project is alive to try it: the
+    watch of the command before has ended them all. The mode of the installed
+    program, root's 0711, protects it too: the kernel makes a process not
+    dumpable when its user may not read the program it runs. The helper
+    insists on that mode only for a volume with a hard quota
+    (`project_filter::readable_by_others`), not for a build.
+
+A test tries `/proc/$PPID/mem` and `/proc/$PPID/environ` from a command under
+`watch-disk elixir-1`.
+
+What the project's code can do is signal the watch. That ends the unit as
+failed, with `SIGTERM` as with `SIGKILL` (both tried), and no later command
+starts.
+
+Builds of the other kinds have no such reaper. Rust's second command,
+`openseat-cargo install`, can therefore still run beside a process that a
+build script left.
+
+### Not tested
+
+*   The trial ran the packaged paths, the helper as a plain root unit and both
+    units under systemd 255 booted in namespaces, with Elixir 1.18 and Erlang
+    27 and a project with nine packages. CPU, memory and process limits are
+    not enforced there, and the packaged unit file of the helper was not used.
+
+### Tested through the Hub
+
+`host_elixir.rs` of `openseat-exec` builds through the real helper. A hostile
+project tries, in three commands of the compile, listeners of the host on TCP
+and on Unix sockets, the helper's socket, the place of the build's proxy, an
+address outside, and files of the Hub, of another space and of another build.
+The test reaches each itself (but the address outside and the ended proxy),
+the project reaches none, and it does reach a listener of its own. Another
+project leaves a process that has written more than the limit, in a command
+that ends well: the build ends with `restore.disk_limit`.
+
+The status of the compile unit names the command that failed. The project's
+code can end the unit with another command's status, for example by leaving the
+wrong files for the last one: this chooses the words of a message and nothing
+else. A status that is no command's gives a message that blames none.
+
+### The migration of a database
+
+The function that `migrate` names is the publisher's code, and the Hub starts
+it as a run of the space: with the user, the sandbox, the network rule, the
+variables, the secrets and the data directory of an instance, and without
+`OPENSEAT_SOCKET`. It can do what an instance of the space can. Its output goes
+to the deployment's log, so what it prints of a secret stands there.
+
+## An Elixir build on the `process` backend (2026-12-31)
+
+`process` has no sandbox: a build runs as the Hub's user and can read what the
+Hub reads. This part adds no protection to that. What to check:
+
+*   **Two phases.** `openseat-mix fetch` is the only command while the build's
+    proxy is open. The `PATH` of that phase has neither Elixir nor Erlang. The
+    proxy has stopped before the first `mix` starts; the test
+    `no_project_code_runs_before_the_network_is_closed` looks at both.
+*   **No proxy is not no network.** On `process` the project's code can open
+    connections of its own in the compile phase. Only the sandbox of a
+    `systemd` backend prevents that.
+*   **Variables.** Nothing is inherited. Of the operator's variables, those
+    that would change what Mix, Erlang, `git` or a shell runs are left out
+    (`extra_env_allowed` in `env/elixir_mix.rs`).
+*   **What the log says is not trusted.** The project's code writes to it. A
+    line of `openseat-mix` is read as an error in its own two steps alone, and
+    its code must be one of a fixed list. The other messages choose words, and
+    never an error code.
+*   **What is left running.** Erlang starts each program in a session of its
+    own, so the end of the process group does not reach it. The Hub also ends
+    every process of its user that was started with the `HOME` of this build.
+    A process that changes its `HOME` escapes this: it keeps things tidy and
+    stops no hostile build.
+*   **The asset tools** are compared with their planned SHA-256 while they are
+    copied.

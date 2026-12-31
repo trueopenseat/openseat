@@ -75,7 +75,7 @@ For each setting of `[capacity]`, `[session]`, `[launch]`, `[resources]` and
 1.  The space: the project file at the last deployment, or a later change
     with `openseat settings set`.
 2.  The content type's defaults. The built-in types set only
-    `slots_per_instance`.
+    `slots_per_instance`, and `elixir` also sets `max_instances` to 1.
 3.  The server's defaults, shown in the tables below.
 
 Variables in `[launch] env` are joined across the sources. Where two sources
@@ -100,12 +100,17 @@ The types `rust` and `script-rust` build the program from source. With
 `binary = "dist/hello"` the bundle brings the finished program instead, where
 the operator allows it: see [content-types.md](./content-types.md#rust).
 
+The type `elixir` takes the version of Elixir, the release, the task for the
+assets, the function that changes the database and a health path: see [content-types.md](./content-types.md#elixir).
+`assets = ""` builds no assets; no other setting of a built-in type may be
+empty. [phoenix.md](./phoenix.md) leads through a first project.
+
 ## `[capacity]`
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `min_instances` | integer | `0` | Instances kept running with no traffic. `0` lets the space scale to zero. |
-| `max_instances` | integer | `3` | The most instances. At least 1, and not below `min_instances`. |
+| `max_instances` | integer | `3`; `1` for `elixir` | The most instances. At least 1, and not below `min_instances`. |
 | `slots_per_instance` | integer | from the content type | How many sessions or requests one instance serves at once. At least 1. |
 | `spare_slots` | integer | `0` | Free slots the Hub keeps ready by starting instances ahead of demand. |
 | `startup_timeout` | duration | `"2m"` | An instance that is not ready within this time is stopped, with `instance.readiness_timeout`. |
@@ -153,6 +158,10 @@ and `HOME` are the space's writable data directory, which is kept across
 versions. `OPENSEAT_HUB_SOCKET` is the path of the instance's Hub socket
 ([hub-socket.md](./hub-socket.md)).
 
+A type can have more, which the space may set itself:
+[content-types.md](./content-types.md) lists them, such as the
+`SECRET_KEY_BASE` that the Hub makes for an `elixir` space.
+
 A space that a galaxy owns has two more, `OPENSEAT_GALAXY`, the name of the
 galaxy, and `OPENSEAT_GALAXY_ID`. When a space moves into a galaxy or out of
 one, its instances are replaced, each new one ready first, so that they have
@@ -187,7 +196,7 @@ them.
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `versions_kept` | integer | `5` | How many versions of the space are kept for `openseat rollback`. At least 1. |
-| `runs_kept` | integer | `50` | For a job: how many run records, with their logs, are kept. From 1 to 1000. |
+| `runs_kept` | integer | `50` | How many run records, with their logs, are kept: the runs of a job, or the migrations of a service. From 1 to 1000. |
 | `outputs_kept` | integer | `5` | For a document: how many published outputs are kept. From 1 to 100. The output that is served and the one before it are always kept. |
 
 ## `[job]`

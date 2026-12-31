@@ -5,14 +5,14 @@
 use super::{NOW, StoreError, both_ways, content_session, race, random_hex, session, user};
 use openseat_store::conformance::{self as fx, integrations, mail, runs};
 use openseat_store::model::{
-    AddressAdded, AtStart, BackendsAtStart, ContentSession, ForeignBundle, Galaxy, Owner,
-    Principal, QuotaMethod, SessionAddress, Space, User, Volume, VolumeMountRow, VolumeState,
-    VolumeStep,
+    AddressAdded, AtStart, BackendsAtStart, ContentSession, ForeignBundle, Galaxy, GeneratedValue,
+    Owner, Principal, QuotaMethod, SessionAddress, Space, User, Volume, VolumeMountRow,
+    VolumeState, VolumeStep,
 };
 use openseat_store::postgres::{PgStore, Point};
 use openseat_store::repo::{
-    AddressRepo, BackendRepo, DeploymentRepo, ForeignBundleRepo, GalaxyRepo, HookRepo,
-    IntegrationRepo, MailRepo, RunRepo, SessionRepo, SpaceRepo, UserRepo, VolumeRepo,
+    AddressRepo, BackendRepo, DeploymentRepo, ForeignBundleRepo, GalaxyRepo, GeneratedRepo,
+    HookRepo, IntegrationRepo, MailRepo, RunRepo, SessionRepo, SpaceRepo, UserRepo, VolumeRepo,
 };
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::id::{ForeignBundleId, VolumeId};
@@ -353,6 +353,95 @@ async fn the_space_guards_the_revision_of_mail_settings() {
             // The second wrote over a revision it did not expect.
             assert_ne!(y.map(|_| ()), Err(StoreError::Conflict));
         }
+    })
+    .await;
+}
+
+/// Two connections make the value of one space at once: the second waits
+/// for the first to commit, stores nothing, and both read what the first
+/// stored. The unique key alone says so too, without the space's guard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_connections_that_make_a_value_at_once_read_the_same() {
+    both_ways(|store, guarded| async move {
+        let (_, space) = owner_and_space(&store).await;
+        if !guarded {
+            store.without_guard("insert_generated_value_if_absent");
+        }
+        let id = space.id;
+        let one = fx::generated::generated(id, "SECRET_KEY_BASE", b"one");
+        let two = fx::generated::generated(id, "SECRET_KEY_BASE", b"two");
+        let make = |store: PgStore, value: GeneratedValue| async move {
+            let won = store.insert_generated_value_if_absent(&value).await;
+            (won.unwrap(), store.generated_values(id).await.unwrap())
+        };
+        let (x, y, waited) = race(
+            &store,
+            "insert_generated_value_if_absent",
+            Point::BeforeCommit,
+            make(store.clone(), one.clone()),
+            make(store.clone(), two),
+        )
+        .await;
+        assert!(waited);
+        assert_eq!(x, (true, vec![one.clone()]));
+        assert_eq!(y, (false, vec![one]));
+    })
+    .await;
+}
+
+/// A value made while its space is deleted: whichever is first, no value
+/// is left without its space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_value_and_the_delete_of_its_space_wait_for_each_other() {
+    both_ways(|store, guarded| async move {
+        if !guarded {
+            store.without_guard("insert_generated_value_if_absent");
+        }
+        // The value first: the delete waits for it and takes it along.
+        let (owner, space) = owner_and_space(&store).await;
+        let (id, revision) = (space.id, space.revision);
+        let made = fx::generated::generated(id, "SECRET_KEY_BASE", b"made");
+        let (a, b) = (store.clone(), store.clone());
+        let (stored, deleted, waited) = race(
+            &store,
+            "insert_generated_value_if_absent",
+            Point::BeforeCommit,
+            async move { a.insert_generated_value_if_absent(&made).await },
+            async move { b.delete_space(id, revision).await },
+        )
+        .await;
+        // The reference of the new row holds the space without the guard
+        // too.
+        assert!(waited);
+        assert_eq!((stored, deleted), (Ok(true), Ok(())));
+        assert_eq!(store.list_all_generated_values().await.unwrap(), []);
+
+        // The delete first, held once this table's rows are deleted and
+        // before the space is: statement 24, after the five that
+        // `a_deleted_space_is_locked_before_its_rows_go` counts and
+        // nineteen deletes.
+        let space = fx::space(&format!("t{}", &random_hex()[..10]), &owner);
+        store.insert_space(&space).await.unwrap();
+        let (id, revision) = (space.id, space.revision);
+        let late = fx::generated::generated(id, "SECRET_KEY_BASE", b"late");
+        let (a, b) = (store.clone(), store.clone());
+        let (deleted, stored, waited) = race(
+            &store,
+            "delete_space",
+            Point::AfterStatement(24),
+            async move { a.delete_space(id, revision).await },
+            async move { b.insert_generated_value_if_absent(&late).await },
+        )
+        .await;
+        assert!(waited);
+        assert_eq!(deleted, Ok(()));
+        if guarded {
+            assert_eq!(stored, Err(StoreError::NotFound));
+        } else {
+            // It read the space before it was gone; the reference refuses.
+            assert_eq!(stored, Err(StoreError::InUse));
+        }
+        assert_eq!(store.list_all_generated_values().await.unwrap(), []);
     })
     .await;
 }

@@ -15,11 +15,12 @@ pub use cookie::{MAX_COOKIE_BYTES, open_cookie, seal_cookie};
 pub use error::{Error, Result};
 pub use keys::{KEY_LEN, Keys, check_keys_dir, read_private_file, write_private_file};
 pub use seal::{
-    HOOK_SECRET_COLUMN, HOOK_TABLE, NOTIFY_SECRET_COLUMN, NOTIFY_TABLE, NOTIFY_URL_COLUMN, Sealer,
-    hook_secret_binding, notify_secret_binding, notify_url_binding, row_binding, secret_binding,
+    GENERATED_TABLE, HOOK_SECRET_COLUMN, HOOK_TABLE, NOTIFY_SECRET_COLUMN, NOTIFY_TABLE,
+    NOTIFY_URL_COLUMN, Sealer, generated_value_binding, hook_secret_binding, notify_secret_binding,
+    notify_url_binding, row_binding, secret_binding,
 };
 pub use sign::HmacSigner;
 pub use token::{
-    CONNECT_TOKEN_CHARS, TOKEN_BYTES, random_connect_token, random_token, token_hash,
-    token_hash_matches,
+    CONNECT_TOKEN_CHARS, TOKEN_BYTES, random_connect_token, random_key_base, random_token,
+    token_hash, token_hash_matches,
 };

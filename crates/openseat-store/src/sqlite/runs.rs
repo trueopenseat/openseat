@@ -342,6 +342,36 @@ impl SqliteStore {
     }
 }
 
+/// Records a unit that may still run, and forgets those whose time is over.
+pub(super) async fn put_stray(
+    tx: &mut sqlx::SqliteConnection,
+    unit: &StrayUnit,
+    now: Millis,
+) -> StoreResult<()> {
+    execute(
+        sqlx::query("DELETE FROM stray_units WHERE until <= ?").bind(now),
+        &mut *tx,
+    )
+    .await?;
+    execute(
+        sqlx::query(
+            "INSERT INTO stray_units (run_id, space_id, instance_id, until)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT (run_id) DO UPDATE SET
+                space_id = excluded.space_id,
+                instance_id = excluded.instance_id,
+                until = excluded.until",
+        )
+        .bind(unit.run_id.to_string())
+        .bind(unit.space_id.to_string())
+        .bind(unit.instance_id.to_string())
+        .bind(unit.until),
+        &mut *tx,
+    )
+    .await?;
+    Ok(())
+}
+
 impl RunRepo for SqliteStore {
     async fn insert_run(&self, run: &Run) -> StoreResult<()> {
         let changed = execute(insert_query(run), &self.writer).await?;
@@ -415,6 +445,8 @@ impl RunRepo for SqliteStore {
              WHERE space_id = ?1 AND {RUN_OVER}
                 AND id NOT IN (SELECT id FROM runs WHERE space_id = ?1 ORDER BY id DESC LIMIT ?2)
                 AND id NOT IN (SELECT run_id FROM outputs WHERE space_id = ?1)
+                AND NOT (trigger = 'migrate' AND state = 'succeeded' AND version_id IN
+                    (SELECT id FROM versions WHERE space_id = ?1 AND definition_version = ''))
              ORDER BY id"
         );
         let ids: Vec<String> = sqlx::query_scalar(&sql)
@@ -548,6 +580,31 @@ impl RunRepo for SqliteStore {
         .map_err(map_error)?;
         if !gate.admits(&going, &run.variant) {
             return Ok(Taken::NoRoom);
+        }
+        // A migration belongs to a deployment that is `migrating`, and no
+        // other of the space may be under way (EL5).
+        if run.trigger == RunTrigger::Migrate {
+            let may: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM deployments
+                                WHERE run_id = ?1 AND state = 'migrating')
+                    AND NOT EXISTS (SELECT 1 FROM runs
+                                    WHERE space_id = ?2 AND trigger = 'migrate' AND id <> ?1
+                                      AND (state = 'running' OR (state = 'queued' AND id < ?1)))
+                    AND NOT EXISTS (SELECT 1 FROM stray_units s
+                                    WHERE s.space_id = ?2 AND s.until > ?3
+                                      AND NOT EXISTS (SELECT 1 FROM runs r
+                                                      WHERE r.id = s.run_id
+                                                        AND r.trigger <> 'migrate'))",
+            )
+            .bind(run.id.to_string())
+            .bind(&space)
+            .bind(run.updated_at)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_error)?;
+            if !may {
+                return Ok(Taken::NoRoom);
+            }
         }
         let changed = execute(
             sqlx::query(
@@ -882,27 +939,7 @@ impl RunRepo for SqliteStore {
 
     async fn put_stray_unit(&self, unit: &StrayUnit, now: Millis) -> StoreResult<()> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        execute(
-            sqlx::query("DELETE FROM stray_units WHERE until <= ?").bind(now),
-            &mut *tx,
-        )
-        .await?;
-        execute(
-            sqlx::query(
-                "INSERT INTO stray_units (run_id, space_id, instance_id, until)
-                 VALUES (?, ?, ?, ?)
-                 ON CONFLICT (run_id) DO UPDATE SET
-                    space_id = excluded.space_id,
-                    instance_id = excluded.instance_id,
-                    until = excluded.until",
-            )
-            .bind(unit.run_id.to_string())
-            .bind(unit.space_id.to_string())
-            .bind(unit.instance_id.to_string())
-            .bind(unit.until),
-            &mut *tx,
-        )
-        .await?;
+        put_stray(&mut tx, unit, now).await?;
         tx.commit().await.map_err(map_error)
     }
 

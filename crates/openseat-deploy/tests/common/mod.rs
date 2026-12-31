@@ -4,6 +4,8 @@
 
 #![allow(dead_code)]
 
+pub mod elixir;
+
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use openseat_content::Registry;
@@ -569,6 +571,12 @@ impl Environments for Scripted {
     ) -> Result<openseat_types::plan::CheckedBinary> {
         Environments::check_binary(&*self.envs(), bundle_dir, path, max)
     }
+    fn able_to_build(
+        &self,
+        plan: &openseat_types::plan::EnvironmentPlan,
+    ) -> openseat_exec::backend::BoxFuture<'_, Result<()>> {
+        Environments::able_to_build(&self.fake, plan)
+    }
     fn refused_on_image(
         &self,
         plan: &openseat_types::plan::EnvironmentPlan,
@@ -734,6 +742,35 @@ pub async fn join_member_as(store: &openseat_store::HubStore, id: &str, name: &s
     join_member_of_serial(store, id, name, first, openseat_types::release::SERIAL).await;
 }
 
+/// The member `gone` stops answering and `by` declares and cleans it, as a
+/// janitor does: its unfinished deployments are ended, and its tasks here
+/// are told nothing.
+pub async fn goes_away(store: &openseat_store::HubStore, gone: &str, by: &str) {
+    use openseat_store::model::{Leased, NodeId};
+    use openseat_store::repo::{LeaseRepo, MemberRepo};
+    let (gone, by) = (NodeId(gone.to_owned()), NodeId(by.to_owned()));
+    let held = store
+        .hold_lease(
+            openseat_deploy::janitor::LEASE,
+            &by,
+            openseat_deploy::janitor::LEASE_TTL,
+        )
+        .await
+        .unwrap();
+    let Leased::Held(lease) = held else {
+        panic!("`by` takes the lease");
+    };
+    let members = store.members().await.unwrap();
+    let seen = members
+        .into_iter()
+        .find(|(member, _)| member.id == gone)
+        .and_then(|(_, beat)| beat)
+        .expect("a heartbeat of the member")
+        .beat_at;
+    assert!(store.declare_gone(&gone, seen, &lease).await.unwrap());
+    assert!(store.clean_member(&gone, &lease).await.unwrap().is_some());
+}
+
 /// As [`join_member_as`], for a member of the release with this serial.
 pub async fn join_member_of_serial(
     store: &openseat_store::HubStore,
@@ -792,6 +829,7 @@ pub fn config() -> DeployConfig {
     DeployConfig {
         node_id: "node-1".into(),
         one_member: true,
+        node_timeout: Duration::from_secs(30),
         bundle_limits: BundleLimits {
             archive_bytes: 4 << 20,
             expanded_bytes: 16 << 20,
@@ -833,6 +871,7 @@ pub fn config() -> DeployConfig {
         domains_per_space: 3,
         domains_upstream: false,
         publishers: Default::default(),
+        kinds: Default::default(),
         rust: Default::default(),
         volumes: openseat_deploy::VolumeRules::in_dir("/tmp"),
     }
@@ -1094,7 +1133,7 @@ impl Hub {
 
     /// A Hub process whose set has the host's backend, named `default`,
     /// and `others` beside it. It takes nothing for left to adopt.
-    fn on_set(
+    pub fn on_set(
         host: Host,
         config: DeployConfig,
         settings: BuildSettings,

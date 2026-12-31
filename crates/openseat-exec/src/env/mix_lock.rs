@@ -6,9 +6,10 @@
 //! part that is used later, as a file name, an address or an argument of
 //! `git`, is checked here first.
 
-use super::lock_hosts::host_of;
+use super::lock_hosts::{host_of, port_problem};
 use openseat_types::config::https_url_host;
 use openseat_types::error::{Error, ErrorCode, Result};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The largest `mix.lock` read: the most a definition can read.
@@ -30,8 +31,9 @@ const ROOM_FOR_REST: usize = 256;
 
 const WRITE_AGAIN: &str = "write the entry again with `mix deps.get`";
 
-/// A package of the public Hex repository.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A package of the public Hex repository. Its fields, and those of
+/// [`GitPackage`], are written for `openseat-mix` as they are named here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct HexPackage {
     /// The application: the directory in `deps/`.
     pub app: String,
@@ -44,7 +46,7 @@ pub struct HexPackage {
 
 /// A dependency taken from a Git repository. A `subdir` is checked and not
 /// carried: the whole checkout is there, and Mix finds the directory in it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct GitPackage {
     /// The application: the directory in `deps/`.
     pub app: String,
@@ -426,8 +428,14 @@ impl MixLock {
     /// The hosts the fetch phase needs, sorted, each once. A host that is
     /// not in `allowed_hosts` is refused; the message names all of them, as
     /// far as [`MAX_MESSAGE`] allows.
-    /// `hex_repository` is `repositories.hex`.
-    pub fn check(&self, hex_repository: &str, allowed_hosts: &[String]) -> Result<Vec<String>> {
+    /// `hex_repository` is `repositories.hex`, and `ports` are those the
+    /// build's proxy serves.
+    pub fn check(
+        &self,
+        hex_repository: &str,
+        allowed_hosts: &[String],
+        ports: &[u16],
+    ) -> Result<Vec<String>> {
         let mut hosts = BTreeSet::new();
         if !self.hex.is_empty() {
             // Read as the configuration reads the other repositories.
@@ -437,6 +445,9 @@ impl MixLock {
                     "`repositories.hex` is not an `https://` address with a host. The operator corrects it in `hub.toml`",
                 )
             })?);
+            if let Some(why) = port_problem(&[("repositories.hex", hex_repository)], ports) {
+                return Err(Error::new(ErrorCode::RestoreRepositoryDenied, why));
+            }
         }
         for package in &self.git {
             hosts.insert(git_host(&package.url).map_err(|why| {

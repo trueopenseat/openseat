@@ -59,6 +59,9 @@ pub enum DeploymentState {
     Converting,
     Planning,
     Restoring,
+    /// The command that prepares the space's data for the new version is
+    /// running, once (EL5). The version before still serves.
+    Migrating,
     Starting,
     Activating,
     Succeeded,
@@ -67,11 +70,12 @@ pub enum DeploymentState {
 }
 
 impl DeploymentState {
-    pub const ALL: [DeploymentState; 9] = [
+    pub const ALL: [DeploymentState; 10] = [
         DeploymentState::Queued,
         DeploymentState::Converting,
         DeploymentState::Planning,
         DeploymentState::Restoring,
+        DeploymentState::Migrating,
         DeploymentState::Starting,
         DeploymentState::Activating,
         DeploymentState::Succeeded,
@@ -94,6 +98,7 @@ impl DeploymentState {
             DeploymentState::Converting => Some(Phase::Convert),
             DeploymentState::Planning => Some(Phase::Plan),
             DeploymentState::Restoring => Some(Phase::Restore),
+            DeploymentState::Migrating => Some(Phase::Migrate),
             DeploymentState::Starting => Some(Phase::Start),
             DeploymentState::Activating => Some(Phase::Activate),
             _ => None,
@@ -108,6 +113,7 @@ impl DeploymentState {
                 | DeploymentState::Converting
                 | DeploymentState::Planning
                 | DeploymentState::Restoring
+                | DeploymentState::Migrating
                 | DeploymentState::Starting
         )
     }
@@ -446,6 +452,7 @@ mod tests {
                 "converting",
                 "planning",
                 "restoring",
+                "migrating",
                 "starting",
                 "activating",
                 "succeeded",
@@ -457,6 +464,7 @@ mod tests {
         assert_eq!(Converting.phase(), Some(Phase::Convert));
         assert_eq!(Planning.phase(), Some(Phase::Plan));
         assert_eq!(Restoring.phase(), Some(Phase::Restore));
+        assert_eq!(Migrating.phase(), Some(Phase::Migrate));
         assert_eq!(Starting.phase(), Some(Phase::Start));
         assert_eq!(Activating.phase(), Some(Phase::Activate));
         for state in DeploymentState::ALL {

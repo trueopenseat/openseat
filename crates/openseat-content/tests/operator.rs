@@ -77,7 +77,7 @@ fn names(registry: &Registry) -> Vec<String> {
     registry.list().into_iter().map(|t| t.name).collect()
 }
 
-const BUILTIN_COUNT: usize = 13;
+const BUILTIN_COUNT: usize = 14;
 
 #[test]
 fn the_flask_definition_loads_beside_the_builtin_types_and_plans_its_fixture() {
@@ -1373,6 +1373,30 @@ fn a_plan_that_another_process_answered_is_checked_again_by_the_registry() {
             "{refused:?}"
         );
     }
+    // An Elixir project whose texts `elixir_mix(...)` would have refused.
+    let elixir = |field: &str, value: &str| {
+        let mut made = serde_json::json!({"kind": "elixir_mix", "lockfile": "mix.lock"});
+        made[field] = value.into();
+        let mut plan = honest.clone();
+        plan.environment = serde_json::from_value(made).unwrap();
+        answer(VersionPlan::Service(plan))
+    };
+    for (field, good, bad, named) in [
+        ("elixir", ">=1.17", "1.18\n", "`elixir`"),
+        (
+            "tool_versions",
+            "1.18.2-otp-27",
+            "1.18 1.17",
+            "`.tool-versions`",
+        ),
+        ("release", "hello", "--eval", "`release`"),
+        ("assets", "assets.deploy", "a b", "`assets`"),
+    ] {
+        elixir(field, good).unwrap();
+        let refused = elixir(field, bad).expect_err(field);
+        assert_eq!(refused.code, ErrorCode::PlanScriptError);
+        assert!(refused.message.contains(named), "{refused:?}");
+    }
     // Build steps beside a program.
     let mut plan = honest.clone();
     plan.environment = uploaded(None);
@@ -1468,4 +1492,67 @@ fn registry_job_plan() -> VersionPlan {
             &platform(),
         )
         .unwrap()
+}
+
+/// A migration is not undone by a rollback, so only the type that the Hub
+/// ships may ask for one (EL5): not another built-in type, and not an
+/// operator's definition.
+#[test]
+fn only_the_built_in_type_elixir_may_give_before_start() {
+    let text = |name: &str| {
+        format!(
+            r#"content_type(name = "{name}", api_version = 1, definition_version = "1.0.0",
+    kind = "service", slot_unit = "session")
+def detect(bundle):
+    return None
+def plan(ctx):
+    return service_plan(
+        environment = elixir_mix(lockfile = "mix.lock"),
+        launch = launch(command = ["{{env}}/bin/x", "{{socket}}"], listen = unix_socket()),
+        readiness = http_get(path = "/", expect_status = [200], interval = "1s"),
+        routing = routing(websocket = True),
+        before_start = ["{{env}}/bin/x", "eval"],
+    )
+"#
+        )
+    };
+    let bundle = MemoryBundle::new().with_file("mix.lock", "%{}");
+    let plan = |registry: &Registry, name: &str| {
+        registry.plan(name, &bundle, &runtime(&[]), &space(), &platform())
+    };
+
+    let elixir = text("elixir");
+    let other = text("other");
+    let ours = Registry::load(
+        &[
+            openseat_content::DefinitionSource::new("elixir.star", &elixir),
+            openseat_content::DefinitionSource::new("other.star", &other),
+        ],
+        Limits::default(),
+    )
+    .unwrap();
+    let given = plan(&ours, "elixir").unwrap().into_service();
+    assert_eq!(
+        given.before_start,
+        Some(vec!["{env}/bin/x".to_owned(), "eval".to_owned()])
+    );
+    let refused = plan(&ours, "other").unwrap_err();
+    assert_eq!(refused.code, ErrorCode::PlanScriptError);
+    assert!(
+        refused
+            .message
+            .ends_with("before_start in service_plan() is only for the built-in type `elixir`"),
+        "{}",
+        refused.message
+    );
+
+    let registry = Registry::builtin().unwrap();
+    replace(&registry, &[("operators.star", &text("operators"))]);
+    let refused = plan(&registry, "operators").unwrap_err();
+    assert_eq!(refused.code, ErrorCode::PlanScriptError);
+    assert!(
+        refused.message.contains("before_start"),
+        "{}",
+        refused.message
+    );
 }

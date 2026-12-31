@@ -224,14 +224,68 @@ it uses:
 | Part | In this release |
 | --- | --- |
 | `setting(type = "int" \| "bool")` | Provided. A publisher writes the value as text in `[runtime]` (`"8"`, `"true"`); the definition receives a number or a truth value. |
+| `setting(type = "string", allow_empty = True)` | Provided. The publisher may set the text to nothing (`""`), which is otherwise refused, and the default may be empty. For a setting whose empty text turns something off, such as `assets` of the built-in `elixir` type. |
 | `run(loopback = True)` | Provided. The run gets a loopback interface in a network namespace of its own. The built-in `quarto` type uses it. |
 | `build = [step(...)]` in a plan | Provided; see below. |
 | `health = http_get(...)`, `warmup = http_get(...)` in `service_plan` | Provided; see below. |
+| `before_start = [...]` in `service_plan` | Only for the built-in type `elixir`. A plan of any other type that gives it ends with `plan.script_error`. |
 | `routing(base_path_header = ...)` | Provided; see below. |
 | `prebuilt_binary(path = ...)` | An environment that is one finished program of the bundle. The Hub checks the file and copies it to `{env}/bin/<name>`, where `<name>` is the last part of `path`. The first word of the command must be that copy, or the deployment ends with `plan.script_error`. It runs on a `systemd` or `process` backend, where the operator and the account's role allow it: see [`binary.not_allowed`](troubleshooting.md#binarynot_allowed). |
 | `rust_cargo(bin = ..., lockfile = "Cargo.lock", package = None, features = "", default_features = True, profile = "release", rust = None, vendor = None)` | An environment that is one Rust program, built by Cargo from the `Cargo.lock` at the top of the bundle and placed at `{env}/bin/<bin>`. `features` is one text of names separated by commas. `rust` is a version, a constraint such as `>=1.85`, `stable`, `beta` or `nightly-YYYY-MM-DD`; `None` is the newest release listed. `vendor` is a directory of the bundle with the vendored sources. It is built on a `systemd` or `process` backend only. |
+| `elixir_mix(lockfile = "mix.lock", elixir = None, tool_versions = None, release = None, assets = None)` | An environment that is the release of one Elixir project, built by Mix from the `mix.lock` at the top of the bundle; see below. It is built on a `systemd` or `process` backend only. |
+| `ctx.platform.elixir` | Provided. The versions of the toolchains under [`[[interpreters.elixir]]`](./configuration.md#interpreterselixir), as a list of texts. |
 | `ctx.platform.rust` | Provided. The versions of the toolchains under [`[[interpreters.rust]]`](./configuration.md#interpretersrust), as a list of texts. |
 | `ctx.settings_given` | Provided. The names of the settings that the project's `[runtime]` sets, sorted, also where the value is the default. |
+
+### `elixir_mix(...)`: the release of an Elixir project
+
+Every argument may be left out, and each is given by its name.
+
+*   `elixir`: the version the project's settings ask for: a version such as
+    `1.18` or a constraint such as `>=1.17, <2`.
+*   `tool_versions`: the version that the project's `.tool-versions` gives
+    for `elixir`, such as `1.18.2-otp-27`. It is that one word and not the
+    text of the file; anything else is refused with
+    `plan.invalid_project_file`. `elixir` wins over it. Without either, the
+    newest Elixir listed builds the project.
+*   `release`: the release to build, for a project that defines several. A
+    lower-case letter, then up to 63 lower-case letters, digits or `_`.
+*   `assets`: the Mix task that builds the assets, such as `assets.deploy`.
+    The same characters and `.`. `None` or `""` runs none. A `release` or an
+    `assets` that breaks its rule is refused with
+    `plan.invalid_project_file`.
+
+It takes no build steps, and it is built on a `systemd` or `process` backend
+only. The build does not copy `openseat.toml`, `deps/` and `_build/` at the
+top of the bundle, or a directory named `.git`.
+
+A definition reads `.tool-versions` itself. This function gives the word for
+`elixir`: a `#` begins a comment, and of several versions on the line the
+first counts.
+
+```python
+def _tool_versions(bundle):
+    text = bundle.text(".tool-versions")
+    if text == None and not bundle.has(".tool-versions"):
+        return None
+    if text == None or len(text) > 65536:
+        fail("plan.invalid_project_file",
+             "`.tool-versions` is not a text of at most 64 KiB")
+    for line in text.splitlines():
+        words = line.split("#")[0].split()
+        if len(words) > 1 and words[0] == "elixir":
+            return words[1]
+    return None
+```
+
+An instance and a run get these variables besides the common ones. `PATH`
+(`{env}/bin` and the system's directories), `RELEASE_DISTRIBUTION=none` and
+`ERL_CRASH_DUMP_BYTES=0` are fixed. `LANG=C.UTF-8`, `PHX_SERVER=true` and
+`PHX_HOST`, which is the host of `OPENSEAT_URL` without its port, are
+defaults: the plan, the server and the space can set others. An instance also
+gets `RELEASE_TMP`, a private directory that goes with it and that nobody can
+set. The script `{env}/bin/openseat-release` makes the directory, so start the
+release with it.
 
 ### `health`: a check while the instance serves
 

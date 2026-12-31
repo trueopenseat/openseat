@@ -10,6 +10,10 @@ Isolation and the host:
     instance that is running when the Hub stops keeps running, and a
     restarted Hub adopts it, but nothing guarantees that it outlives the
     Hub.
+*   With the `process` backend a run past its time limit is asked to end and
+    has 10 seconds before it is ended by force. A run that was going when the
+    Hub stopped has no such time after the Hub starts again: it is ended by
+    force as soon as the Hub sees that its limit has passed.
 *   The `systemd` backend reports every protection as missing until the
     helper's probe has run. The probe starts short-lived units in the
     sandbox of an instance and of a build and attempts each forbidden
@@ -104,8 +108,15 @@ Content:
     which the operator installs; they were confirmed with Quarto 1.11.9 and
     pandoc 3.9 only. `openseat-hub backup` does not include rendered outputs.
     Rendered files are served without byte ranges.
+*   `elixir`: built on a `systemd` or `process` backend only, and tested with
+    Elixir 1.18, Erlang/OTP 27 and Phoenix 1.8 on x86_64. Packages that use
+    `rustler_precompiled` do not build on a `systemd` backend, and packages of
+    a private Hex organisation on none. Instances are not connected into an Erlang cluster. Under a path,
+    LiveView does not connect for a visitor who came by an alias. On a
+    `systemd` backend an application cannot reach a database on the machine
+    of the Hub. See [phoenix.md](./phoenix.md).
 *   The Hub uses the interpreters listed in `hub.toml`. It does not install
-    Python or R.
+    Python, R, Elixir or Erlang.
 
 Accounts and storage:
 

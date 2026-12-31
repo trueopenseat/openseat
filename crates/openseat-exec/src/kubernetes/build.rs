@@ -1474,8 +1474,9 @@ impl Ctx<'_> {
         let job = match spec.kind {
             EnvKind::PythonUvLock | EnvKind::PythonPylock => python_uv::job(&inputs),
             EnvKind::RRenv => r_renv::job(&inputs),
-            // Refused at plan (RS-32); nothing reaches a build.
+            // Refused at plan (RS-32, EL-20); nothing reaches a build.
             EnvKind::RustCargo => Err(crate::env::rust_cargo::not_built_yet()),
+            EnvKind::ElixirMix => Err(crate::env::elixir_mix::built_in_two_phases()),
             EnvKind::PrebuiltBinary => Err(crate::env::uploaded_program_refused()),
         };
         let job = match job {

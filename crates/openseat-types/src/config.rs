@@ -3471,6 +3471,33 @@ fn is_http_url(url: &str) -> bool {
     })
 }
 
+/// The host and the port of what follows `https://` in a URL, as
+/// [`cargo_registry_host`] and [`https_url_host`] read them; the port is 443
+/// when none is written. The host's name is not looked at.
+fn host_and_port(rest: &str) -> Option<(&str, u32)> {
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    let Some((host, port)) = authority.split_once(':') else {
+        return Some((authority, 443));
+    };
+    if port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((host, port.parse().ok()?))
+}
+
+/// The port of the address of a package repository: an `https://` URL, also
+/// with `sparse+` or `registry+` before it. `None` when it cannot be read.
+pub fn repository_port(url: &str) -> Option<u32> {
+    let url = url
+        .strip_prefix("sparse+")
+        .or_else(|| url.strip_prefix("registry+"))
+        .unwrap_or(url);
+    host_and_port(url.strip_prefix("https://")?).map(|(_, port)| port)
+}
+
 /// The host of a Cargo registry URL: `sparse+https://host[:port]/...` or
 /// `registry+https://host[:port]/...`. The authority is read strictly: it
 /// ends at the first `/`, `?` or `#`, holds no `@` (so no credentials end up
@@ -3490,19 +3517,7 @@ pub fn cargo_registry_host(url: &str) -> Option<&str> {
     if sparse && !rest.ends_with('/') {
         return None;
     }
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.contains('@') {
-        return None;
-    }
-    let (host, port) = match authority.split_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (authority, None),
-    };
-    if let Some(port) = port
-        && (port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return None;
-    }
+    let (host, _) = host_and_port(rest)?;
     is_host_name(host).then_some(host)
 }
 
@@ -3518,19 +3533,7 @@ pub fn https_url_host(url: &str) -> Option<String> {
         return None;
     }
     let rest = url.strip_prefix("https://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.contains('@') {
-        return None;
-    }
-    let (host, port) = match authority.split_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (authority, None),
-    };
-    if let Some(port) = port
-        && (port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return None;
-    }
+    let (host, _) = host_and_port(rest)?;
     let host = host.to_ascii_lowercase();
     is_host_name(&host).then_some(host)
 }
@@ -3579,7 +3582,7 @@ fn as_numbers(version: &str) -> [u32; 3] {
 /// Whether a build unit can be shown `path` as it is written: absolute,
 /// below `/`, without `.`, `..`, a trailing `/`, a `:` (which separates
 /// paths) or a control character.
-fn is_plain_path(path: &Path) -> bool {
+pub(crate) fn is_plain_path(path: &Path) -> bool {
     path.to_str().is_some_and(|text| {
         text.strip_prefix('/').is_some_and(|rest| {
             rest.split('/')
@@ -6337,6 +6340,12 @@ impl HubConfig {
                     .to_owned(),
             );
         }
+        if self.elixir.migrate_timeout > self.limits.run_timeout {
+            warnings.push(format!(
+                "elixir.migrate_timeout is {}, and limits.run_timeout is {}: no run may take longer than limits.run_timeout, so a migration is ended after {}. Raise limits.run_timeout, or lower elixir.migrate_timeout.",
+                self.elixir.migrate_timeout, self.limits.run_timeout, self.limits.run_timeout
+            ));
+        }
         if self.safeguards.allow_unprotected {
             warnings.push(
                 "[safeguards] allow_unprotected is set: NOT FOR PRODUCTION. The safeguards of a backend whose content runs as the Hub's user are lifted: every publisher gets every external token, and secrets, integrations and connections are stored where any content can read them. Remove it before anything of value is stored."
@@ -8028,6 +8037,23 @@ path = "/usr/bin/python3.12"
         );
     }
 
+    #[test]
+    fn a_migration_that_may_take_longer_than_any_run_is_warned_about() {
+        let with = |time: &str| {
+            let text = format!("{MINIMAL}\n[elixir]\nmigrate_timeout = \"{time}\"\n");
+            HubConfig::parse(&text).unwrap()
+        };
+        let most = with("10m").limits.run_timeout;
+        assert!(with(&most.to_string()).warnings().is_empty());
+        let warnings = with("30d").warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("elixir.migrate_timeout is 30d")
+                && warnings[0].contains(&format!("limits.run_timeout is {most}")),
+            "{warnings:?}"
+        );
+    }
+
     /// The commented tables of the example can be used as they stand, and
     /// show the defaults.
     #[test]
@@ -8394,6 +8420,17 @@ path = "/usr/bin/python3.12"
             Some("crates.example.test")
         );
         assert_eq!(cargo_registry_host("sparse+https://a@b.test/"), None);
+        for (url, port) in [
+            ("sparse+https://crates.example.test:8443/index/", Some(8443)),
+            ("registry+https://crates.example.test/a:1", Some(443)),
+            ("https://hex.example.test:443", Some(443)),
+            ("https://hex.example.test:99999/", Some(99999)),
+            ("https://a@hex.example.test:8443/", None),
+            ("https://[::1]:8443/", None),
+            ("http://hex.example.test:8443/", None),
+        ] {
+            assert_eq!(repository_port(url), port, "{url}");
+        }
     }
 
     #[test]

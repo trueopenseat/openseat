@@ -11,6 +11,7 @@ mod environments;
 mod events;
 mod foreign;
 mod galaxies;
+mod generated;
 mod hooks;
 mod host_accounts;
 mod hub_socket;
@@ -203,6 +204,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (
         41,
         include_str!("../../migrations/sqlite/0041_volume_former_users.sql"),
+    ),
+    (
+        42,
+        include_str!("../../migrations/sqlite/0042_generated_values.sql"),
     ),
 ];
 

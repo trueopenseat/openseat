@@ -161,6 +161,7 @@ mod tests {
             DeploymentState::Converting,
             DeploymentState::Planning,
             DeploymentState::Restoring,
+            DeploymentState::Migrating,
             DeploymentState::Starting,
             DeploymentState::Activating,
             DeploymentState::Cancelled,
@@ -261,6 +262,15 @@ mod tests {
             assert_eq!(shown.version, Some(7));
             assert_eq!(shown.error.as_deref(), Some("deploy.interrupted"));
             assert_eq!(body.occurred_at.as_millis(), 2);
+            // A migration that failed is named by its code alone (EL5).
+            let migration = Deployment {
+                error_code: Some(openseat_types::ErrorCode::DeployMigrationFailed),
+                ..deployment.clone()
+            };
+            let body = deployment_ended(DeliveryId::new(), &facts(), &migration, None);
+            let shown = body.deployment.unwrap();
+            assert_eq!(shown.error.as_deref(), Some("deploy.migration_failed"));
+            assert_eq!(shown.state, "failed");
             // The repository's name is a publisher's word: not in the body.
             assert!(
                 !text(&deployment_ended(

@@ -8,7 +8,8 @@ use crate::convert::{Declaration, SettingInfo, match_from, no_steps_for_programs
 use crate::engine::{self, Failed, Failure, Limits, Listing, PlanInput};
 use openseat_types::params::ParamDecls;
 use openseat_types::plan::{
-    EnvironmentPlan, ParamDelivery, SlotUnit, VersionPlan, uploaded_path_refused,
+    EnvironmentPlan, ParamDelivery, SlotUnit, VersionPlan, mix_options_refused,
+    uploaded_path_refused,
 };
 use openseat_types::ports::BundleFacts;
 use openseat_types::project::RuntimeTable;
@@ -84,6 +85,10 @@ pub struct Platform {
     /// configuration's order: `ctx.platform.rust`.
     #[serde(default)]
     pub rust_versions: Vec<String>,
+    /// The `version` texts of the listed Elixir toolchains, in the
+    /// configuration's order: `ctx.platform.elixir`.
+    #[serde(default)]
+    pub elixir_versions: Vec<String>,
 }
 
 /// A content type that fits a bundle.
@@ -132,10 +137,39 @@ fn tools_listed(subject: &str, plan: &VersionPlan, platform: &Platform) -> Resul
     Ok(())
 }
 
+/// The built-in type whose plan may have a `before_start` (EL5).
+const ELIXIR_TYPE: &str = "elixir";
+
+/// Refuses a `before_start` in the plan of any type but the built-in
+/// `elixir`. What it does to the space's data is not undone by a rollback,
+/// so it is not a part of the interface that an operator's definition has.
+fn before_start_of_ours(
+    subject: &str,
+    content_type: &str,
+    origin: Origin,
+    plan: &VersionPlan,
+) -> Result<()> {
+    let given = match plan {
+        VersionPlan::Service(plan) => plan.before_start.is_some(),
+        VersionPlan::Job(_) => false,
+    };
+    if given && !(origin == Origin::Builtin && content_type == ELIXIR_TYPE) {
+        return Err(Error::new(
+            ErrorCode::PlanScriptError,
+            format!(
+                "{subject}: before_start in service_plan() is only for the built-in type \
+                 `{ELIXIR_TYPE}`"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// What `convert.rs` holds a plan made in this process to about its
 /// program, asked again of a plan that another process made: only the Hub
 /// says that an uploaded program was checked, its path is a plain one of the
-/// bundle, and neither it nor a Rust build takes steps. Whether the bundle
+/// bundle, the options of an Elixir project are ones that `elixir_mix(...)`
+/// accepts, and none of these environments takes steps. Whether the bundle
 /// has the file is seen when the Hub opens it.
 fn program_as_declared(subject: &str, plan: &VersionPlan) -> Result<()> {
     let refused = |why: String| {
@@ -160,6 +194,22 @@ fn program_as_declared(subject: &str, plan: &VersionPlan) -> Result<()> {
                 path.escape_default()
             ));
         }
+    }
+    if let EnvironmentPlan::ElixirMix {
+        lockfile: _,
+        elixir,
+        tool_versions,
+        release,
+        assets,
+    } = environment
+        && let Some(why) = mix_options_refused(
+            elixir.as_deref(),
+            tool_versions.as_deref(),
+            release.as_deref(),
+            assets.as_deref(),
+        )
+    {
+        return refused(why);
     }
     no_steps_for_programs(environment, plan.build().len()).or_else(refused)
 }
@@ -668,6 +718,7 @@ impl Registry {
                         error
                     })?;
                     program_as_declared(&subject, &plan)?;
+                    before_start_of_ours(&subject, content_type, definition.origin, &plan)?;
                     tools_listed(&subject, &plan, platform)?;
                     params_fit(&subject, &plan, space)?;
                     let unstable = unstable
@@ -719,6 +770,7 @@ impl Registry {
                 error
             },
         )?;
+        before_start_of_ours(&subject, content_type, definition.origin, &plan)?;
         tools_listed(&subject, &plan, platform)?;
         params_fit(&subject, &plan, space)?;
         Ok((plan, unstable))

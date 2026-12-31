@@ -25,6 +25,7 @@ use crate::probe;
 use crate::proc::{Liveness, liveness, read_stat, signal_group};
 use crate::runs::{self, OutputLimits};
 use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::helper_protocol::RUN_STOP_TIME;
 use openseat_types::id::{InstanceId, SpaceId, VolumeId};
 use openseat_types::paths::{Layout, SOCKET_NAME};
 use openseat_types::spec::{
@@ -939,7 +940,10 @@ impl ProcessBackend {
                 }),
                 Ok(Err(_)) => None,
                 Err(_) => {
-                    // The time limit: the whole group, by force.
+                    // The time limit: the whole group is asked to end, and
+                    // ended by force after the stop time of a run's unit.
+                    signal_group(pid, Signal::TERM);
+                    let _ = tokio::time::timeout(RUN_STOP_TIME, child.wait()).await;
                     signal_group(pid, Signal::KILL);
                     let _ = child.wait().await;
                     Some(RunResultFile {
@@ -1151,7 +1155,14 @@ impl ProcessBackend {
     }
 }
 
-crate::backend::environments_of_backend!(ProcessBackend);
+crate::backend::environments_of_backend!(ProcessBackend, {
+    fn able_to_build(
+        &self,
+        _: &openseat_types::plan::EnvironmentPlan,
+    ) -> crate::backend::BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+});
 
 /// Makes the runtime directory of an instance, and the directory that
 /// holds it. Creating the directory is also the check that the id is

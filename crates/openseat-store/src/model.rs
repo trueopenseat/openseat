@@ -1568,6 +1568,7 @@ text_enum! {
         Converting => "converting",
         Planning => "planning",
         Restoring => "restoring",
+        Migrating => "migrating",
         Starting => "starting",
         Activating => "activating",
         Succeeded => "succeeded",
@@ -1623,6 +1624,7 @@ pub enum EnvironmentKind {
     RRenv,
     RustCargo,
     PrebuiltBinary,
+    ElixirMix,
     /// A kind this release does not know.
     Unknown,
 }
@@ -1630,11 +1632,12 @@ pub enum EnvironmentKind {
 impl EnvironmentKind {
     /// Every kind this release knows. A new kind is added here, and the
     /// listing of the environments that can be removed follows from it.
-    pub const KNOWN: [EnvironmentKind; 4] = [
+    pub const KNOWN: [EnvironmentKind; 5] = [
         EnvironmentKind::PythonUv,
         EnvironmentKind::RRenv,
         EnvironmentKind::RustCargo,
         EnvironmentKind::PrebuiltBinary,
+        EnvironmentKind::ElixirMix,
     ];
 
     /// The known words, for a query that must leave out the rows of a kind
@@ -1654,6 +1657,7 @@ impl EnvironmentKind {
             EnvironmentKind::RRenv => "r_renv",
             EnvironmentKind::RustCargo => "rust_cargo",
             EnvironmentKind::PrebuiltBinary => "prebuilt_binary",
+            EnvironmentKind::ElixirMix => "elixir_mix",
             EnvironmentKind::Unknown => "unknown",
         }
     }
@@ -1673,6 +1677,7 @@ impl EnvironmentKind {
             "r_renv" => Some(EnvironmentKind::RRenv),
             "rust_cargo" => Some(EnvironmentKind::RustCargo),
             "prebuilt_binary" => Some(EnvironmentKind::PrebuiltBinary),
+            "elixir_mix" => Some(EnvironmentKind::ElixirMix),
             _ => None,
         }
     }
@@ -2250,6 +2255,18 @@ pub struct Secret {
     pub ciphertext: Vec<u8>,
 }
 
+/// A value the Hub made for a space, such as its `SECRET_KEY_BASE`: sealed
+/// as a secret is, and not one of the space's secrets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GeneratedValue {
+    pub space_id: SpaceId,
+    pub name: String,
+    pub created_at: Millis,
+    /// The key the value is encrypted with.
+    pub key_id: String,
+    pub ciphertext: Vec<u8>,
+}
+
 /// One change to a space's secrets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecretChange {
@@ -2376,6 +2393,9 @@ pub struct Version {
     /// The version of the content-type definition that made the plan.
     pub definition_version: String,
     pub environment_id: Option<EnvironmentId>,
+    /// The version of its interpreter or toolchain, to be shown; nothing is
+    /// chosen by it. Of Elixir it is the text of [`elixir_version_text`]. A
+    /// node of a release before that text shows it as it is.
     pub interpreter_version: Option<String>,
     pub interpreter_path: Option<String>,
     /// The space settings the version was activated with.
@@ -2394,6 +2414,29 @@ pub struct Version {
     /// §7). The version is listed, but it is never run and never made
     /// active; its column holds a stand-in value. Not stored.
     pub not_understood: Option<&'static str>,
+}
+
+/// What comes before the version of Erlang/OTP in [`elixir_version_text`].
+const ERLANG: &str = " (Erlang/OTP ";
+
+/// The versions of Elixir and Erlang/OTP that a version was built with, as
+/// [`Version::interpreter_version`] keeps them: `1.18.4 (Erlang/OTP 27.3.4)`.
+/// [`read_elixir_version`] reads it.
+pub fn elixir_version_text(elixir: &str, otp: &str) -> String {
+    if otp.is_empty() {
+        return elixir.to_owned();
+    }
+    format!("{elixir}{ERLANG}{otp})")
+}
+
+/// The versions of Elixir and Erlang/OTP of a text that
+/// [`elixir_version_text`] wrote. Any other text, such as the bare version of
+/// Elixir that was stored before, is given back whole, without the second.
+pub fn read_elixir_version(text: &str) -> (&str, Option<&str>) {
+    text.strip_suffix(')')
+        .and_then(|text| text.split_once(ERLANG))
+        .filter(|(elixir, otp)| !elixir.is_empty() && !otp.is_empty() && !otp.contains(['(', ')']))
+        .map_or((text, None), |(elixir, otp)| (elixir, Some(otp)))
 }
 
 /// A restored environment.
@@ -2660,7 +2703,8 @@ impl TakeGate {
 pub enum Taken {
     /// The run is `running` and names the taker. The stored row.
     Yes(Run),
-    /// The space's limits allow no further run now. Nothing is written.
+    /// The space's limits allow no further run now, or a migration may not
+    /// run now (see `RunRepo::take_run`). Nothing is written.
     NoRoom,
     /// The run does not wait any more as the taker read it: it was
     /// taken, cancelled or changed. Nothing is written.
@@ -2786,6 +2830,10 @@ pub struct EndWrites {
     /// A run that tries this one again, inserted in the same transaction.
     /// When it cannot be stored, the rows of `mail` are written instead.
     pub retry: Option<Run>,
+    /// The run's unit, when it may still be going: recorded in the same
+    /// transaction, so that the end is never stored without it, nor the
+    /// record without the end (EL5).
+    pub unit: Option<StrayUnit>,
 }
 
 /// What the update that recorded the end of a run wrote.
@@ -4111,13 +4159,15 @@ mod environment_kind_tests {
             EnvironmentKind::RRenv,
             EnvironmentKind::RustCargo,
             EnvironmentKind::PrebuiltBinary,
+            EnvironmentKind::ElixirMix,
             EnvironmentKind::Unknown,
         ] {
             let known = match kind {
                 EnvironmentKind::PythonUv
                 | EnvironmentKind::RRenv
                 | EnvironmentKind::RustCargo
-                | EnvironmentKind::PrebuiltBinary => true,
+                | EnvironmentKind::PrebuiltBinary
+                | EnvironmentKind::ElixirMix => true,
                 EnvironmentKind::Unknown => false,
             };
             assert_eq!(EnvironmentKind::KNOWN.contains(&kind), known, "{kind:?}");
@@ -4151,6 +4201,33 @@ mod owner_tests {
             assert_eq!(owner.user(), None, "{owner:?}");
             assert!(!owner.is_user(a), "{owner:?}");
             assert!(!owner.is_user(b), "{owner:?}");
+        }
+    }
+
+    #[test]
+    fn the_versions_of_elixir_and_erlang_are_read_as_they_were_written() {
+        use super::{elixir_version_text, read_elixir_version};
+        for (elixir, otp) in [
+            ("1.18.4", "27.3.4"),
+            ("1.19.0-rc.1", "28"),
+            ("main", "27.3.4.21"),
+        ] {
+            let text = elixir_version_text(elixir, otp);
+            assert_eq!(text, format!("{elixir} (Erlang/OTP {otp})"));
+            assert_eq!(read_elixir_version(&text), (elixir, Some(otp)));
+        }
+        assert_eq!(elixir_version_text("1.18.4", ""), "1.18.4");
+        // A version stored before, and texts nobody here wrote.
+        for text in [
+            "1.18.4",
+            "",
+            "1.18.4 (Erlang/OTP )",
+            " (Erlang/OTP 27)",
+            "1.18.4 (Erlang/OTP 27",
+            "1.18.4 (Erlang/OTP 27) (Erlang/OTP 28)",
+            "1.18.4 (something else)",
+        ] {
+            assert_eq!(read_elixir_version(text), (text, None), "{text}");
         }
     }
 }

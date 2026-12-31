@@ -10,6 +10,7 @@
 
 pub mod cargo_lock;
 pub mod elf;
+pub mod elixir_mix;
 pub mod elixir_toolchain;
 pub mod interpreters;
 pub mod lock_hosts;
@@ -19,6 +20,7 @@ pub mod python_uv;
 pub mod r_renv;
 pub mod rust_cargo;
 pub mod toolchain;
+mod two_phase;
 
 use crate::backend::{
     BoxFuture, EnvKind, EnvironmentRef, EnvironmentSpec, Interpreter, LogSink, io_error,
@@ -161,6 +163,9 @@ pub struct KeyInput<'a> {
     /// what it was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rust: Option<RustKey<'a>>,
+    /// What only an Elixir environment's key covers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elixir: Option<ElixirKey<'a>>,
 }
 
 /// The parts of a Rust environment's key besides the common ones.
@@ -175,6 +180,29 @@ pub struct RustKey<'a> {
     /// The vendor directory, or empty.
     pub vendor: &'a str,
     pub registries: &'a [String],
+}
+
+/// The parts of an Elixir environment's key besides the common ones. The
+/// version of Elixir itself is [`KeyInput::tool_version`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ElixirKey<'a> {
+    /// The platform's C library: `glibc 2.39`, or `none`.
+    pub libc: &'a str,
+    /// The digest of the sources a build copies.
+    pub source: &'a str,
+    /// The version of Erlang/OTP, and the directory it is in: the release
+    /// contains a copy of it.
+    pub otp: &'a str,
+    pub erlang_path: &'a str,
+    pub hex: &'a str,
+    /// The SHA-256 of Rebar.
+    pub rebar: &'a str,
+    /// The name, the version and the SHA-256 of each asset tool.
+    pub tools: &'a [[&'a str; 3]],
+    /// The release to build, or empty.
+    pub release: &'a str,
+    /// The task that builds the assets, or empty.
+    pub assets: &'a str,
 }
 
 /// The environment key: SHA-256, as lower-case hexadecimal, over the parts
@@ -199,6 +227,9 @@ pub fn environment_key(input: &KeyInput<'_>) -> String {
     part("platform.arch", &input.platform.arch);
     if let Some(rust) = &input.rust {
         part("platform.libc", rust.libc);
+    }
+    if let Some(elixir) = &input.elixir {
+        part("platform.libc", elixir.libc);
     }
     if let Some(image) = input.image {
         part("platform.image", image);
@@ -227,6 +258,21 @@ pub fn environment_key(input: &KeyInput<'_>) -> String {
         for registry in rust.registries {
             part("registry", registry);
         }
+    }
+    if let Some(elixir) = &input.elixir {
+        part("source", elixir.source);
+        part("erlang.version", elixir.otp);
+        part("erlang.path", elixir.erlang_path);
+        part("hex", elixir.hex);
+        part("rebar", elixir.rebar);
+        part("tools", &elixir.tools.len().to_string());
+        for [name, version, sha256] in elixir.tools {
+            part("tool.name", name);
+            part("tool.version", version);
+            part("tool.sha256", sha256);
+        }
+        part("release", elixir.release);
+        part("assets", elixir.assets);
     }
     hex(&hasher.finalize())
 }
@@ -288,7 +334,8 @@ pub struct EnvRecord {
 pub fn kind_uses_libc(kind: EnvKind) -> bool {
     match kind {
         EnvKind::PythonUvLock | EnvKind::PythonPylock | EnvKind::RRenv => false,
-        EnvKind::RustCargo | EnvKind::PrebuiltBinary => true,
+        // A release holds the host's own build of Erlang.
+        EnvKind::RustCargo | EnvKind::PrebuiltBinary | EnvKind::ElixirMix => true,
     }
 }
 
@@ -400,9 +447,9 @@ pub struct BuildSettings {
     /// The program Cargo asks for a private registry's token. Never set
     /// from the configuration: a test of the whole flow names its own.
     pub credential_shim: String,
-    /// The ports a Rust build's own proxy lets Cargo connect to. It applies
-    /// on the `process` backend only, and exists for tests, which cannot
-    /// bind port 443. A port below 1024 other than 443 is refused.
+    /// The ports that the proxy of a Rust or an Elixir build connects to. The
+    /// Hub sets 443 alone; the others are for tests, which cannot bind that
+    /// one. A port below 1024 other than 443 is refused.
     pub proxy_ports: Vec<u16>,
     /// The time limit of one build.
     pub timeout: Duration,
@@ -417,6 +464,9 @@ pub struct BuildSettings {
     pub max_elixir_concurrent: usize,
     /// What one Elixir build may use (`[builds.elixir]`).
     pub elixir_limits: ElixirLimits,
+    /// The program that fetches the packages of an Elixir build and names
+    /// its release. Where the packages put it; only a test names another.
+    pub mix_program: PathBuf,
     /// The backend kind, which is part of every key.
     pub backend: String,
     /// Variables added to every build's environment by the operator, such
@@ -459,6 +509,7 @@ impl Default for BuildSettings {
             rust_limits: RustLimits::default(),
             max_elixir_concurrent: 1,
             elixir_limits: ElixirLimits::default(),
+            mix_program: PathBuf::from(MIX_PROGRAM),
             backend: "process".to_owned(),
             extra_env: BTreeMap::new(),
             python_scripts: Vec::new(),
@@ -512,6 +563,9 @@ pub struct BuildJob {
     /// What a sandbox that holds the commands needs of a Rust build: the
     /// phase, the toolchain and the selection. `None` for every other kind.
     pub rust: Option<openseat_types::helper_protocol::RustStart>,
+    /// What a phase of an Elixir build needs besides, for a runner whose own
+    /// helper starts it. `None` for every other kind.
+    pub elixir: Option<openseat_types::helper_protocol::ElixirStart>,
 }
 
 /// The largest size a build's directories had at one of the measures.
@@ -578,8 +632,8 @@ pub fn disk_is_low(dir: &Path) -> bool {
 /// space, the bundle and every step, and the environment is private to
 /// the space (core specification, section 7). Without steps the spec is
 /// returned as it is, with the key every release has computed.
-/// A Rust environment is the Hub's own build, and an uploaded program is
-/// not built at all: neither takes steps.
+/// A Rust or an Elixir environment is the Hub's own build, and an uploaded
+/// program is not built at all: none of them takes steps.
 pub fn refuse_steps_for_programs(plan: &EnvironmentPlan, steps: &[PlanStep]) -> Result<()> {
     let why = match plan {
         EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. } => return Ok(()),
@@ -588,6 +642,9 @@ pub fn refuse_steps_for_programs(plan: &EnvironmentPlan, steps: &[PlanStep]) -> 
         }
         EnvironmentPlan::PrebuiltBinary { .. } => {
             "prebuilt_binary() takes no build steps; the program is not built here"
+        }
+        EnvironmentPlan::ElixirMix { .. } => {
+            "elixir_mix() takes no build steps; the build is the Hub's"
         }
     };
     if steps.is_empty() {
@@ -606,13 +663,15 @@ pub fn uploaded_program_refused() -> Error {
     )
 }
 
-/// Refuses, on a backend of a `kind` that neither builds Rust nor runs an
-/// uploaded program, a plan whose environment is one program (RS-32).
+/// Refuses, on a backend of a `kind` that neither builds Rust or Elixir nor
+/// runs an uploaded program, a plan whose environment is one program (RS-32,
+/// EL-20).
 pub(crate) fn refuse_programs(plan: &EnvironmentPlan, kind: &str) -> Result<()> {
     match plan {
         EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. } => Ok(()),
         EnvironmentPlan::RustCargo { .. } => Err(rust_cargo::rust_refused(kind)),
         EnvironmentPlan::PrebuiltBinary { .. } => Err(uploaded_program_refused()),
+        EnvironmentPlan::ElixirMix { .. } => Err(elixir_mix::elixir_refused(kind)),
     }
 }
 
@@ -692,14 +751,18 @@ pub enum BuildOutcome {
 }
 
 impl BuildOutcome {
-    /// The outcome of a phase of a two-phase build: a failure, a disk stop
-    /// or a memory stop of the phase is reported as that phase's number.
-    fn plain_to(self, phase: usize) -> Self {
+    /// The outcome of a phase of a two-phase build, whose steps are counted
+    /// on from `first`: 0 for the fetch, which has one step, and 1 for the
+    /// compile.
+    fn counted_from(self, first: usize) -> Self {
         match self {
-            BuildOutcome::Failed { code, .. } => BuildOutcome::Failed { step: phase, code },
-            BuildOutcome::DiskLimit { .. } => BuildOutcome::DiskLimit { step: phase },
-            BuildOutcome::DiskLow { .. } => BuildOutcome::DiskLow { step: phase },
-            BuildOutcome::OutOfMemory { .. } => BuildOutcome::OutOfMemory { step: phase },
+            BuildOutcome::Failed { step, code } => BuildOutcome::Failed {
+                step: first + step,
+                code,
+            },
+            BuildOutcome::DiskLimit { step } => BuildOutcome::DiskLimit { step: first + step },
+            BuildOutcome::DiskLow { step } => BuildOutcome::DiskLow { step: first + step },
+            BuildOutcome::OutOfMemory { step } => BuildOutcome::OutOfMemory { step: first + step },
             other => other,
         }
     }
@@ -971,11 +1034,12 @@ pub trait BuildRunner: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
-    /// Runs the two phases of a Rust build: `fetch` (when there is one),
-    /// then `close`, which ends the build's proxy, then `compile`. A failure
-    /// of `fetch` is `Failed { step: 0, .. }` and `compile` is not run; a
-    /// failure of `compile` is `Failed { step: 1, .. }`. A runner that does
-    /// not build Rust refuses.
+    /// Runs the two phases of a Rust or an Elixir build: `fetch` (when there
+    /// is one), then `close`, which ends the build's proxy, then `compile`. A
+    /// failure of `fetch` is `Failed { step: 0, .. }` and `compile` is not
+    /// run; a failure of a step of `compile` is `Failed { step, .. }` with
+    /// its place in `compile.steps` and one more. A runner that builds
+    /// neither refuses.
     fn run_two_phases(
         &self,
         fetch: Option<&BuildJob>,
@@ -986,7 +1050,7 @@ pub trait BuildRunner: Send + Sync {
         async {
             Err(Error::new(
                 ErrorCode::PlanToolUnavailable,
-                "this backend does not build Rust environments",
+                "this backend does not build Rust or Elixir environments",
             ))
         }
     }
@@ -1071,6 +1135,9 @@ pub struct Resolved {
     pub interpreter: Interpreter,
 }
 
+/// Where the packages of a release put `openseat-mix`.
+pub const MIX_PROGRAM: &str = "/usr/lib/openseat/openseat-mix";
+
 /// Runs a build as plain child processes of the Hub: no sandbox, the Hub's
 /// user, the Hub's network. Only the `process` backend uses it.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1090,7 +1157,7 @@ impl BuildRunner for LocalRunner {
         // One deadline for both phases: the compile has what is left.
         let deadline = Instant::now() + fetch.map_or(compile.timeout, |f| f.timeout);
         if let Some(fetch) = fetch {
-            match self.run(fetch).await?.plain_to(0) {
+            match self.run(fetch).await?.counted_from(0) {
                 BuildOutcome::Succeeded => {}
                 other => {
                     // The proxy is stopped by the caller, which holds it.
@@ -1106,7 +1173,7 @@ impl BuildRunner for LocalRunner {
         }
         let mut compile = compile.clone();
         compile.timeout = compile.timeout.min(left);
-        Ok(self.run(&compile).await?.plain_to(1))
+        Ok(self.run(&compile).await?.counted_from(1))
     }
 
     async fn run(&self, job: &BuildJob) -> Result<BuildOutcome> {
@@ -1123,18 +1190,30 @@ impl BuildRunner for LocalRunner {
         });
         let all: Vec<(BuildStep, Option<(usize, &PlanStep)>)> = own.chain(extra).collect();
         for (n, (step, plan_step)) in all.iter().enumerate() {
-            // A Rust build shows the program's name, not where the
-            // operator keeps the toolchain.
-            let program = if job.kind == EnvKind::RustCargo {
-                step.program.file_name().map_or_else(
-                    || step.program.display().to_string(),
-                    |n| n.to_string_lossy().into_owned(),
-                )
-            } else {
-                step.program.display().to_string()
+            // A Rust or an Elixir build shows the program's name, not where
+            // the operator keeps the toolchain; an Elixir build no place of
+            // the Hub's either.
+            let last_part = |text: &str| {
+                Path::new(text)
+                    .file_name()
+                    .map_or_else(|| text.to_owned(), |n| n.to_string_lossy().into_owned())
             };
+            let elixir = job.kind == EnvKind::ElixirMix;
+            let program = step.program.display().to_string();
+            let program = if elixir || job.kind == EnvKind::RustCargo {
+                last_part(&program)
+            } else {
+                program
+            };
+            let args = step.args.iter().map(|arg| {
+                if elixir && arg.starts_with('/') {
+                    last_part(arg)
+                } else {
+                    arg.clone()
+                }
+            });
             let shown = std::iter::once(program)
-                .chain(step.args.iter().cloned())
+                .chain(args)
                 .collect::<Vec<_>>()
                 .join(" ");
             let mut variables = BTreeMap::new();
@@ -1171,6 +1250,9 @@ impl BuildRunner for LocalRunner {
                 .process_group(0)
                 .spawn()
                 .map_err(|e| {
+                    if elixir && let Some(error) = elixir_mix::not_installed(&step.program, &e) {
+                        return error;
+                    }
                     Error::new(
                         ErrorCode::RestorePackageBuildFailed,
                         format!(
@@ -1183,6 +1265,11 @@ impl BuildRunner for LocalRunner {
             // If the caller gives up, the build's processes must not stay.
             let mut guard =
                 KillGroupOnDrop::new(child.id().and_then(|pid| i32::try_from(pid).ok()));
+            // Erlang gives each program it starts a session of its own, which
+            // the group's end does not reach. They have the build's home.
+            if elixir && let Some(home) = variables.get("HOME") {
+                guard = guard.with_home(home);
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             let ended = {
                 let waiting = tokio::time::timeout(left, child.wait());
@@ -1241,6 +1328,11 @@ impl BuildRunner for LocalRunner {
                         format!("{:.1}", limit as f64 / (1u64 << 30) as f64)
                     };
                     let low = size.is_none();
+                    let key = if elixir {
+                        "builds.elixir.disk"
+                    } else {
+                        "builds.rust.disk"
+                    };
                     let line = if size.is_none() {
                         "openseat: the disk has too little free space (less than 1 GiB or \
                          5 %); the build is stopped"
@@ -1251,8 +1343,7 @@ impl BuildRunner for LocalRunner {
                             .to_owned()
                     } else {
                         format!(
-                            "openseat: the build wrote more than {gib} GiB (builds.rust.disk); it \
-                         is stopped"
+                            "openseat: the build wrote more than {gib} GiB ({key}); it is stopped"
                         )
                     };
                     let _ = logs::append_line(&job.log, &line);
@@ -1646,6 +1737,16 @@ impl EnvBuilder {
                 }
                 return self.plan_prebuilt(plan, bundle_dir, space_id);
             }
+            // An Elixir one is as a Rust one is.
+            EnvironmentPlan::ElixirMix { .. } => {
+                if image.is_some() {
+                    return Err(Error::new(
+                        ErrorCode::PlanToolUnavailable,
+                        "an Elixir environment is not built in an image in this release. Deploy it on a `systemd` or `process` backend",
+                    ));
+                }
+                return self.plan_elixir(plan, bundle_dir, space_id);
+            }
         };
         let kind = Path::new(lockfile_name)
             .file_name()
@@ -1675,15 +1776,8 @@ impl EnvBuilder {
                      CRAN-like repository and adds its host to `repositories.allowed_hosts`",
                 ));
             }
-            let r_host = lock_hosts::host_of(&self.settings.r_repository).map_err(|why| {
-                Error::new(
-                    ErrorCode::RestoreRepositoryDenied,
-                    format!(
-                        "`repositories.r` is `{}`, which {why}; set it to an https URL",
-                        self.settings.r_repository
-                    ),
-                )
-            })?;
+            let r_host = lock_hosts::r_host(&self.settings.r_repository)
+                .map_err(|why| Error::new(ErrorCode::RestoreRepositoryDenied, why))?;
             if !self
                 .settings
                 .allowed_hosts
@@ -1747,6 +1841,7 @@ impl EnvBuilder {
             private_space_id,
             image,
             rust: None,
+            elixir: None,
         });
         Ok(EnvironmentSpec {
             steps: Vec::new(),
@@ -1763,6 +1858,7 @@ impl EnvBuilder {
             image: image.map(str::to_owned),
             rust: None,
             prebuilt: None,
+            elixir: None,
         })
     }
 
@@ -1989,6 +2085,7 @@ impl EnvBuilder {
         let turn = match spec.kind {
             EnvKind::PrebuiltBinary => None,
             EnvKind::RustCargo => Some(TurnKind::Rust),
+            EnvKind::ElixirMix => Some(TurnKind::Elixir),
             EnvKind::PythonUvLock | EnvKind::PythonPylock | EnvKind::RRenv => {
                 Some(TurnKind::Common)
             }
@@ -2027,9 +2124,11 @@ impl EnvBuilder {
         // From here on, what lies at the key's place is not believed to be
         // finished until the Hub has finished it.
         let note = building_path(&env_dir, &spec.key);
+        let build_dir = self.layout.build(spec.build_id);
         let mut cut_off = CutOff {
             key: spec.key.clone(),
             env_dir: env_dir.clone(),
+            build_dir: build_dir.clone(),
             aside: aside.clone(),
             build: spec.build_id,
             discard: Some(discard(spec.build_id)),
@@ -2040,7 +2139,6 @@ impl EnvBuilder {
         write_note(&note, spec.build_id)
             .map_err(|e| io_error("cannot write the note of a build", &e))?;
 
-        let build_dir = self.layout.build(spec.build_id);
         let log_path = logs::build_log(&self.layout, spec.build_id);
         let result = self
             .build(&spec, &env_dir, &build_dir, &log_path, &log, runner, &lease)
@@ -2214,6 +2312,7 @@ impl EnvBuilder {
             disk_limit: None,
             watch: None,
             rust: None,
+            elixir: None,
         };
 
         let forwarded = Arc::new(AtomicU64::new(0));
@@ -2302,6 +2401,12 @@ impl EnvBuilder {
             )
             .await;
         }
+        if spec.kind == EnvKind::ElixirMix {
+            return elixir_mix::build(
+                self, spec, env_dir, build_dir, log_path, sink, runner, lease,
+            )
+            .await;
+        }
         // It has no lockfile, and no build unit is started for it.
         if spec.kind == EnvKind::PrebuiltBinary {
             return prebuilt::copy_prebuilt(self, spec, env_dir, log_path, sink, lease).await;
@@ -2363,6 +2468,7 @@ impl EnvBuilder {
             EnvKind::RRenv => r_renv::job(&inputs)?,
             EnvKind::RustCargo => return Err(rust_cargo::not_built_yet()),
             EnvKind::PrebuiltBinary => return Err(uploaded_program_refused()),
+            EnvKind::ElixirMix => return Err(elixir_mix::built_in_two_phases()),
         };
         job.extra = extra_steps(spec, env_dir)?;
         job.bundle = spec.bundle.clone().filter(|_| !job.extra.is_empty());
@@ -2636,6 +2742,17 @@ pub(crate) fn read_lockfile(path: &Path) -> Result<String> {
     std::fs::read_to_string(path).map_err(|e| missing(format!("cannot be read as text: {e}")))
 }
 
+/// Whether a host the proxy refused was asked for on another port than 443:
+/// the proxy's report then names the port. Such a name cannot stand in
+/// `repositories.allowed_hosts`.
+fn names_a_port(denied: &str) -> bool {
+    denied.contains(':')
+}
+
+/// What to say of such a host.
+const ONLY_PORT_443: &str = "a build reaches port 443 only. Serve it on port 443, for example \
+     behind a reverse proxy, with its host in `repositories.allowed_hosts`";
+
 /// Why a build's command failed, from what the proxy saw and what the tool
 /// printed.
 pub(crate) fn classify_failure(
@@ -2654,14 +2771,15 @@ pub(crate) fn classify_failure(
         "log_tail": last_lines,
     });
     if let Some(host) = proxy.denied.first() {
-        return Error::new(
-            ErrorCode::RestoreRepositoryDenied,
+        let message = if names_a_port(host) {
+            format!("the build tried to reach `{host}`, but {ONLY_PORT_443}")
+        } else {
             format!(
                 "the build tried to reach `{host}`, which is not in \
                  `repositories.allowed_hosts`. Add the host there if packages may come from it"
-            ),
-        )
-        .with_detail(detail);
+            )
+        };
+        return Error::new(ErrorCode::RestoreRepositoryDenied, message).with_detail(detail);
     }
     let lower = tail.to_ascii_lowercase();
     let network_words = [
@@ -2714,7 +2832,8 @@ pub(crate) fn log_tail(path: &Path, bytes: u64) -> String {
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let _ = file.seek(SeekFrom::Start(len.saturating_sub(bytes)));
     let mut data = Vec::new();
-    let _ = file.read_to_end(&mut data);
+    // The build may still be writing.
+    let _ = file.take(bytes).read_to_end(&mut data);
     String::from_utf8_lossy(&data).into_owned()
 }
 
@@ -3163,9 +3282,14 @@ async fn small<T: Send + 'static>(
 /// ([`crate::backend::EnvironmentHold::keep_failed`]): the Hub tries
 /// again at each use of the key and in its housekeeping, until the key is
 /// put right or removed (C129(1)).
+///
+/// The build's scratch directory goes too, whatever became of the rest: it
+/// is the build's own and may be large.
 struct CutOff {
     key: String,
     env_dir: PathBuf,
+    /// The scratch directory.
+    build_dir: PathBuf,
     aside: PathBuf,
     build: BuildId,
     /// The runner's discard of this build: it stops the build first.
@@ -3348,11 +3472,19 @@ impl Drop for CutOff {
             if let Err(e) = healed {
                 self.failed(&e);
             }
+            // Under the key's lock, which this build and what it still has
+            // in other threads hold until they have ended.
+            let (lock, scratch) = (Arc::clone(&self.lock), std::mem::take(&mut self.build_dir));
+            runtime.spawn(async move {
+                let lease = Lease::take(&lock).await;
+                remove_scratch(&scratch, &lease).await;
+            });
             return;
         }
         let mut cut_off = CutOff {
             key: std::mem::take(&mut self.key),
             env_dir: std::mem::take(&mut self.env_dir),
+            build_dir: std::mem::take(&mut self.build_dir),
             aside: std::mem::take(&mut self.aside),
             build: self.build,
             discard: self.discard.take(),
@@ -3387,7 +3519,31 @@ impl Drop for CutOff {
                     }
                 }
             }
+            // Last: the runner's discard has stopped the build.
+            remove_scratch(&cut_off.build_dir, &lease).await;
         });
+    }
+}
+
+/// Removes the scratch directory of a build that was dropped. Its processes
+/// were killed and nobody waited for them, so one may still end a write: it
+/// is tried again for a short time. What stays is removed when the Hub
+/// starts.
+async fn remove_scratch(scratch: &Path, lease: &Lease) {
+    let mut last = None;
+    for wait in [0, 50, 250, 1000, 3000] {
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        let doomed = scratch.to_path_buf();
+        match off_runtime(Some(lease), move || remove_tree(&doomed)).await {
+            Ok(()) => return,
+            Err(e) => last = Some(e),
+        }
+    }
+    if let Some(e) = last {
+        tracing::warn!(
+            "the scratch directory {} of a build that was cut off could not be removed: {e}",
+            scratch.display()
+        );
     }
 }
 
@@ -3554,6 +3710,7 @@ mod tests {
                 private_space_id: self.space,
                 image: self.image.as_deref(),
                 rust: None,
+                elixir: None,
             })
         }
     }
@@ -3587,6 +3744,7 @@ mod tests {
             taking_up: None,
             rust: None,
             prebuilt: None,
+            elixir: None,
         }
     }
 
@@ -3883,6 +4041,7 @@ mod tests {
             disk_limit: limit,
             watch: None,
             rust: None,
+            elixir: None,
         };
         let script = "head -c 4000000 /dev/zero > big; sleep 5";
         let started = Instant::now();
@@ -3934,6 +4093,7 @@ mod tests {
             disk_limit: Some(1_200_000),
             watch: Some(DiskWatch::new(environment, peak.clone())),
             rust: None,
+            elixir: None,
         };
         let outcome = LocalRunner.run(&job).await.unwrap();
         assert_eq!(outcome, BuildOutcome::DiskLimit { step: 0 });
@@ -3967,6 +4127,7 @@ mod tests {
             disk_limit: None,
             watch: None,
             rust: None,
+            elixir: None,
         };
         let good = job(vec![
             step(
@@ -4151,7 +4312,11 @@ mod tests {
             assert!(!kind_uses_libc(kind));
         }
         // The environment of one program is: the program runs with it.
-        for kind in [EnvKind::RustCargo, EnvKind::PrebuiltBinary] {
+        for kind in [
+            EnvKind::RustCargo,
+            EnvKind::PrebuiltBinary,
+            EnvKind::ElixirMix,
+        ] {
             let mut program = with.clone();
             program.kind = kind;
             assert!(kind_uses_libc(kind));
@@ -4166,6 +4331,75 @@ mod tests {
                 ..now(Some(glibc("2.39")))
             }
         ));
+    }
+
+    /// G-6: the keys as the release before `elixir_mix` made them. A change
+    /// to one means that every environment of the kind is built again.
+    #[test]
+    fn the_keys_of_the_other_kinds_are_what_they_were() {
+        let python = Parts::new();
+        assert_eq!(
+            python.key(),
+            "d0bcf799d6098272c891f65b0a0a4519d0e1bab87c6401f03f193aaa27b374a9"
+        );
+        let mut r = Parts::new();
+        r.kind = EnvKind::RRenv;
+        r.version = "4.4.1".into();
+        r.path = "/opt/R/4.4.1/bin/Rscript".into();
+        r.repositories = vec!["https://packagemanager.example/cran".into()];
+        r.tool = "renv 1.1.5".into();
+        assert_eq!(
+            r.key(),
+            "b8f8b0bac685dd26040d009684baa5e3cfdf19f9358444eace4759adfd49f1ff"
+        );
+        let registries = ["crates-io https://index.crates.io".to_owned()];
+        let program = |kind, version, path, tool, rust| {
+            environment_key(&KeyInput {
+                kind,
+                procedure_version: 1,
+                lockfile_sha256: &"aa".repeat(32),
+                interpreter_version: version,
+                interpreter_path: path,
+                platform: &platform(),
+                backend: "systemd",
+                cache: &CacheScope::none(),
+                repositories: &registries,
+                tool_version: tool,
+                private_space_id: Some("0193a5b0-0000-7000-8000-000000000001".parse().unwrap()),
+                image: None,
+                rust: Some(rust),
+                elixir: None,
+            })
+        };
+        let source = "bb".repeat(32);
+        let rust = RustKey {
+            libc: "glibc 2.39",
+            source: &source,
+            selection: "package=\nbin=app\nfeatures=\ndefault_features=true\nprofile=release\n",
+            vendor: "",
+            registries: &registries,
+        };
+        assert_eq!(
+            program(
+                EnvKind::RustCargo,
+                "1.97.0",
+                "/opt/rust/1.97.0/bin/cargo",
+                "rustc 1.97.0",
+                rust
+            ),
+            "0260409ceccfea663118a8398e211bcc96a3166ebafaaa2766d683df5598282e"
+        );
+        let uploaded = RustKey {
+            libc: "glibc 2.39",
+            source: "",
+            selection: "hello",
+            vendor: "",
+            registries: &[],
+        };
+        assert_eq!(
+            program(EnvKind::PrebuiltBinary, "", "", "copy", uploaded),
+            "cfddb027521dbc8b013bf249828e4af7d928f5860f22c373e5bf232ed56c6b91"
+        );
     }
 
     #[test]
@@ -4352,6 +4586,43 @@ mod tests {
         assert!(!env.exists());
         assert!(dir.path().join("target").exists());
         remove_tree(&env).unwrap();
+    }
+
+    /// A name with a port cannot stand in `repositories.allowed_hosts`, so
+    /// no message asks for that.
+    #[test]
+    fn a_refused_port_is_not_said_to_belong_in_allowed_hosts() {
+        let report = |denied: &[&str]| ProxyReport {
+            denied: denied.iter().map(|d| (*d).to_owned()).collect(),
+            unreachable: vec![],
+        };
+        let port = report(&["files.example:8443"]);
+        for e in [
+            classify_failure(0, Some(1), "", &port),
+            two_phase::denied(&port).unwrap(),
+        ] {
+            assert_eq!(e.code, ErrorCode::RestoreRepositoryDenied);
+            for part in [
+                "`files.example:8443`",
+                "a build reaches port 443 only",
+                "reverse proxy",
+            ] {
+                assert!(e.message.contains(part), "{part}: {e}");
+            }
+            assert!(!e.message.contains("add it"), "{e}");
+            assert!(!e.message.contains("Add the host"), "{e}");
+            assert_eq!(e.detail.unwrap()["denied_hosts"][0], "files.example:8443");
+        }
+        // Each kind gets its own advice.
+        let both = two_phase::denied(&report(&["files.example:8443", "evil.example"])).unwrap();
+        assert!(
+            both.message.contains(
+                "a connection to `evil.example` during the fetch; add it to `repositories.allowed_hosts`"
+            ),
+            "{both}"
+        );
+        assert!(both.message.contains("`files.example:8443`"), "{both}");
+        assert!(both.message.contains("port 443 only"), "{both}");
     }
 
     #[test]
@@ -4683,6 +4954,7 @@ mod tests {
             private_space_id: plain.private_space_id,
             image,
             rust: None,
+            elixir: None,
         };
         assert_eq!(plain.key, environment_key(&input(None)));
         assert_eq!(inside.key, environment_key(&input(Some(&id))));
@@ -5092,6 +5364,82 @@ mod tests {
         assert!(starts.try_read().is_ok(), "the hold went with the heal");
     }
 
+    /// A cancelled build whose discard has to wait, as under `systemd`: its
+    /// scratch directory stays while the runner may still stop the build,
+    /// which writes there, and goes once it has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_scratch_of_a_cancelled_build_goes_after_a_discard_that_waits() {
+        for failing in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+            let builder =
+                EnvBuilder::with_platform(layout.clone(), BuildSettings::default(), platform());
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let reached = Arc::new(tokio::sync::Notify::new());
+            let mut spec = in_place_spec(dir.path());
+            spec.key = "f".repeat(64);
+            let build = spec.build_id;
+            let scratch = layout.build(build);
+            let env = layout.environment(&spec.key);
+            let unit = Unit {
+                layout: layout.clone(),
+                ends: Ends::Never,
+                plants: false,
+                discarded: Arc::new(Mutex::new(Vec::new())),
+                waits: Some((build, Arc::clone(&gate))),
+                reached: Some(Arc::clone(&reached)),
+                failing: failing.then(|| Arc::new(true.into())),
+            };
+            {
+                let mut prepare = std::pin::pin!(builder.prepare(spec, LogSink::discard(), &unit));
+                // Dropped once the build runs.
+                loop {
+                    let waited =
+                        tokio::time::timeout(Duration::from_millis(5), prepare.as_mut()).await;
+                    assert!(waited.is_err(), "the build does not end by itself");
+                    if env.join("owned-by-the-build").exists() {
+                        break;
+                    }
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(20), reached.notified())
+                .await
+                .expect("the discard was not begun");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(scratch.exists(), "removed while the build may still write");
+            gate.notify_one();
+            until(|| !scratch.exists()).await;
+            assert!(!scratch.exists(), "left behind, failing: {failing}");
+        }
+    }
+
+    /// The end of a log is as long as asked, also while its build writes on.
+    #[test]
+    fn the_end_of_a_log_that_still_grows_keeps_its_bound() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let mut log = std::fs::File::create(&path).unwrap();
+        log.write_all(&[b'a'; 10_000]).unwrap();
+        assert_eq!(log_tail(&path, 100), "a".repeat(100));
+        assert_eq!(log_tail(&path, 20_000).len(), 10_000);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let writer = std::thread::spawn(move || {
+            let mut written = 0;
+            while !stopped.load(Ordering::Relaxed) && written < 256 << 20 {
+                log.write_all(&[b'b'; 64 * 1024]).unwrap();
+                written += 64 * 1024;
+            }
+        });
+        let since = std::time::Instant::now();
+        while since.elapsed() < Duration::from_millis(300) {
+            assert_eq!(log_tail(&path, 100).len(), 100);
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+    }
+
     /// C133(1), (5): a build in place fails and its first heal is cut off
     /// (the call is dropped, as by a cancel, a time limit, a deletion or a
     /// stop of the backend, while the runner's discard waits). The hold
@@ -5173,6 +5521,7 @@ mod tests {
         let cut_off = CutOff {
             key: key.clone(),
             env_dir: env.clone(),
+            build_dir: dir.path().join("scratch"),
             aside: replaced_path(&env, &key),
             build: BuildId::new(),
             discard: Some(Box::pin(std::future::pending())),
@@ -6281,6 +6630,7 @@ mod tests {
             disk_limit: Some(1 << 30),
             watch: Some(watch),
             rust: None,
+            elixir: None,
         };
         let started = Instant::now();
         let outcome = LocalRunner.run(&job).await.unwrap();

@@ -274,11 +274,11 @@ fn the_address_of_a_git_dependency_is_judged_as_other_lockfiles_are() {
     ] {
         let lock = read(&git(url, REV, "")).unwrap();
         assert_eq!(lock.git[0].url, url);
-        let e = lock.check("https://repo.hex.pm", &[]).unwrap_err();
+        let e = lock.check("https://repo.hex.pm", &[], &[443]).unwrap_err();
         assert_eq!(e.code, ErrorCode::RestoreRepositoryDenied);
         assert!(e.message.contains(&format!("`{host}`")), "{}", e.message);
         assert_eq!(
-            lock.check("https://repo.hex.pm", &[host.to_uppercase()])
+            lock.check("https://repo.hex.pm", &[host.to_uppercase()], &[443])
                 .unwrap(),
             [host]
         );
@@ -456,7 +456,7 @@ fn many_hosts_do_not_make_a_long_message() {
         format!("\"p{n}\": {{:git, \"https://h{n}.example.test\", \"{REV}\", []}},")
     });
     let lock = read(&text).unwrap();
-    let message = short_message("hosts", || lock.check("", &[]).unwrap_err());
+    let message = short_message("hosts", || lock.check("", &[], &[443]).unwrap_err());
     let named = message.matches("`h").count();
     assert!(named > 1000, "{named}");
     let rest = format!("and {} more", lock.git.len() - named);
@@ -483,7 +483,7 @@ fn a_quoted_text_is_short_and_shows_control_characters() {
 fn hosts_that_are_not_allowed_are_named_together() {
     let e = read(PHOENIX)
         .unwrap()
-        .check("https://repo.hex.pm", &[])
+        .check("https://repo.hex.pm", &[], &[443])
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::RestoreRepositoryDenied);
     assert!(
@@ -498,30 +498,38 @@ fn the_hosts_needed_are_returned_sorted() {
     let allowed = ["repo.hex.pm".to_owned(), "github.com".to_owned()];
     let lock = read(PHOENIX).unwrap();
     assert_eq!(
-        lock.check("https://repo.hex.pm", &allowed).unwrap(),
+        lock.check("https://repo.hex.pm", &allowed, &[443]).unwrap(),
         ["github.com", "repo.hex.pm"]
     );
-    // The operator's own mirror may have a port, as every repository may.
+    // The operator's own mirror, on a port the build's proxy serves.
     let mirror = ["github.com".to_owned(), "hex.example.test".to_owned()];
     assert_eq!(
-        lock.check("https://hex.example.test:8443/hex", &mirror)
+        lock.check("https://hex.example.test:8443/hex", &mirror, &[8443])
             .unwrap(),
         mirror
     );
     // A repository nothing comes from is not needed.
     let only_git = read(&git(ICONS, REV, "")).unwrap();
     assert_eq!(
-        only_git.check("https://repo.hex.pm", &allowed).unwrap(),
+        only_git
+            .check("https://repo.hex.pm", &allowed, &[443])
+            .unwrap(),
         ["github.com"]
     );
-    assert!(read("%{}").unwrap().check("", &[]).unwrap().is_empty());
+    assert!(
+        read("%{}")
+            .unwrap()
+            .check("", &[], &[443])
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
 fn a_repository_address_without_a_host_is_an_error() {
     let e = read(PHOENIX)
         .unwrap()
-        .check("repo.hex.pm", &["github.com".to_owned()])
+        .check("repo.hex.pm", &["github.com".to_owned()], &[443])
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::RestoreRepositoryDenied);
     assert!(e.message.contains("`repositories.hex`"), "{}", e.message);
@@ -574,7 +582,7 @@ fn every_change_of_a_lockfile_is_read_or_refused_and_never_panics() {
     let judge = |text: &str| match read(text) {
         Ok(lock) => {
             assert_sound(&lock);
-            let _ = lock.check("https://repo.hex.pm", &[]);
+            let _ = lock.check("https://repo.hex.pm", &[], &[443]);
             true
         }
         Err(e) => {

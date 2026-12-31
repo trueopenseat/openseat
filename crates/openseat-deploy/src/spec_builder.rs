@@ -16,10 +16,11 @@ use openseat_types::plan::{
 };
 use openseat_types::settings::{EffectiveSettings, SpaceSettings, resolve};
 use openseat_types::spec::{
-    InstanceMetadata, InstanceSpec, Limits, RunSpec, SpecHashInput, VolumeMount, VolumeMountsError,
-    check_targets_beside, check_volume_mounts, spec_hash,
+    InstanceMetadata, InstanceSpec, Limits, NamesOnly as Names, RunSpec, SpecHashInput,
+    VolumeMount, VolumeMountsError, check_targets_beside, check_volume_mounts, spec_hash,
 };
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -31,10 +32,10 @@ type Env = BTreeMap<String, String>;
 /// its environment.
 const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
-/// The five sources of an instance's environment, in the order of the
-/// core specification, section 9: where two set one name, the earlier
-/// field wins.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The sources of an instance's environment, in the order of the core
+/// specification, section 9, with the values the Hub made between the fourth
+/// and the fifth: where two set one name, the earlier field wins.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct EnvSources {
     /// 1. What the Hub provides, and what the environment kind needs.
     pub provided: Env,
@@ -44,8 +45,33 @@ pub struct EnvSources {
     pub plain: Env,
     /// 4. The plan's variables, set by the content type.
     pub plan: Env,
+    /// The values the Hub made for the space
+    /// ([`crate::Deployer::generated_env`]).
+    pub generated: Env,
     /// 5. The operator's defaults for every instance.
     pub server_defaults: Env,
+}
+
+impl fmt::Debug for EnvSources {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Every field is named, so that a new one is thought of here.
+        let Self {
+            provided,
+            secrets,
+            plain,
+            plan,
+            generated,
+            server_defaults,
+        } = self;
+        f.debug_struct("EnvSources")
+            .field("provided", &Names(provided))
+            .field("secrets", &Names(secrets))
+            .field("plain", &Names(plain))
+            .field("plan", &Names(plan))
+            .field("generated", &Names(generated))
+            .field("server_defaults", &Names(server_defaults))
+            .finish()
+    }
 }
 
 impl EnvSources {
@@ -55,6 +81,7 @@ impl EnvSources {
         let mut env = Env::new();
         for source in [
             &self.server_defaults,
+            &self.generated,
             &self.plan,
             &self.plain,
             &self.secrets,
@@ -70,7 +97,7 @@ impl EnvSources {
 
 /// Everything about a space and one of its versions that a spec is made
 /// from.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SpecInputs {
     pub space_id: SpaceId,
     pub space_name: String,
@@ -95,6 +122,11 @@ pub struct SpecInputs {
     /// The secrets, opened.
     pub secrets: Env,
     pub secrets_revision: u64,
+    /// The values the Hub made for the space, opened
+    /// ([`crate::Deployer::generated_env`]). They are no part of the spec's
+    /// hash: one never changes, and giving way to a secret or a variable, or
+    /// coming back, is a change of those, which the hash covers.
+    pub generated: Env,
     /// The image id the version runs on (stage 4.3, `versions.image_id`).
     /// The spec and its hash take it from here alike (C125(4)).
     pub image: Option<String>,
@@ -102,10 +134,60 @@ pub struct SpecInputs {
     pub volumes: Vec<(VolumeName, VolumeMount)>,
 }
 
+impl fmt::Debug for SpecInputs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Every field is named, so that a new one is thought of here.
+        let Self {
+            space_id,
+            space_name,
+            galaxy,
+            address,
+            content_type,
+            settings,
+            version_id,
+            version_number,
+            backend,
+            plan,
+            bundle_path,
+            environment_key,
+            env_path,
+            interpreter_path,
+            space_data_path,
+            secrets,
+            secrets_revision,
+            generated,
+            image,
+            volumes,
+        } = self;
+        f.debug_struct("SpecInputs")
+            .field("space_id", space_id)
+            .field("space_name", space_name)
+            .field("galaxy", galaxy)
+            .field("address", address)
+            .field("content_type", content_type)
+            .field("settings", settings)
+            .field("version_id", version_id)
+            .field("version_number", version_number)
+            .field("backend", backend)
+            .field("plan", plan)
+            .field("bundle_path", bundle_path)
+            .field("environment_key", environment_key)
+            .field("env_path", env_path)
+            .field("interpreter_path", interpreter_path)
+            .field("space_data_path", space_data_path)
+            .field("secrets", &Names(secrets))
+            .field("secrets_revision", secrets_revision)
+            .field("generated", &Names(generated))
+            .field("image", image)
+            .field("volumes", volumes)
+            .finish()
+    }
+}
+
 /// The variables an environment kind needs to work. The first map is part
 /// of source 1 and cannot be overridden; the second holds conveniences
-/// that every other source overrides.
-fn kind_env(plan: &EnvironmentPlan, env_path: &Path, interpreter: &Path) -> (Env, Env) {
+/// that every other source overrides. `url` is the space's `OPENSEAT_URL`.
+fn kind_env(plan: &EnvironmentPlan, env_path: &Path, interpreter: &Path, url: &str) -> (Env, Env) {
     let env = env_path.to_string_lossy();
     let mut fixed = Env::new();
     let mut soft = Env::new();
@@ -141,8 +223,64 @@ fn kind_env(plan: &EnvironmentPlan, env_path: &Path, interpreter: &Path) -> (Env
                 format!("{env}/bin:/usr/local/bin:/usr/bin:/bin"),
             );
         }
+        // The release contains Erlang, and is shown no toolchain either.
+        EnvironmentPlan::ElixirMix { .. } => {
+            fixed.insert("PATH".into(), format!("{env}/bin:{SYSTEM_PATH}"));
+            // An instance opens no port for other Erlang nodes, and writes
+            // no crash dump: one would hold the secrets (EL-13).
+            fixed.insert("RELEASE_DISTRIBUTION".into(), "none".into());
+            fixed.insert("ERL_CRASH_DUMP_BYTES".into(), "0".into());
+            // Without it Erlang reads names as Latin-1 (EL-27).
+            soft.insert("LANG".into(), "C.UTF-8".into());
+            // What the files that Phoenix generates read.
+            soft.insert("PHX_SERVER".into(), "true".into());
+            soft.insert("PHX_HOST".into(), host_of_url(url).to_owned());
+        }
     }
     (fixed, soft)
+}
+
+/// `RELEASE_TMP` of an instance of a release: a directory that goes with
+/// the instance (EL-24). A release may write its settings there before it
+/// starts, secrets included. `backend` is the kind of the backend.
+///
+/// A unit of the service manager has a `/tmp` of its own. Every other kind
+/// gets a directory in the instance's runtime directory, which only the
+/// Hub's user can enter and which is removed when the instance is stopped.
+/// `openseat-release` makes the directory.
+pub fn release_tmp(backend: &str, layout: &Layout, instance: &InstanceId) -> PathBuf {
+    if backend == "systemd" {
+        PathBuf::from("/tmp/openseat-release")
+    } else {
+        layout.instance_run_dir(instance).join("release")
+    }
+}
+
+/// `RELEASE_TMP` of a run in an environment of Elixir, a migration's or a
+/// job's: a directory that goes with the run, as [`release_tmp`] is for an
+/// instance. `backend` is the kind of the backend.
+///
+/// A run has a runtime directory of its own, which only the Hub's user can
+/// enter and which is removed with the run. A unit or a container has a
+/// `/tmp` of its own, and does not write to that directory.
+pub fn release_tmp_of_run(backend: &str, layout: &Layout, run: &InstanceId) -> PathBuf {
+    if matches!(backend, "systemd" | "podman" | "kubernetes") {
+        PathBuf::from("/tmp/openseat-release")
+    } else {
+        layout.run_run_dir(run).join("release")
+    }
+}
+
+/// The host of an address of a space, without the scheme, the port and the
+/// path. Where spaces share the Hub's own host, it is that host.
+fn host_of_url(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    match authority.rsplit_once(':') {
+        // `[::1]` ends with a bracket, which is not a part of a port.
+        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => authority,
+    }
 }
 
 /// The `bin` directory of an R installation: `{r}`.
@@ -283,8 +421,8 @@ struct Template {
     command: Vec<String>,
     workdir: String,
     plan_env: Env,
-    /// Sources 1, 2, 3 and 5; the plan's variables are added per instance,
-    /// because they may name the socket.
+    /// All but the plan's variables, which are added per instance, because
+    /// they may name the socket.
     sources: EnvSources,
     bundle_path: PathBuf,
     env_path: PathBuf,
@@ -295,6 +433,9 @@ struct Template {
     network: openseat_types::settings::Network,
     image: Option<String>,
     volumes: Vec<VolumeMount>,
+    /// For a release alone: the kind of the backend the instance is on,
+    /// empty if it is not known.
+    release_on: Option<&'static str>,
 }
 
 impl SpecTemplate for Template {
@@ -330,6 +471,12 @@ impl SpecTemplate for Template {
             "OPENSEAT_SOCKET".into(),
             text(&self.layout.instance_socket(instance)),
         );
+        if let Some(kind) = self.release_on {
+            sources.provided.insert(
+                "RELEASE_TMP".into(),
+                text(&release_tmp(kind, &self.layout, instance)),
+            );
+        }
         Ok(InstanceSpec {
             instance_id: instance.clone(),
             space_id: self.space_id,
@@ -387,6 +534,7 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
         &inputs.plan.environment,
         &inputs.env_path,
         &inputs.interpreter_path,
+        &address.url,
     );
     let mut provided = provided_env(&inputs, &address);
     provided.extend(kind_fixed);
@@ -422,8 +570,11 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
         EnvironmentPlan::RRenv { .. } => r_bin(&inputs.interpreter_path),
         EnvironmentPlan::PythonUv { .. }
         | EnvironmentPlan::RustCargo { .. }
-        | EnvironmentPlan::PrebuiltBinary { .. } => None,
+        | EnvironmentPlan::PrebuiltBinary { .. }
+        | EnvironmentPlan::ElixirMix { .. } => None,
     };
+    let release_on = matches!(inputs.plan.environment, EnvironmentPlan::ElixirMix { .. })
+        .then(|| config.kinds.get(&inputs.backend).map_or("", |k| k.as_str()));
     let template = Template {
         space_id: inputs.space_id,
         version_id: inputs.version_id,
@@ -440,6 +591,7 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
             secrets: inputs.secrets,
             plain: effective.env.clone(),
             plan: Env::new(),
+            generated: inputs.generated,
             server_defaults,
         },
         bundle_path: inputs.bundle_path,
@@ -457,6 +609,7 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
         network: effective.network,
         image: inputs.image,
         volumes,
+        release_on,
     };
     Ok(WantedSpec {
         space_name: inputs.space_name,
@@ -485,7 +638,7 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
 pub const RUN_HOME: &str = "/tmp/home";
 
 /// Everything one run is made from.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RunInputs {
     pub run_id: RunId,
     pub instance_id: InstanceId,
@@ -506,6 +659,8 @@ pub struct RunInputs {
     pub interpreter_path: Option<PathBuf>,
     /// The secrets, opened.
     pub secrets: Env,
+    /// As [`SpecInputs::generated`].
+    pub generated: Env,
     /// The values of the version's parameters, complete (stage 3d). Empty
     /// for a version that declares none.
     pub params: ParamValues,
@@ -519,10 +674,80 @@ pub struct RunInputs {
     pub image_tools: Option<BTreeMap<String, PathBuf>>,
     /// The volumes the space mounts now, each by its name (GX-64).
     pub volumes: Vec<(VolumeName, VolumeMount)>,
+    /// For the run of a service (EL5), which is made as an instance is.
+    /// `None` for a job.
+    pub service: Option<OfService>,
+    /// `RELEASE_TMP`, for a run in an environment of Elixir
+    /// ([`release_tmp_of_run`]).
+    pub release_tmp: Option<PathBuf>,
+}
+
+/// What a run of a service has as an instance does, and a job's has not.
+/// Its `HOME` is the space's data directory.
+#[derive(Clone, Debug)]
+pub struct OfService {
+    /// The plan's working directory, with its placeholders.
+    pub workdir: String,
+}
+
+impl fmt::Debug for RunInputs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Every field is named, so that a new one is thought of here.
+        let Self {
+            run_id,
+            instance_id,
+            space_id,
+            space_name,
+            galaxy,
+            address,
+            content_type,
+            version_id,
+            version_number,
+            job,
+            settings,
+            bundle_path,
+            env_path,
+            interpreter_path,
+            secrets,
+            generated,
+            params,
+            variant,
+            image,
+            image_tools,
+            volumes,
+            service,
+            release_tmp,
+        } = self;
+        f.debug_struct("RunInputs")
+            .field("run_id", run_id)
+            .field("instance_id", instance_id)
+            .field("space_id", space_id)
+            .field("space_name", space_name)
+            .field("galaxy", galaxy)
+            .field("address", address)
+            .field("content_type", content_type)
+            .field("version_id", version_id)
+            .field("version_number", version_number)
+            .field("job", job)
+            .field("settings", settings)
+            .field("bundle_path", bundle_path)
+            .field("env_path", env_path)
+            .field("interpreter_path", interpreter_path)
+            .field("secrets", &Names(secrets))
+            .field("generated", &Names(generated))
+            .field("params", params)
+            .field("variant", variant)
+            .field("image", image)
+            .field("image_tools", image_tools)
+            .field("volumes", volumes)
+            .field("service", service)
+            .field("release_tmp", release_tmp)
+            .finish()
+    }
 }
 
 /// The spec of one run: the plan's command with its placeholders
-/// replaced, and the environment from the same five sources as an
+/// replaced, and the environment from the same sources as an
 /// instance's.
 ///
 /// Errors: `plan.tool_unavailable` for a tool the plan names and the
@@ -582,6 +807,7 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
             plan,
             env_path,
             inputs.interpreter_path.as_deref().unwrap_or(Path::new("")),
+            &address.url,
         ),
         _ => {
             let mut fixed = Env::new();
@@ -644,6 +870,12 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         provided.insert("OPENSEAT_OUTPUT_DIR".into(), text(output));
     }
     provided.insert("HOME".into(), RUN_HOME.to_owned());
+    if inputs.service.is_some() {
+        provided.insert("HOME".into(), text(&space_data_path));
+    }
+    if let Some(release_tmp) = &inputs.release_tmp {
+        provided.insert("RELEASE_TMP".into(), text(release_tmp));
+    }
     if job.params == Some(ParamDelivery::Env) {
         provided.extend(inputs.params.to_env());
     }
@@ -659,6 +891,7 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         secrets: inputs.secrets,
         plain: inputs.settings.env.clone(),
         plan: plan_env,
+        generated: inputs.generated,
         server_defaults,
     };
     Ok(RunSpec {
@@ -668,7 +901,10 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         version_id: inputs.version_id,
         command,
         env: sources.merge(),
-        workdir: project,
+        workdir: match &inputs.service {
+            Some(service) => PathBuf::from(values.substitute(&service.workdir)?),
+            None => project,
+        },
         bundle_path: inputs.bundle_path,
         env_path: inputs.env_path,
         interpreter_path: if job
@@ -767,6 +1003,7 @@ mod tests {
         DeployConfig {
             node_id: "node-1".into(),
             one_member: true,
+            node_timeout: std::time::Duration::from_secs(30),
             bundle_limits: crate::bundle::BundleLimits {
                 archive_bytes: 1 << 20,
                 expanded_bytes: 1 << 22,
@@ -797,7 +1034,16 @@ mod tests {
             domains_upstream: false,
             publishers: Default::default(),
             rust: Default::default(),
+            kinds: BTreeMap::new(),
             volumes: crate::config::VolumeRules::in_dir("/data/volumes"),
+        }
+    }
+
+    /// The same, with the backend `default` of this kind.
+    fn config_on(kind: openseat_types::config::BackendKind) -> DeployConfig {
+        DeployConfig {
+            kinds: [("default".to_owned(), kind)].into(),
+            ..config()
         }
     }
 
@@ -862,6 +1108,7 @@ mod tests {
             space_data_path: "/data/spaces/s/data".into(),
             secrets: Env::new(),
             secrets_revision: 0,
+            generated: Env::new(),
             image: None,
             volumes: Vec::new(),
         }
@@ -880,12 +1127,20 @@ mod tests {
             secrets: env(&[("A", "secret"), ("B", "secret")]),
             plain: env(&[("A", "plain"), ("B", "plain"), ("C", "plain")]),
             plan: env(&[("A", "plan"), ("B", "plan"), ("C", "plan"), ("D", "plan")]),
+            generated: env(&[
+                ("A", "made"),
+                ("B", "made"),
+                ("C", "made"),
+                ("D", "made"),
+                ("E", "made"),
+            ]),
             server_defaults: env(&[
                 ("A", "server"),
                 ("B", "server"),
                 ("C", "server"),
                 ("D", "server"),
                 ("E", "server"),
+                ("F", "server"),
             ]),
         };
         assert_eq!(
@@ -895,7 +1150,8 @@ mod tests {
                 ("B", "secret"),
                 ("C", "plain"),
                 ("D", "plan"),
-                ("E", "server"),
+                ("E", "made"),
+                ("F", "server"),
             ])
         );
     }
@@ -1231,8 +1487,8 @@ mod tests {
         }
     }
 
-    /// The run of a job with this environment, started with `interpreter`.
-    fn job_run(environment: EnvironmentPlan, interpreter: &str) -> RunSpec {
+    /// What the run of a job is made from, with this environment, started with `interpreter`.
+    fn job_inputs(environment: EnvironmentPlan, interpreter: &str) -> RunInputs {
         let mut job = Registry::builtin()
             .unwrap()
             .plan(
@@ -1248,39 +1504,42 @@ mod tests {
             .unwrap()
             .into_job();
         job.environment = Some(environment);
-        run_spec(
-            RunInputs {
-                volumes: Vec::new(),
-                run_id: RunId::new(),
-                instance_id: InstanceId::new(),
-                space_id: SpaceId::new(),
-                space_name: "report".into(),
-                galaxy: None,
-                address: PrimaryAddress::generated("report"),
-                content_type: "script-bash".into(),
-                version_id: VersionId::new(),
-                version_number: 1,
-                job,
-                settings: resolve(
-                    &SpaceSettings::default(),
-                    &fastapi_plan().defaults,
-                    &config().server_defaults,
-                    &config().operator_limits,
-                )
-                .unwrap(),
-                bundle_path: "/data/bundles/s/b".into(),
-                env_path: Some("/data/envs/abab".into()),
-                interpreter_path: Some(interpreter.into()),
-                secrets: Env::new(),
-                params: Default::default(),
-                variant: String::new(),
-                image: None,
-                image_tools: None,
-            },
-            &config(),
-            &layout(),
-        )
-        .unwrap()
+        RunInputs {
+            volumes: Vec::new(),
+            run_id: RunId::new(),
+            instance_id: InstanceId::new(),
+            space_id: SpaceId::new(),
+            space_name: "report".into(),
+            galaxy: None,
+            address: PrimaryAddress::generated("report"),
+            content_type: "script-bash".into(),
+            version_id: VersionId::new(),
+            version_number: 1,
+            job,
+            settings: resolve(
+                &SpaceSettings::default(),
+                &fastapi_plan().defaults,
+                &config().server_defaults,
+                &config().operator_limits,
+            )
+            .unwrap(),
+            bundle_path: "/data/bundles/s/b".into(),
+            env_path: Some("/data/envs/abab".into()),
+            interpreter_path: Some(interpreter.into()),
+            secrets: Env::new(),
+            generated: Env::new(),
+            params: Default::default(),
+            variant: String::new(),
+            image: None,
+            image_tools: None,
+            service: None,
+            release_tmp: None,
+        }
+    }
+
+    /// The run of a job with this environment, started with `interpreter`.
+    fn job_run(environment: EnvironmentPlan, interpreter: &str) -> RunSpec {
+        run_spec(job_inputs(environment, interpreter), &config(), &layout()).unwrap()
     }
 
     /// The kind of the program is no difference to what starts it: the
@@ -1335,7 +1594,8 @@ mod tests {
 
     /// G-6: a change to one of these values means that every running
     /// instance of the kind would be replaced on upgrade. They were made
-    /// before `prebuilt_binary` was a kind.
+    /// before `prebuilt_binary` was a kind, and its own before `elixir_mix`
+    /// was one.
     #[test]
     fn the_spec_hash_of_each_older_kind_is_pinned() {
         let r = EnvironmentPlan::RRenv {
@@ -1358,6 +1618,11 @@ mod tests {
                 "/usr/lib/rust-toolchains/1.97.0/bin/cargo",
                 "b323581945edbba0a8a8aacaa344f102ea3e34ee73a56cd54538bea6b771567c",
             ),
+            (
+                prebuilt_plan(),
+                "",
+                "79e456485d84545d1938aecfd8a3ebd8efa960fa375a1db661f1cf7610200841",
+            ),
         ] {
             let mut plan = fastapi_plan();
             plan.environment = environment.clone();
@@ -1367,6 +1632,211 @@ mod tests {
             let spec = build(made, &config(), &layout()).unwrap();
             assert_eq!(spec.spec_hash, pinned, "{environment:?}");
         }
+    }
+
+    fn phoenix() -> SpecInputs {
+        let mut made = inputs(plan_of(
+            "elixir",
+            &[
+                ("mix.exs", "defmodule Hello.MixProject do\nend\n"),
+                (
+                    "mix.lock",
+                    "%{\n  \"phoenix\": {:hex, :phoenix, \"1.8.1\"},\n}\n",
+                ),
+            ],
+        ));
+        made.content_type = "elixir".into();
+        made.interpreter_path = "/opt/elixir/1.18.4/bin/elixir".into();
+        made
+    }
+
+    #[test]
+    fn the_hub_gives_phoenix_its_host_and_lets_the_space_override_it() {
+        let env_of = |own: &[(&str, &str)]| {
+            let mut made = phoenix();
+            made.settings.launch.env = env(own);
+            let spec = build(made, &config(), &layout()).unwrap();
+            let one = spec.template.instance_spec(&InstanceId::new()).unwrap();
+            assert_eq!(
+                one.command,
+                ["/data/envs/abab/bin/openseat-release", "start"]
+            );
+            one.env
+        };
+        let given = env_of(&[]);
+        assert_eq!(given["PHX_HOST"], "api.apps.example.com");
+        assert_eq!(given["PHX_SERVER"], "true");
+        assert_eq!(given["RELEASE_DISTRIBUTION"], "none");
+        let own = env_of(&[("PHX_HOST", "other"), ("RELEASE_DISTRIBUTION", "name")]);
+        assert_eq!(own["PHX_HOST"], "other");
+        assert_eq!(own["RELEASE_DISTRIBUTION"], "none");
+    }
+
+    /// The same for a run, whose directory is not an instance's.
+    #[test]
+    fn a_run_of_a_release_never_has_the_shared_tmp_or_the_directory_of_an_instance() {
+        let (layout, run) = (layout(), InstanceId::new());
+        let own = layout.run_run_dir(&run).join("release");
+        for kind in ["", "process"] {
+            assert_eq!(release_tmp_of_run(kind, &layout, &run), own);
+        }
+        // Their `/tmp` is the unit's or the container's.
+        for kind in ["systemd", "podman", "kubernetes"] {
+            assert_eq!(
+                release_tmp_of_run(kind, &layout, &run),
+                Path::new("/tmp/openseat-release")
+            );
+        }
+        assert_ne!(own, release_tmp("process", &layout, &run));
+    }
+
+    /// What a spec is made from can be printed: the names of the secrets
+    /// and of the values the Hub made are shown, no value is.
+    #[test]
+    fn the_sources_of_a_spec_print_no_opened_value() {
+        let secrets = env(&[("DB_URL", "opened-secret")]);
+        let generated = env(&[("SECRET_KEY_BASE", "opened-made")]);
+        let sources = EnvSources {
+            secrets: secrets.clone(),
+            generated: generated.clone(),
+            provided: env(&[("OPENSEAT_URL", "opened-provided")]),
+            plain: env(&[("LEVEL", "opened-plain")]),
+            plan: env(&[("PLANNED", "opened-planned")]),
+            server_defaults: env(&[("SITE", "opened-default")]),
+        };
+        let mut service = phoenix();
+        service.secrets = secrets.clone();
+        service.generated = generated.clone();
+        let mut run = job_inputs(rust_plan(), "/opt/rust/bin/cargo");
+        run.secrets = secrets;
+        run.generated = generated;
+        for text in [
+            format!("{sources:?} {sources:#?}"),
+            format!("{service:?} {service:#?}"),
+            format!("{run:?} {run:#?}"),
+        ] {
+            for name in ["DB_URL", "SECRET_KEY_BASE"] {
+                assert!(text.contains(name), "{name}: {text}");
+            }
+            assert!(!text.contains("opened-"), "{text}");
+        }
+    }
+
+    /// EL-14: an instance is given the value, and the hash says nothing of
+    /// it, so that it can be made and sealed again without a restart.
+    #[test]
+    fn a_value_the_hub_made_reaches_the_instance_and_not_the_hash() {
+        let space = SpaceId::new();
+        let build_with = |generated: Env| {
+            let mut made = phoenix();
+            made.space_id = space;
+            made.generated = generated;
+            let spec = build(made, &config(), &layout()).unwrap();
+            let one = spec.template.instance_spec(&InstanceId::new()).unwrap();
+            (spec.spec_hash, one.env.get("SECRET_KEY_BASE").cloned())
+        };
+        let (without, none) = build_with(Env::new());
+        let (with, given) = build_with(env(&[("SECRET_KEY_BASE", "made")]));
+        assert_eq!((none, given.as_deref()), (None, Some("made")));
+        assert_eq!(with, without);
+    }
+
+    /// EL-24: a release may write its settings there, secrets included.
+    #[test]
+    fn a_release_has_a_private_directory_that_goes_with_its_instance() {
+        use openseat_types::config::BackendKind;
+        let instance = InstanceId::new();
+        let (config_systemd, config_process) = (
+            config_on(BackendKind::Systemd),
+            config_on(BackendKind::Process),
+        );
+        let in_run_dir = format!("/run/openseat/i/{instance}/release");
+        let mut hashes = Vec::new();
+        // A backend whose kind is not known gives the private one: only a
+        // unit of the service manager has a `/tmp` of its own.
+        for (config, expected) in [
+            (&config_systemd, "/tmp/openseat-release"),
+            (&config_process, in_run_dir.as_str()),
+            (&config(), in_run_dir.as_str()),
+        ] {
+            let mut made = phoenix();
+            made.space_id = "0193a5b0-0000-7000-8000-000000000001".parse().unwrap();
+            // Neither the space, its secrets nor the operator set it.
+            made.settings.launch.env = env(&[("RELEASE_TMP", "/tmp/plain")]);
+            made.secrets = env(&[("RELEASE_TMP", "/tmp/secret")]);
+            let spec = build(made, config, &layout()).unwrap();
+            let one = spec.template.instance_spec(&instance).unwrap();
+            assert_eq!(one.env["RELEASE_TMP"], expected);
+            hashes.push(spec.spec_hash);
+        }
+        // It is per instance, so it is not in the spec hash.
+        assert_eq!(hashes[0], hashes[1]);
+        assert_eq!(hashes[0], hashes[2]);
+    }
+
+    /// What a built-in type plans gives the hash it gave before the type
+    /// `elixir` was there: an upgrade replaces no running instance.
+    #[test]
+    fn no_spec_hash_of_another_type_moves() {
+        let python = |package: &str| {
+            format!(
+                "version = 1\n[[package]]\nname = \"{package}\"\n[[package]]\nname = \"uvicorn\"\n"
+            )
+        };
+        let renv = "{\"R\": {\"Version\": \"4.4.1\"}, \"Packages\": {\"shiny\": {\"Package\": \"shiny\"}, \"plumber\": {\"Package\": \"plumber\"}}}";
+        let cargo = "[package]\nname = \"web\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\naxum = \"0.8\"\n";
+        let lock = "version = 4\n[[package]]\nname = \"web\"\nversion = \"0.1.0\"\n";
+        let (fastapi, shiny, streamlit) = (python("fastapi"), python("shiny"), python("streamlit"));
+        type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+        let types: [Case<'_>; 6] = [
+            (
+                "fastapi",
+                &[("main.py", "app = None\n"), ("uv.lock", &fastapi)],
+                "d1882c7b9374f3e3a5b1a6f1f34cbb99ee7b81841adc3b8187106fe210cc4dff",
+            ),
+            (
+                "shiny-python",
+                &[("app.py", "app = None\n"), ("uv.lock", &shiny)],
+                "b81776504d2ad8561e5c0163fdab42d53aad674994cb9c3d6367c715cd79cbe2",
+            ),
+            (
+                "streamlit",
+                &[("app.py", "import streamlit\n"), ("uv.lock", &streamlit)],
+                "69aca05e1f6bebd97b650d68410518d4f75de2185554fb22503ee8193633e310",
+            ),
+            (
+                "shiny-r",
+                &[("app.R", "library(shiny)\n"), ("renv.lock", renv)],
+                "0f4971316fa34968c3b01a78308b5031172bf34d35d7b83480299c7e318bf96f",
+            ),
+            (
+                "plumber",
+                &[("plumber.R", "library(plumber)\n"), ("renv.lock", renv)],
+                "11ee8fd6d2b97a33667e89fffc0c30028c776b9cdea4c2bfd894384dd3528668",
+            ),
+            (
+                "rust",
+                &[
+                    ("Cargo.toml", cargo),
+                    ("Cargo.lock", lock),
+                    ("src/main.rs", "fn main() {}\n"),
+                ],
+                "b8fef78896685b5e5f9297194857d627118f5a40e80bf739613f850eb468970e",
+            ),
+        ];
+        let mut made_now = Vec::new();
+        let mut pins = Vec::new();
+        for (content_type, files, pinned) in types {
+            let mut made = inputs(plan_of(content_type, files));
+            made.space_id = "0193a5b0-0000-7000-8000-000000000001".parse().unwrap();
+            made.content_type = content_type.into();
+            let spec = build(made, &config(), &layout()).unwrap();
+            let env = spec.template.instance_spec(&InstanceId::new()).unwrap().env;
+            assert!(!env.contains_key("RELEASE_TMP"), "{content_type}");
+            made_now.push((content_type, spec.spec_hash.to_string()));
+            pins.push((content_type, pinned.to_owned()));
+        }
+        assert_eq!(made_now, pins);
     }
 
     /// A move into another galaxy or out of one is a new hash, so that the
@@ -1516,10 +1986,13 @@ mod tests {
                 env_path: Some("/data/envs/abab".into()),
                 interpreter_path: Some(toolchain.into()),
                 secrets: Env::new(),
+                generated: Env::new(),
                 params: Default::default(),
                 variant: String::new(),
                 image: None,
                 image_tools: None,
+                service: None,
+                release_tmp: None,
             },
             &with_quarto,
             &layout(),
@@ -1531,5 +2004,120 @@ mod tests {
             run.env["PATH"],
             "/data/envs/abab/bin:/usr/local/bin:/usr/bin:/bin"
         );
+    }
+
+    fn elixir_plan() -> EnvironmentPlan {
+        EnvironmentPlan::ElixirMix {
+            lockfile: "mix.lock".into(),
+            elixir: None,
+            tool_versions: None,
+            release: None,
+            assets: None,
+        }
+    }
+
+    /// EL-13 and EL-27: what a release is given, and what the space may
+    /// change of it.
+    #[test]
+    fn an_elixir_instance_and_run_get_what_a_release_needs() {
+        let elixir = "/opt/elixir/1.18.4/bin/elixir";
+        let mut plan = fastapi_plan();
+        plan.environment = elixir_plan();
+        let mut made = inputs(plan);
+        made.interpreter_path = elixir.into();
+        let instance = InstanceId::new();
+        let env_of = |inputs: SpecInputs| {
+            let spec = build(inputs, &config(), &layout()).unwrap();
+            spec.template.instance_spec(&instance).unwrap()
+        };
+        let one = env_of(made.clone());
+        assert_eq!(one.interpreter_path, PathBuf::new());
+        for (name, value) in [
+            ("PATH", "/data/envs/abab/bin:/usr/local/bin:/usr/bin:/bin"),
+            ("RELEASE_DISTRIBUTION", "none"),
+            ("ERL_CRASH_DUMP_BYTES", "0"),
+            ("LANG", "C.UTF-8"),
+            ("PHX_SERVER", "true"),
+        ] {
+            assert_eq!(one.env.get(name).map(String::as_str), Some(value), "{name}");
+        }
+        let url = one.env["OPENSEAT_URL"].clone();
+        let host = &one.env["PHX_HOST"];
+        assert!(!host.contains(['/', ':']), "{host}");
+        assert!(url.contains(&format!("://{host}")), "{host} of {url}");
+
+        let set: [(&str, &str); 5] = [
+            ("PHX_HOST", "other.example"),
+            ("PHX_SERVER", "false"),
+            ("LANG", "de_DE.UTF-8"),
+            ("RELEASE_DISTRIBUTION", "name"),
+            ("ERL_CRASH_DUMP_BYTES", "9"),
+        ];
+        for (name, value) in set {
+            made.settings.launch.env.insert(name.into(), value.into());
+        }
+        let own = env_of(made).env;
+        for (name, value) in set {
+            let fixed = matches!(name, "RELEASE_DISTRIBUTION" | "ERL_CRASH_DUMP_BYTES");
+            assert_eq!(own[name] == value, !fixed, "{name}: {}", own[name]);
+        }
+
+        let run = job_run(elixir_plan(), elixir);
+        assert_eq!(run.interpreter_path, None);
+        for name in [
+            "PATH",
+            "RELEASE_DISTRIBUTION",
+            "ERL_CRASH_DUMP_BYTES",
+            "LANG",
+            "PHX_SERVER",
+        ] {
+            assert_eq!(run.env[name], one.env[name], "{name}");
+        }
+        assert!(run.env["OPENSEAT_URL"].contains(&run.env["PHX_HOST"]));
+        // No other kind is given any of it.
+        let rust = job_run(rust_plan(), "").env;
+        for name in ["PHX_HOST", "PHX_SERVER", "LANG", "RELEASE_DISTRIBUTION"] {
+            assert!(!rust.contains_key(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_host_of_phoenix_is_that_of_the_address_without_its_port() {
+        let named = |rule: AddressRule, address: PrimaryAddress| {
+            host_of_url(&rule.address(&address).url).to_owned()
+        };
+        let generated = || PrimaryAddress::generated("hello");
+        let domain = |value: &str| PrimaryAddress {
+            value: value.into(),
+            kind: openseat_types::api::addresses::AddressKind::Domain,
+        };
+        let subdomain = |domain: &str| AddressRule::Subdomain {
+            scheme: "https".into(),
+            domain: domain.into(),
+        };
+        let shared = |origin: &str| AddressRule::SameOrigin {
+            origin: origin.into(),
+        };
+        for (rule, address, host) in [
+            (subdomain("apps.example"), generated(), "hello.apps.example"),
+            (
+                subdomain("apps.example:8443"),
+                generated(),
+                "hello.apps.example",
+            ),
+            (
+                subdomain("apps.example:8443"),
+                domain("shop.example"),
+                "shop.example",
+            ),
+            // One host for every space: the prefix is not part of it.
+            (shared("https://hub.example"), generated(), "hub.example"),
+            (shared("http://localhost:3000"), generated(), "localhost"),
+            (shared("http://192.0.2.7:3000"), generated(), "192.0.2.7"),
+            (shared("http://[::1]:3000"), generated(), "[::1]"),
+            (shared("http://[::1]"), generated(), "[::1]"),
+        ] {
+            assert_eq!(named(rule, address), host);
+        }
     }
 }

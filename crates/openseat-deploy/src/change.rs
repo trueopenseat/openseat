@@ -145,6 +145,7 @@ fn stand_in_plan() -> Plan {
         health: None,
         warmup: None,
         build: Vec::new(),
+        before_start: None,
         plan_version: PLAN_VERSION,
         slot_unit: SlotUnit::Request,
         environment: openseat_types::plan::EnvironmentPlan::PythonUv {
@@ -1108,11 +1109,9 @@ impl<S: Store + 'static> Deployer<S> {
             return Ok(false);
         };
         let current = self
-            .spec_for(&space, &version, &space.settings, Default::default(), 0)
+            .spec_to_compare(&space, &version, &space.settings)
             .await?;
-        let wanted = self
-            .spec_for(&space, &version, settings, Default::default(), 0)
-            .await?;
+        let wanted = self.spec_to_compare(&space, &version, settings).await?;
         Ok(current.spec_hash != wanted.spec_hash)
     }
 
@@ -1207,14 +1206,10 @@ impl<S: Store + 'static> Deployer<S> {
             let note = self.settings_approval(user, &settings, &stored).await;
             return Ok(SettingsOutcome::Applied(Box::new(stored), note));
         };
-        // The secrets do not matter for the comparison; they are the same
-        // on both sides.
         let current = self
-            .spec_for(&space, &version, &space.settings, Default::default(), 0)
+            .spec_to_compare(&space, &version, &space.settings)
             .await?;
-        let wanted = self
-            .spec_for(&space, &version, &settings, Default::default(), 0)
-            .await?;
+        let wanted = self.spec_to_compare(&space, &version, &settings).await?;
         per_user_needs_sign_in(wanted.settings.identity, space.visibility)?;
         if current.spec_hash != wanted.spec_hash {
             if with.is_some() {
@@ -1549,7 +1544,8 @@ impl<S: Store + 'static> Deployer<S> {
     ///
     /// Errors: `request.not_found` for a number the space does not keep,
     /// `backend.mismatch`, `version.not_understood`, `backend.not_allowed`,
-    /// `binary.not_allowed`; `settings.invalid` for a version with an
+    /// `binary.not_allowed`, `deploy.migration_failed` for a version whose
+    /// migration has not succeeded; `settings.invalid` for a version with an
     /// uploaded program when the settings it would run with, the space's own
     /// with `keep_settings`, do not go with it.
     pub async fn rollback_target(

@@ -128,6 +128,12 @@ fn is_steps(value: Value<'_>) -> bool {
             .is_some_and(|list| list.iter().all(|v| kind_of(v).as_deref() == Some("step")))
 }
 
+/// Whether the value is a list of texts, or None.
+fn is_texts(value: Value<'_>) -> bool {
+    value.is_none()
+        || ListRef::from_value(value).is_some_and(|list| list.iter().all(|v| is_text(v)))
+}
+
 /// Marks the unstable arguments of a plan that are given and not None.
 fn mark_given(kwargs: &SmallMap<String, Value<'_>>, parts: &[(&str, &str)]) {
     for (name, part) in parts {
@@ -239,7 +245,19 @@ fn interface(builder: &mut GlobalsBuilder) {
             )?,
         }
         want("setting", &kwargs, "doc", "a string", is_text_or_none)?;
-        construct(heap, "setting", &kwargs, &["type", "default"], &["doc"])
+        if kwargs.contains_key("allow_empty") {
+            Host::current().mark_unstable("setting(allow_empty = ...)");
+            want("setting", &kwargs, "allow_empty", "True or False", |v| {
+                v.unpack_bool().is_some()
+            })?;
+        }
+        construct(
+            heap,
+            "setting",
+            &kwargs,
+            &["type", "default"],
+            &["doc", "allow_empty"],
+        )
     }
 
     /// Returned by `detect` when the type fits.
@@ -282,7 +300,13 @@ fn interface(builder: &mut GlobalsBuilder) {
         for (name, kinds) in [
             (
                 "environment",
-                &["python_uv", "r_renv", "rust_cargo", "prebuilt_binary"][..],
+                &[
+                    "python_uv",
+                    "r_renv",
+                    "rust_cargo",
+                    "prebuilt_binary",
+                    "elixir_mix",
+                ][..],
             ),
             ("launch", &["launch"][..]),
             ("readiness", &["http_get"][..]),
@@ -315,6 +339,13 @@ fn interface(builder: &mut GlobalsBuilder) {
             "a list of step(...)",
             is_steps,
         )?;
+        want(
+            "service_plan",
+            &kwargs,
+            "before_start",
+            "a list of strings",
+            is_texts,
+        )?;
         mark_given(
             &kwargs,
             &[
@@ -328,7 +359,7 @@ fn interface(builder: &mut GlobalsBuilder) {
             "service_plan",
             &kwargs,
             &["environment", "launch", "readiness", "routing"],
-            &["defaults", "health", "warmup", "build"],
+            &["defaults", "health", "warmup", "build", "before_start"],
         )
     }
 
@@ -410,6 +441,35 @@ fn interface(builder: &mut GlobalsBuilder) {
     ) -> starlark::Result<Value<'v>> {
         want("prebuilt_binary", &kwargs, "path", "a string", is_text)?;
         construct(heap, "prebuilt_binary", &kwargs, &["path"], &[])
+    }
+
+    /// The release of an Elixir project, built by Mix from the bundle's
+    /// `mix.lock`. Takes keyword arguments only, and none is required.
+    /// `tool_versions` is the version that `.tool-versions` gives for
+    /// `elixir`, not the file.
+    fn elixir_mix<'v>(
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<Value<'v>> {
+        want("elixir_mix", &kwargs, "lockfile", "a string", is_text)?;
+        let optional = ["elixir", "tool_versions", "release", "assets"];
+        for name in optional {
+            want(
+                "elixir_mix",
+                &kwargs,
+                name,
+                "a string or None",
+                is_text_or_none,
+            )?;
+        }
+        let [elixir, tool_versions, release, assets] = optional;
+        construct(
+            heap,
+            "elixir_mix",
+            &kwargs,
+            &[],
+            &["lockfile", elixir, tool_versions, release, assets],
+        )
     }
 
     /// How an instance is started.
@@ -532,6 +592,7 @@ fn interface(builder: &mut GlobalsBuilder) {
                     "r_renv",
                     "rust_cargo",
                     "prebuilt_binary",
+                    "elixir_mix",
                     "no_environment",
                 ][..],
                 false,
@@ -723,6 +784,7 @@ mod tests {
             "content_type",
             "dict",
             "dir",
+            "elixir_mix",
             "enumerate",
             "fail",
             "float",

@@ -125,6 +125,20 @@ If the directory has a `requirements.txt` and no `uv.lock` or `pylock.toml`,
 `init` offers to run uv to write `pylock.toml`. Without uv on the machine it
 prints the command to run.
 
+For the type `elixir` it also prints the lines that let the application listen
+on the socket the Hub names, with the names of the project's application and
+endpoint if `config/config.exs` shows them. It prints nothing when
+`config/runtime.exs` names `"OPENSEAT_SOCKET"` already. In an older project
+without that file, `config/releases.exs` takes its place. `init` does not
+change these files: add the lines yourself. With `--json` the lines are in the
+field `socket_lines`, and what is said of them, such as which names are
+examples, in `socket_note`. For a project with SQLite (`ecto_sqlite3` in
+`mix.lock`) whose settings read `DATABASE_PATH` and do not name
+`OPENSEAT_DATA_DIR`, it prints in the same way the lines that put the
+database's file into the space's data directory: `database_lines` and
+`database_note`. See
+[content-types.md](./content-types.md#elixir).
+
 ### `openseat deploy`
 
 Bundle the project, upload it, deploy it, and follow the deployment to its
@@ -148,7 +162,21 @@ openseat deploy --galaxy analytics
 
 The first deployment creates the space. The phases are `upload`, `plan`,
 `restore`, `start` and `activate`. If a deployment fails, the version that
-was active stays active and the space keeps serving what it served.
+was active stays active and the space keeps serving what it served. A
+version that has a command to run before it starts, such as an Elixir
+project's migration, has the phase `migrate` before `start`, shown as
+`migrate   ...     (migrating the database)`.
+
+Ctrl-C stops the following, not the deployment: the message says how to
+follow it again. The command line does not cancel a deployment; the
+dashboard does, on the deployment's own screen, until the new version is
+being activated. A migration that was cancelled may have changed the
+database in part, and the Hub does not undo that.
+
+A Hub newer than this `openseat` may use a state, a phase or an error code
+that this one does not know. It is shown by its name, and the command goes
+on. A deployment that ends in a state this `openseat` does not know ends the
+command with exit code 1.
 
 For a document the `start` phase is the render: its log is printed, and a
 render that fails makes the deployment fail with the run's reason, such as
@@ -162,6 +190,8 @@ The bundle holds the files of the directory, except:
 *   the directories `.git`, `.venv`, `__pycache__` and `.Rproj.user`, and
     any Python virtual environment;
 *   `renv/library` and `renv/staging`;
+*   for the type `elixir`, `deps/`, `_build/` and `.elixir_ls/` at the top and
+    `erl_crash.dump` in any directory, whatever `.openseatignore` says;
 *   files larger than 100 MiB.
 
 ### `openseat run`
@@ -253,7 +283,7 @@ List the runs of a space, newest first, or act on one run.
 | `openseat runs [SPACE]` | List runs, with the variant of each. `-n`, `--limit <N>` sets how many. |
 | `openseat runs show <ID>` | One run: state, version, trigger, attempt, its parameters' values (shown to who holds `space.outputs.read`), exit code, reason, times, and the firing time of a run its schedule started. |
 | `openseat runs log <ID>` | What the run wrote. With `-f`, `--follow`: until it ends, and exit as `run --follow` does. |
-| `openseat runs cancel <ID>` | End a queued or running run. A run that has ended stays as it is. It needs `space.runs.start`; the run of a deployment or a rollback needs `space.deploy`. |
+| `openseat runs cancel <ID>` | End a queued or running run. A run that has ended stays as it is. It needs `space.runs.start`; the run of a deployment or a rollback needs `space.deploy`. A migration (trigger `database migration`) is a step of its deployment, which does not go on without it, and may have changed the database in part. |
 | `openseat runs outputs [SPACE]` | The outputs a document space keeps, of the default and of each variant, and which one each serves. `--variant <NAME>`: one variant's only. |
 
 ### `openseat schedule`
@@ -352,7 +382,9 @@ so when that backend is no longer in the server's configuration.
 For a version without an interpreter it shows where the program came from,
 to who may list the versions: `program:  built, Rust 1.97.0` when the Hub
 built it, or `program:  uploaded, sha256 0123456789ab…, 6.2 MiB` when its
-publisher brought it. With `--json` it is in `program`, with the whole hash.
+publisher brought it. For an Elixir release it shows both versions it was
+built with, `program:  built, Elixir 1.18.4, Erlang/OTP 27.3.4`; that of
+Erlang/OTP is missing for a version deployed before the Hub kept it. With `--json` it is in `program`, with the whole hash.
 That key is always there. `null` means none, or not known: the version runs
 with an interpreter, nothing is deployed, you may not list the versions,
 they could not be read (a warning on standard error says so), no Hub checked
@@ -389,7 +421,9 @@ any, and `BY`, `request` for a deployment a person asked for or `follow`
 for one that following a branch made. `BACKEND` is the backend the
 version was built on. A version built on another backend than the
 space's is marked with `*`: it cannot be activated (`backend.mismatch`),
-so deploy the space again instead.
+so deploy the space again instead. A version whose migration has not
+succeeded is not listed: no one can roll back to it
+([`deploy.migration_failed`](./troubleshooting.md#deploymigration_failed)).
 
 `PROGRAM` says where the program of a version without an interpreter came
 from, as in [`openseat status`](#openseat-status); the column is there when
@@ -446,7 +480,7 @@ and never shows again.
 
 | Command | Meaning |
 | --- | --- |
-| `secrets list` | List the names. Values are never shown. |
+| `secrets list` | List the names. Values are never shown. A value the Hub makes for the space itself is no secret of the list and is named after it: `` `SECRET_KEY_BASE` is provided by the Hub ``. With `--json` its name is in `provided_by_hub`. |
 | `secrets set <NAME>...` | Set a secret. The value is read from standard input, or asked for without echo. It is never an argument. With several names, all are set in one change: at a terminal each value is asked for in turn; from standard input, one line holds each value, in the order of the names. |
 | `secrets unset <NAME>` | Remove a secret. |
 
@@ -984,7 +1018,9 @@ kinds, and what a move cannot carry, is in
     `[safeguards] allow_unprotected` is not set, a space that holds
     secrets or integrations, or is public, does not move there: the
     request is refused with `409` `safeguards.backend_unprotected`.
-    `--allow-weaker` does not change this.
+    `--allow-weaker` does not change this. A
+    [value the Hub made](troubleshooting.md#safeguardsbackend_unprotected)
+    for the space is no secret in this sense and does not hold it back.
 *   The environment is built on the target while the space still serves,
     and its runs go on as before. Then the checks are made again, and
     the free space is checked: the backend the space leaves counts its
@@ -1118,7 +1154,12 @@ Mix which Hex and Rebar it finds, and compiles a small project of the Hub's
 own, offline, in a new directory `openseat-check-<id>` of the temporary
 directory (`TMPDIR`, else `/tmp`). Each of these commands may take 60 seconds.
 A toolchain that fails is printed as `NOT USABLE` or `DOES NOT WORK` with the
-reason, and is a problem, as is a missing C compiler. For each
+reason, and is a problem, as is a missing C compiler, or a missing
+`/usr/lib/openseat/openseat-mix`, which fetches the packages. Without `git`
+in `/usr/bin` or `/bin` it prints a warning: projects with Git dependencies,
+as Phoenix generates them, do not build. On a `systemd` backend it asks the
+running helper whether it can build Elixir; one of an earlier release is a
+problem, and `openseat-helper` must be restarted after an update. For each
 `[[elixir.tools]]` entry it runs the program and compares the version it
 reports. The directory is removed at the end; `check` stopped with Ctrl-C can
 leave it behind, and it may then be deleted.
@@ -1331,10 +1372,26 @@ openseat-hub rotate-keys --config /etc/openseat/hub.toml
 ```
 
 Run while the Hub is stopped. Adds a secret-encryption key and encrypts every
-stored secret value again under it: space secrets, integrations' client
-secrets and connections' tokens. Older keys stay in `keys_dir`, so that a
-backup made before can still be opened. A connection whose tokens do not
-decrypt is left as it is and counted; its user connects again.
+stored secret value again under it: space secrets, the values the Hub made for
+spaces, integrations' client secrets, connections' tokens, the secrets of push
+hooks, and the addresses and secrets of notifications. Older keys stay in
+`keys_dir`, so that a backup made before can still be opened. A connection
+whose tokens do not decrypt is left as it is and counted; its user connects
+again.
+
+A value the Hub made that does not decrypt is left as it is too, and the
+output names it and its space, never the value itself. This happens when the
+database was copied without its keys. If you still have the original key file,
+and `keys_dir` holds no file of that name, put it there and run the command
+again. Never replace a key file that is there: the Hub has sealed other values
+with it. Without its key the value cannot be recovered; it stays, sealed and
+unreadable, until its space is deleted.
+
+The application gets out without it: the space's publisher sets a secret of the
+same name (`openseat secrets set SECRET_KEY_BASE`), which is used in place of
+the Hub's value from then on. On a Hub that refuses secrets a plain variable of
+that name in `[launch] env` does the same. See
+[storage.database_unavailable](./troubleshooting.md#storagedatabase_unavailable).
 
 ```bash
 openseat-hub rotate-keys --config /etc/openseat/hub.toml --agent-authority 1

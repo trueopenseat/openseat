@@ -131,9 +131,9 @@ function focusHeading() {
         focusNode(heading);
     }
 }
-function focusNode(el) {
+function focusNode(el, stay = false) {
     el.setAttribute("tabindex", "-1");
-    el.focus();
+    el.focus({ preventScroll: stay });
 }
 const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 const SVG_SHAPES = ["circle", "path", "rect"];
@@ -321,6 +321,47 @@ function spaceStateWords(state) {
 }
 function words(state) {
     return visible(cut(state.replace(/_/g, " "), 40));
+}
+const CANCELLABLE = ["queued", "converting", "planning", "restoring", "migrating", "starting"];
+const ENDED = ["succeeded", "failed", "cancelled"];
+const STATE_OF_PHASE = new Map([
+    ["convert", "converting"],
+    ["plan", "planning"],
+    ["restore", "restoring"],
+    ["migrate", "migrating"],
+    ["start", "starting"],
+    ["activate", "activating"],
+]);
+function stateWords(state) {
+    return state === "migrating" ? "migrating the database" : words(state);
+}
+function tooLateWords(state) {
+    return state === "activating"
+        ? "It is too late to cancel it: it is activating."
+        : "This dashboard does not know the state \"" + stateWords(state) + "\", so it cannot tell whether the deployment can still be cancelled.";
+}
+function stepWords(name) {
+    return name === "migrate" ? "database migration" : words(name);
+}
+const PART_OF_A_MIGRATION = "A part of the changes may already be in the database, and the Hub does not undo them. The next deployment runs the migration again.";
+function cancelQuestion(state, migrated) {
+    const question = "Cancel this deployment? Nothing of it is activated: the space goes on with what it serves now.";
+    if (state === "migrating") {
+        return question + " It is migrating the database. " + PART_OF_A_MIGRATION;
+    }
+    return migrated ? question + " The migration of this deployment succeeded, and its changes stay in the database." : question;
+}
+function programWords(program, interpreter) {
+    switch (program?.kind) {
+        case "built":
+            return "Rust " + (program.toolchain ?? "of a version that is not known");
+        case "elixir":
+            return "Elixir " + (program.elixir ?? "of a version that is not known") + (program.otp ? ", Erlang/OTP " + program.otp : "");
+        case "uploaded":
+            return "An uploaded program";
+        default:
+            return interpreter ?? "";
+    }
 }
 const TROUBLESHOOTING = "https://trueopenseat.github.io/openseat/dev/reference/troubleshooting/#";
 const CODE_FORM = /^[a-z0-9_]{1,40}\.[a-z0-9_]{1,40}$/;
@@ -905,17 +946,34 @@ function deployLine() {
 function deployLineFor(space) {
     return can(space, "space.deploy") ? deployLine() : [];
 }
+const SHORT_MESSAGE = 400;
+const WHOLE_MESSAGE = 20_000;
+function messageParts(message) {
+    const text = message.replace(/\r\n/g, "\n").trimEnd();
+    const first = text.split("\n", 1)[0] ?? "";
+    const line = visible(cut(first, SHORT_MESSAGE));
+    const short = cut(text, SHORT_MESSAGE) === text;
+    if (short && first === text) {
+        return { line, whole: null };
+    }
+    const shown = cut(text, WHOLE_MESSAGE);
+    const lines = shown.split("\n").map(visible).join("\n");
+    const whole = h("details", { class: "message", open: short }, h("summary", null, "The whole message"), h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": "The whole message" }, lines), shown === text ? null : h("p", null, "The message is longer: only its beginning is shown."));
+    return { line, whole };
+}
 function failureParts(e) {
     const f = e;
     if (typeof f.status === "number" && typeof f.message === "string") {
         const code = typeof f.code === "string" ? f.code : "";
         const hint = hintFor(f.status, code);
+        const { line, whole } = messageParts(f.message);
         return [
-            visible(cut(f.message, 400)),
+            line,
             code === "" ? null : " (",
             code === "" ? null : codeLink(code),
             code === "" ? null : ")",
             hint === null ? null : " " + hint,
+            whole,
         ];
     }
     return ["Something went wrong."];
@@ -925,7 +983,7 @@ function failureText(e) {
     if (typeof f.status === "number" && typeof f.message === "string") {
         const code = typeof f.code === "string" ? f.code : "";
         const hint = hintFor(f.status, code);
-        return (visible(cut(f.message, 400)) +
+        return (messageParts(f.message).line +
             (code === "" ? "" : " (" + visible(cut(code, 60)) + ")") +
             (hint === null ? "" : " " + hint));
     }
@@ -940,13 +998,13 @@ function stopped(place, e, ...before) {
 }
 function failed(e) {
     const again = e.code === "auth.fresh_signin_required" ? [" ", freshSignInButton()] : [];
-    return h("p", { class: "problem" }, ...failureParts(e), ...again);
+    return h("div", { class: "problem" }, ...failureParts(e), ...again);
 }
 function table(head, rows, stack = false) {
     return h("div", { class: stack ? "scroll stack" : "scroll", role: "region", "aria-label": "Table", tabindex: "0" }, h("table", null, h("thead", null, h("tr", null, ...head.map((name) => h("th", { scope: "col" }, name)))), h("tbody", null, ...rows.map((cells) => h("tr", null, ...cells.map((cell, i) => h("td", { "data-name": stack && i > 0 && (head[i] ?? "") }, cell)))))));
 }
 function stateMark(state) {
-    return h("span", { class: "state", "data-state": state }, words(state));
+    return h("span", { class: "state", "data-state": state }, stateWords(state));
 }
 const LIST_FILTERS = [
     ["all", "All"],
@@ -1224,7 +1282,7 @@ async function spaceScreen(mine, name, tab, id) {
                 await deploymentsTab(mine, body, space, name);
             }
             else {
-                await deploymentTab(mine, body, name, id);
+                await deploymentTab(mine, body, space, name, id);
             }
             break;
         case "logs":
@@ -1371,13 +1429,13 @@ async function versionsTab(mine, body, space, name) {
         const change = can(space, "space.deploy");
         mount(body, h("h2", null, "Versions"), rows.length === 0
             ? emptyState("No version yet.", ...deployLineFor(space))
-            : table(["Number", "Serving", "Made", "How", "Source", "Interpreter", "Action"], rows.map((v) => [
+            : table(["Number", "Serving", "Made", "How", "Source", "Program", "Action"], rows.map((v) => [
                 String(v.number),
                 v.active ? "Serving" : "",
                 when(v.created_at),
                 words(v.trigger),
                 v.source ? bdi(sourceText(v.source)) : "",
-                v.interpreter_version === null ? "" : bdi(v.interpreter_version),
+                bdi(programWords(v.program, v.interpreter_version)),
                 change && !v.active && !v.not_understood
                     ? on(h("button", { type: "button", "aria-label": "Roll back to version " + String(v.number) }, "Roll back"), {
                         click: () => {
@@ -1417,7 +1475,7 @@ async function deploymentsTab(mine, body, space, name) {
             : table(["Started", "State", "Phase", "Version", "By", "Ended", "Log"], rows.map((d) => [
                 when(d.created_at),
                 stateMark(d.state),
-                d.phase === null ? "" : words(d.phase),
+                d.phase === null ? "" : stepWords(d.phase),
                 d.version === null ? "" : String(d.version),
                 bdi(d.user),
                 when(d.finished_at),
@@ -1430,20 +1488,186 @@ async function deploymentsTab(mine, body, space, name) {
         }
     }
 }
-async function deploymentTab(mine, body, name, id) {
+function isOver(row) {
+    return row.finished_at !== null || ENDED.includes(row.state);
+}
+function endParts(state, error) {
+    const { line, whole } = messageParts(error?.message ?? "");
+    return ["Ended: " + stateWords(state) + "." + (line === "" ? "" : " " + line), whole];
+}
+function endView(place) {
+    let shown = null;
+    return (state, error) => {
+        const end = JSON.stringify([state, error?.message ?? ""]);
+        if (end !== shown) {
+            shown = end;
+            mount(place, ...endParts(state, error));
+        }
+    };
+}
+function canceller(mine, id, ended) {
+    const path = "/api/v1/deployments/" + encodeURIComponent(id);
+    const place = h("div", null);
+    const said = h("div", { "aria-live": "polite" });
+    const question = h("p", { "aria-live": "polite" });
+    let at = { state: "", migrated: false };
+    let step = "none";
+    let isEnded = false;
+    const offer = on(h("button", { type: "button" }, "Cancel the deployment"), {
+        click: () => {
+            step = "ask";
+            mount(said);
+            mount(question, cancelQuestion(at.state, at.migrated));
+            mount(place, h("div", { class: "card ask" }, question, h("p", null, yes, " ", no)));
+            focusNode(question);
+        },
+    });
+    const show = () => {
+        step = CANCELLABLE.includes(at.state) ? "offer" : "none";
+        mount(place, step === "offer" ? offer : null);
+    };
+    const no = on(h("button", { type: "button" }, "Let it go on"), {
+        click: () => {
+            show();
+            if (step === "offer") {
+                offer.focus();
+            }
+        },
+    });
+    const ask = async () => {
+        step = "asked";
+        mount(place);
+        mount(said, "Asking the Hub to cancel it.");
+        focusNode(said);
+        const done = (row) => {
+            if (!stale(mine) && !isEnded && row !== null && isOver(row)) {
+                ended(row);
+            }
+            return stale(mine) || isEnded;
+        };
+        try {
+            const row = await send(path + "/cancel", null);
+            if (done(row)) {
+                return;
+            }
+            mount(said, CANCELLABLE.includes(row.state)
+                ? "Cancel asked. The Hub stops the step that goes on."
+                : tooLateWords(row.state));
+        }
+        catch (e) {
+            const row = await call(path).catch(() => null);
+            if (done(row)) {
+                return;
+            }
+            mount(said, ...failureParts(e));
+            show();
+        }
+    };
+    const yes = on(h("button", { type: "button" }, "Cancel the deployment"), {
+        click: () => {
+            void ask();
+        },
+    });
+    const close = (words) => {
+        const held = place.contains(document.activeElement);
+        mount(place);
+        mount(said, words);
+        if (held) {
+            focusNode(said, true);
+        }
+    };
+    return {
+        box: h("div", null, place, said),
+        now(state, migrated) {
+            at = { state, migrated };
+            if (step === "ask" && CANCELLABLE.includes(state)) {
+                const asked = cancelQuestion(state, migrated);
+                if (question.textContent !== asked) {
+                    mount(question, asked);
+                }
+            }
+            else if (step === "ask") {
+                step = "none";
+                close(tooLateWords(state));
+            }
+            else if (step !== "asked" && (step === "offer") !== CANCELLABLE.includes(state)) {
+                const held = place.contains(document.activeElement);
+                show();
+                if (held) {
+                    focusNode(said, true);
+                }
+                else if (step === "offer") {
+                    mount(said);
+                }
+            }
+        },
+        over() {
+            isEnded = true;
+            step = "none";
+            mount(place);
+            mount(said);
+        },
+    };
+}
+async function deploymentTab(mine, body, space, name, id) {
     if (stale(mine)) {
         return;
     }
     const back = link(route("spaces", name, "deployments"), "All deployments");
     const phases = h("ol", { class: "phases" });
     const log = h("pre", { class: "log tall", role: "region", tabindex: "0", "aria-label": "Deployment log" });
-    const result = h("p", { "aria-live": "polite" }, "Following the log.");
-    mount(body, back, h("h2", null, "Deployment"), result, h("h3", null, "Phases"), phases, h("h3", null, "Log"), log);
+    const state = h("p", null);
+    const result = h("div", { class: "result", "aria-live": "polite" }, "Following the log.");
+    const path = "/api/v1/deployments/" + encodeURIComponent(id);
+    const showEnd = endView(result);
+    let over = false;
+    let ended = false;
+    const end = (row) => {
+        const held = cancel.box.contains(document.activeElement);
+        over = true;
+        ended = true;
+        cancel.over();
+        mount(state, stateMark(row.state));
+        showEnd(row.state, row.error);
+        if (held) {
+            focusNode(result, true);
+        }
+    };
+    const cancel = canceller(mine, id, end);
+    mount(body, back, h("h2", null, "Deployment"), state, result, cancel.box, h("h3", null, "Phases"), phases, h("h3", null, "Log"), log);
+    const row = await call(path).catch(() => null);
+    if (stale(mine)) {
+        return;
+    }
+    const offers = can(space, "space.deploy");
+    if (row !== null) {
+        over = isOver(row);
+        mount(state, stateMark(row.state));
+        if (offers && !over) {
+            cancel.now(row.state, false);
+        }
+    }
     const controller = new AbortController();
     stopCurrent = () => controller.abort();
     const lines = logView(log, MAX_LINES, null);
+    let migrated = false;
+    const closed = async (...otherwise) => {
+        if (ended) {
+            return;
+        }
+        const last = await call(path).catch(() => null);
+        if (stale(mine) || ended) {
+            return;
+        }
+        if (last !== null && isOver(last)) {
+            end(last);
+        }
+        else {
+            mount(result, ...otherwise, " This page follows the deployment no more: load it again to see how it went on.");
+        }
+    };
     try {
-        await follow("/api/v1/deployments/" + encodeURIComponent(id) + "/log?follow=true", controller.signal, (frame) => {
+        await follow(path + "/log?follow=true", controller.signal, (frame) => {
             let data;
             try {
                 data = JSON.parse(frame.data);
@@ -1452,23 +1676,28 @@ async function deploymentTab(mine, body, name, id) {
                 return;
             }
             if (frame.event === "phase" && data.name !== undefined) {
-                add(phases, h("li", null, words(data.name) + ": " + words(data.status ?? "")));
+                add(phases, h("li", null, stepWords(data.name) + ": " + words(data.status ?? "")));
+                migrated = migrated || (data.name === "migrate" && data.status === "succeeded");
+                if (!over && data.status === "started") {
+                    const now = STATE_OF_PHASE.get(data.name) ?? data.name;
+                    mount(state, stateMark(now));
+                    if (offers) {
+                        cancel.now(now, migrated);
+                    }
+                }
             }
             else if (frame.event === "line" && typeof data.text === "string") {
                 lines.push(lineText(data.text));
             }
             else if (frame.event === "result") {
-                const why = data.error?.message ? " " + visible(cut(data.error.message, 400)) : "";
-                mount(result, "Ended: " + words(data.state ?? "") + "." + why);
+                end({ state: data.state ?? "", error: data.error });
             }
         });
-        if (result.textContent === "Following the log.") {
-            mount(result, "The log has ended.");
-        }
+        await closed("The log has ended.");
     }
     catch (e) {
         if (!controller.signal.aborted) {
-            mount(result, ...failureParts(e));
+            await closed(...failureParts(e));
         }
     }
 }
@@ -1718,7 +1947,7 @@ function valueText(value) {
     return visible(cut(text === undefined ? "" : text, 200));
 }
 function mayCancel(run) {
-    return (run.state === "queued" || run.state === "running") && run.trigger !== "deploy" && run.trigger !== "rollback";
+    return (run.state === "queued" || run.state === "running") && run.trigger !== "deploy" && run.trigger !== "rollback" && run.trigger !== "migrate";
 }
 function runPath(id) {
     return "/api/v1/runs/" + encodeURIComponent(id);
@@ -1739,7 +1968,7 @@ async function runsTab(mine, body, space, name) {
             : table(["Started", "State", "How", "Version", "By", "Variant", "Ended", "Details", "Action"], rows.map((r) => [
                 when(r.created_at),
                 stateMark(r.state),
-                words(r.trigger),
+                stepWords(r.trigger),
                 r.version === null ? "" : String(r.version),
                 r.requested_by === null ? "" : bdi(r.requested_by),
                 r.variant ? bdi(r.variant) : "",
@@ -1864,15 +2093,19 @@ async function runTab(mine, body, space, name, id) {
     const back = link(route("spaces", name, "runs"), "All runs");
     const facts = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
     const message = h("p", { "aria-live": "polite" });
-    const result = h("p", { "aria-live": "polite" }, "Following the log.");
+    const result = h("div", { class: "result", "aria-live": "polite" }, "Following the log.");
     const log = h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": "Run log" });
     mount(body, back, h("h2", null, "Run"), facts, message, h("h3", null, "Log"), result, log);
+    const showEnd = endView(result);
+    let why = null;
     const draw = (run) => {
+        const held = document.activeElement;
+        const top = held?.scrollTop ?? 0;
         const rows = [
             h("dt", null, "State"),
             h("dd", null, stateMark(run.state)),
             h("dt", null, "How"),
-            h("dd", null, words(run.trigger) + (run.attempt > 1 ? ", attempt " + String(run.attempt) : "")),
+            h("dd", null, stepWords(run.trigger) + (run.attempt > 1 ? ", attempt " + String(run.attempt) : "")),
             h("dt", null, "Version"),
             h("dd", null, run.version === null ? "None yet" : String(run.version)),
             h("dt", null, "Asked by"),
@@ -1893,7 +2126,10 @@ async function runTab(mine, body, space, name, id) {
             rows.push(h("dt", null, "Exit code"), h("dd", null, String(run.exit_code)));
         }
         if (run.reason) {
-            rows.push(h("dt", null, "Why it did not succeed"), h("dd", null, bdi(run.reason), run.message ? " " : null, run.message ? bdi(run.message) : null));
+            const message = run.message ?? "";
+            why = why?.message === message ? why : { message, ...messageParts(message) };
+            const { line, whole } = why;
+            rows.push(h("dt", null, "Why it did not succeed"), h("dd", null, bdi(run.reason), line === "" ? null : " ", line === "" ? null : h("bdi", null, line), whole));
         }
         const params = run.params ? Object.keys(run.params).sort() : [];
         if (params.length > 0) {
@@ -1914,7 +2150,13 @@ async function runTab(mine, body, space, name, id) {
                     })();
                 },
             }))
-            : null);
+            : (run.trigger === "migrate" || run.trigger === "deploy") && (run.state === "queued" || run.state === "running")
+                ? h("p", null, "It is a step of a deployment and ends with it. ", link(route("spaces", name, "deployments"), "See the deployments"), ".")
+                : null);
+        if (held instanceof HTMLElement && facts.contains(held)) {
+            held.focus({ preventScroll: true });
+            held.scrollTop = top;
+        }
     };
     const read = async () => {
         try {
@@ -1949,8 +2191,7 @@ async function runTab(mine, body, space, name, id) {
                 lines.push((data.stream === undefined ? "" : words(data.stream) + " ") + lineText(data.text));
             }
             else if (frame.event === "result") {
-                const why = data.message ? " " + visible(cut(data.message, 400)) : "";
-                mount(result, "Ended: " + words(data.state ?? "") + "." + why);
+                showEnd(data.state ?? "", { message: data.message ?? "" });
                 void read();
             }
         });
@@ -2003,7 +2244,7 @@ function reviewWords(review) {
     }
 }
 function begunChange(id) {
-    const said = h("span", null, "The space is being brought to the change. ");
+    const said = h("div", null, "The space is being brought to the change. ");
     const look = on(h("button", { type: "button", class: "btn s" }, "See how it stands"), {
         click: () => {
             void (async () => {
@@ -2015,7 +2256,8 @@ function begunChange(id) {
                         ["succeeded", "It is done: the space runs with the change. "],
                         ["failed", "It did not work. "],
                     ]);
-                    mount(said, words.get(state) ?? "The Hub did not say how it stands. ", visible(cut(error?.message ?? note ?? "", 400)), " ");
+                    const { line, whole } = messageParts(error?.message ?? note ?? "");
+                    mount(said, words.get(state) ?? "The Hub did not say how it stands. ", line, " ", whole);
                     look.hidden = state === "succeeded" || state === "failed";
                 }
                 catch (e) {
@@ -2024,7 +2266,7 @@ function begunChange(id) {
             })();
         },
     });
-    return h("p", { "aria-live": "polite" }, said, look);
+    return h("div", { "aria-live": "polite" }, said, look);
 }
 async function showReviewOutcome(id, mine) {
     const place = document.getElementById("note");
@@ -2722,6 +2964,7 @@ async function secretsTab(mine, body, space, name) {
             return;
         }
         const rows = itemsOf(answer);
+        const provided = Array.isArray(answer) ? [] : (answer.provided_by_hub ?? []);
         const change = can(space, "space.secrets.edit");
         mount(holder, h("p", null, "A secret reaches the space's instances as an environment variable. Its value is never shown, here or anywhere: the names are all the Hub gives back."), rows.length === 0
             ? emptyState("The space has no secret.", ...(change ? ["Set one here, or with ", command("openseat secrets set"), "."] : []))
@@ -2735,7 +2978,7 @@ async function secretsTab(mine, body, space, name) {
                         },
                     })
                     : "",
-            ])), change ? secretForm(name, at, message) : h("p", null, notLet("change the secrets")));
+            ])), ...provided.map((given) => h("p", { class: "provided" }, h("code", null, visible(cut(given, 100))), " is provided by the Hub")), change ? secretForm(name, at, message) : h("p", null, notLet("change the secrets")));
     }
     catch (e) {
         if (!stale(mine)) {

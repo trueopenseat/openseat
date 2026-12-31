@@ -677,6 +677,15 @@ HTTP 409. Fault: caller.
 The space has a deployment or change in progress. Wait for it to end, or run
 `openseat deploy --wait` to queue behind it.
 
+A deployment ends with this code when its migration waited for too long to
+start. The message says for what: a free place for a run
+(`limits.concurrent_runs`), or an earlier migration of the space that may
+still be running, because two never run at the same time. Nothing was run and
+the database was not changed by it. Deploy again later. When the message
+names an earlier migration, that one ends at the latest a few minutes after
+`elixir.migrate_timeout`. The commit of a followed source is tried again
+without a request, up to three tries in all.
+
 An upload of a foreign bundle gets this code when the space already holds
 8 uploaded archives: one per person who uploaded, and those that
 deployments still wait for. Wait for those deployments to end, or for the
@@ -709,15 +718,35 @@ The Hub refused the archive. The detail says why:
 HTTP none. Fault: hub.
 
 The Hub stopped while the deployment or change was in progress. Nothing was
-activated; the version that was active is still active. Deploy again.
+activated; the version that was active is still active. A space that had no
+active version has none yet. Deploy again.
+
+If the deployment had reached its migration (the phase `migrate` in its log),
+a part of the changes may already be in the database, and the Hub does not
+undo them. The Hub that takes over stops a migration that is still running.
+The next deployment runs the migration again. A commit of a followed source
+is deployed again without a request, and migrates again.
 
 ### `deploy.cancelled`
 
 HTTP none. Fault: caller.
 
 The deployment was cancelled before it ended, for example because the space
-was deleted while it ran. Nothing was activated. Deploy again if you still
-want it.
+was deleted while it ran. Nothing was activated: the previous version is
+still active, and a space that had no active version has none yet. Deploy
+again if you still want it.
+
+Who cancels the run of a deployment's migration (`openseat runs cancel`)
+cancels the deployment too. Once the deployment had reached its migration, the
+message says how far that had come:
+
+*   **"cancelled before its migration started"**: the database was not
+    changed by it.
+*   **"cancelled during its migration"**: a part of the changes may already
+    be in the database, and the Hub does not undo them. The next deployment
+    runs the migration again.
+*   **"The migration of this deployment succeeded"**: its changes stay in the
+    database.
 
 It is also refused when its environment was built for another platform and
 must be built again in its place, but instances or runs on this node still
@@ -727,6 +756,45 @@ platform. The message names the spaces. Restart the Hub, or cancel their
 runs under way (`openseat runs cancel`), then deploy again. It is checked
 again right before the build: an instance that a request starts meanwhile
 waits for the build, and has the deployment refused the same way.
+
+### `deploy.migration_failed`
+
+HTTP 409. Fault: bundle.
+
+The version has a function that changes the project's database, its
+migration, and that function did not succeed. The Hub runs it once in each
+deployment, after the environment is ready and before the first instance of
+the new version starts. The message gives the exit code. The function's
+output is in the log of the deployment.
+
+The previous version is still active, or the space has no active version yet
+if this was its first deployment. A part of the changes may already be in the
+database, and the Hub does not undo them. Correct the migration and deploy
+again: the next deployment runs the function again, so it must be able
+to go on from there.
+
+A rollback is refused with this code (409) when the migration of the version
+it names has not succeeded. This happens when the Hub runs on several nodes: a
+version may be stored while its migration still runs, and stay stored for a
+time when the node that deployed it stops. `openseat versions` does not list
+such a version, and the Hub removes it. Deploy its files again: that runs the
+migration again.
+
+### `deploy.migration_timeout`
+
+HTTP none. Fault: bundle.
+
+The migration of the new version took longer than the operator lets it run
+(`elixir.migrate_timeout`, 10 minutes by default, and never longer than
+`limits.run_timeout`). The Hub asked it to end, and ended it by force where
+it did not do so within 10 seconds. The message names the one of the two keys
+that applied.
+
+The previous version is still active, or the space has no active version yet
+if this was its first deployment. A part of the changes may already be
+in the database, and the Hub does not undo them. Make the migration shorter,
+for example by splitting it over two deployments, or ask the operator for
+more time. Then deploy again.
 
 ### `deploy.unchecked_replace`
 
@@ -764,6 +832,15 @@ than 1, has an unknown key, or has a value of the wrong form. The
 bundle. The message names the key. See
 [project-file.md](./project-file.md).
 
+For an Elixir project it is also given when `.tool-versions` gives something
+for `elixir` that is not a version, and when the name of a release or of the
+task for the assets is not one Mix can have.
+
+A Rust or an Elixir build copies files and directories only, so a link in the
+bundle is refused with this code too. Replace it with the file itself, or name
+it in `.openseatignore`. A deployment from Git does not read
+`.openseatignore`: remove the link from the repository there.
+
 ### `plan.lockfile_missing`
 
 HTTP none. Fault: bundle.
@@ -771,7 +848,8 @@ HTTP none. Fault: bundle.
 The bundle has no lockfile. A Python type needs `uv.lock` or `pylock.toml`
 at the root. Run `uv lock` in a project with a `pyproject.toml`. For a
 project with only a `requirements.txt`, `openseat init` offers to write
-`pylock.toml`. Check that `.gitignore` or `.openseatignore` does not leave
+`pylock.toml`. An Elixir project needs `mix.lock` at the root: run
+`mix deps.get`. Check that `.gitignore` or `.openseatignore` does not leave
 the lockfile out.
 
 ### `plan.missing_package`
@@ -838,6 +916,15 @@ release. Deploy it on a `systemd` or `process` backend. On a backend that
 does build Rust, the same code says that this release does not build Rust
 environments yet, or that a Rust environment is not built in an image.
 
+Elixir content is refused with this code on a `podman` or `kubernetes`
+backend too, when the deployment is planned. On a `systemd` backend the message can
+say that the server's `openseat-helper` is of an earlier release and cannot
+build Elixir: the operator upgrades the helper to the release of the Hub and
+restarts `openseat-helper.service` (see [Upgrade](upgrade.md)), then the
+publisher deploys again. If the message says that the installation of the Hub
+is not complete, the program `openseat-mix` of the Hub's own package is
+missing: the operator installs the release again.
+
 "This release does not run an uploaded program here" means that the version
 brings a finished program instead of source, and one of these:
 
@@ -855,7 +942,7 @@ brings a finished program instead of source, and one of these:
 HTTP 409. Fault: operator.
 
 A node of the cluster runs a release that cannot build or start this
-content: Rust, or a program you bring. Finish the rolling upgrade, so that
+content: Rust, Elixir, or a program you bring. Finish the rolling upgrade, so that
 every node runs the new release, and deploy again.
 
 ### `plan.mode_unsupported`
@@ -982,6 +1069,24 @@ and its message names `builds.rust.memory`. The detail `cause` is
 `out_of_memory`. Use fewer codegen units or no `lto` in the release profile,
 or ask the operator to raise the key.
 
+The message of an Elixir build names the command that failed and has the last
+lines it wrote. Before them it says what to change, where that is known:
+*   **`tailwind` or `esbuild`**: the project wants a version that the server
+    does not have. The operator lists it in `[[elixir.tools]]`. If the
+    server has several versions of `tailwind`, a project with the package
+    `tailwind` before 0.5 names one in `config/config.exs`.
+*   **`rustler_precompiled`**: a package that downloads compiled code during
+    the compile is not supported. Use another package.
+*   **C code**: the server has no C compiler or no `make`, or not another
+    program that the message names. The operator installs it.
+*   **Several releases**: name one with `[runtime] release` in
+    `openseat.toml`. An umbrella project lists its release in the `mix.exs`
+    at its root.
+*   **An application that is not there**: `mix.lock` does not have a
+    dependency of `mix.exs`. Run `mix deps.get` and commit `mix.lock`. The
+    build does not compare the two files: a version in `mix.lock` that
+    `mix.exs` no longer allows is used without a message.
+
 ### `restore.unsupported_source`
 
 HTTP none. Fault: bundle.
@@ -997,6 +1102,16 @@ name a locked commit of 40 hexadecimal characters, or a source whose address
 holds a user name, a space, a quote or a control character. Use crates.io, a
 registry the operator lists, or `git+https://` with a commit in
 `Cargo.lock`.
+
+For Elixir, this code is given when `mix.lock` is not the plain data Mix
+writes, which the Hub reads without running it: it holds code or the marks of
+a merge conflict, or it is too large. It is also given for a package of a
+private Hex repository, a package without its outer checksum (run
+`mix deps.get` with Hex 2, which adds it), a Git dependency whose address is
+not a plain `https://` one, that names no full commit, or that asks for
+submodules. The message names each entry and what to do. Take the package
+from the public Hex repository or from Git over `https://`, or keep its source
+in the bundle as a `path:` dependency.
 
 ### `restore.lockfile_outdated`
 
@@ -1016,6 +1131,10 @@ Version 4 needs Rust 1.78 or later: name a newer toolchain in
 generate-lockfile`. A lockfile version newer than 4 is newer than this Hub
 reads: write it again with a Cargo of 1.97 or older.
 
+For Elixir, an entry of `mix.lock` has more parts than the Hub reads, so a
+newer Hex wrote it. Remove the entries the message names and run
+`mix deps.get` with Hex 2.8 or older.
+
 ### `restore.cargo_config_above`
 
 HTTP none. Fault: operator.
@@ -1031,18 +1150,18 @@ Hub's data directory to a place where no directory above it holds one.
 
 HTTP none. Fault: bundle.
 
-A Rust build wrote more than `builds.rust.disk` into its scratch directory
-and its environment together, and it was stopped. The limit is measured every
+A Rust or an Elixir build wrote more than its limit, `builds.rust.disk` or
+`builds.elixir.disk`, into its scratch directory and its environment together,
+and it was stopped. The limit is measured every
 15 seconds, so a build may pass it by a little before it is stopped. A
 directory of the build that could not be read is counted as over the limit.
-Remove large build dependencies, or ask the operator to raise
-`builds.rust.disk`.
+Remove large build dependencies, or ask the operator to raise the limit.
 
 ### `restore.disk_low`
 
 HTTP none. Fault: operator.
 
-The disk a Rust build works on, or the one its environment is made on, had
+The disk a Rust or an Elixir build works on, or the one its environment is made on, had
 less free space than the reserve (1 GiB or 5 % of the disk, whichever is
 smaller). The build was not begun, or it was stopped. The detail `cause` is
 `low_free_space`. The operator frees space on the disk of the data directory
@@ -1081,6 +1200,11 @@ lists what is installed. For Elixir the version comes from the type setting
 `[[interpreters.elixir]]` one. Or the publisher widens the version the project
 accepts.
 
+For Elixir the code is also given when a listed toolchain or a listed asset
+tool cannot be used, because a file of it is missing or it does not start. The
+message names it and says why. The operator corrects `[[interpreters.elixir]]`
+or `[[elixir.tools]]`; `openseat-hub check` examines both.
+
 ### `restore.repository_denied`
 
 HTTP none. Fault: operator.
@@ -1089,6 +1213,18 @@ The lockfile names a package host that is not in
 `repositories.allowed_hosts`, or an R project is deployed and
 `repositories.r` is not set. The operator adds the host, or the publisher
 locks against an allowed repository.
+
+For Elixir, the hosts are that of `repositories.hex` and that of each Git
+dependency in `mix.lock`. A standard Phoenix project has one from
+`github.com`.
+
+The message can also say that a build reaches port 443 only. Then
+`repositories.r`, `repositories.cargo`, `repositories.hex`, the `index` of a
+private Cargo registry, or an address the build was sent on to, names another
+port. Adding a name with a port to `repositories.allowed_hosts` is not
+possible. The operator serves the repository on port 443, for example behind a
+reverse proxy, and corrects the address. A Rust project can instead vendor its
+packages with `cargo vendor` and set `[runtime] vendor`.
 
 ### `restore.repository_unreachable`
 
@@ -1106,8 +1242,9 @@ HTTP none. Fault: operator.
 The build took longer than `builds.timeout`. Deploy again: what was
 downloaded may be cached. If it repeats, the operator raises
 `builds.timeout`, or `builds.cpu` and `builds.memory`. A Rust build has its
-own limit, `builds.rust.timeout`, for the fetch and the compile together; the
-message says which key to raise.
+own limit, `builds.rust.timeout`, for the fetch and the compile together, and
+so has an Elixir build, `builds.elixir.timeout`; the message says which key to
+raise.
 
 ### `restore.build_note_unknown`
 
@@ -1175,6 +1312,11 @@ something else or nothing; the application does not listen on the socket it
 was given. Check the logs. Raise `[capacity] startup_timeout` if the
 application is only slow.
 
+For an Elixir application the message shows the lines a Phoenix project adds
+to `config/runtime.exs`. Without them it listens on a port that nobody can
+reach. See [content-types.md](./content-types.md#elixir), also for a project
+without Phoenix.
+
 With the cause `warmup_failed` (event `instance.warmup_failed`) the
 instance was ready, and the one warm-up request its content type sends
 before the first visitor was not answered as expected. An instance that is
@@ -1190,6 +1332,12 @@ HTTP none. Fault: bundle.
 The process ended before it was ready. The event carries the exit code.
 Usual causes: an import error, a wrong `entrypoint`, a missing variable or
 secret, or an unsupported Streamlit version. The logs show the traceback.
+
+For an Elixir application on a `process` backend, `:eaddrinuse` in the log
+says that it listens on a port, 4000 as Phoenix generates it, which another
+program has. Add the lines that let it listen on the Hub's socket:
+`openseat init` prints them, and [phoenix.md](./phoenix.md#when-it-does-not-start)
+has the other causes.
 
 ### `instance.oom_killed`
 
@@ -1335,6 +1483,15 @@ may still be going on that node, or may have ended with nothing to say
 how, so it is not tried again, whatever `retries` says. Look at what it
 changed, then start it again with `openseat run <space>`. When the node
 comes back it stops the run and removes what is left of it.
+
+A deployment ends with this code when the run of its migration was lost. The
+Hub does not know how far the migration came. A part of the changes may
+already be in the database, and the Hub does not undo them. The migration is
+not tried again by itself, also when the deployment came from a followed
+source. Look at the database, then deploy again: that runs the migration
+again. When the message says "the migration was not started", nothing was run
+and the database was not changed by it; the commit of a followed source is
+then tried again, up to three tries in all.
 
 The message "the run was stopped by a signal, and the Hub did not stop
 it" means that the run's unit was ended by a terminating signal that
@@ -1538,6 +1695,22 @@ second Hub uses the same data directory. On PostgreSQL the operator checks
 that the server runs and can be reached from the Hub's host, and reads the
 log line for the server's own message. A Hub that cannot reach the server
 at start refuses to start with this code.
+
+A deployment, a change or a start can end with this code and a message of its
+own when a sealed value does not open, for example because the database was
+copied without its keys. A run then ends as `lost` with `run.lost` and the same
+message:
+
+*   For a **secret**, the message names it. The operator puts the key file it
+    names back into `keys_dir`, or the secret is set again.
+*   For **the value the Hub made** for `SECRET_KEY_BASE`, the operator puts the
+    key file back, or the publisher sets a secret of that name, such as the
+    output of `openssl rand -base64 48`, and deploys again if there was no
+    version yet. The secret is used in place of the Hub's value, and visitors
+    sign in again. The Hub makes no new value by itself, since that would end
+    every session without a word. A Hub with an
+    [unprotected backend](#safeguardsbackend_unprotected) refuses secrets;
+    there a plain variable of that name in `[launch] env` does the same.
 
 While the database is away, spaces that are already serving keep serving
 to known viewers for up to `access.max_stale`. A write that was answered
@@ -2893,6 +3066,17 @@ probe that finds one missing later withholds as above, writes the event
 again while `distinct_identity` or `fs_isolation` is undecided, whatever
 `require` says.
 
+**Values the Hub made.** The Hub can hold values that it made for a space
+itself, such as the [`SECRET_KEY_BASE`](./content-types.md#elixir) of a
+Phoenix application. They are sealed like secrets, but these rules do not count
+them: such a value does not stop the start, does not hold a space back from a
+move, and is not in the counts that `check` and `admin status` show. Nobody
+entrusted the Hub with one, and it opens nothing outside its own
+application. A Hub that counted them would refuse to start again after it had
+made one. They are not safe there, though: content on an unprotected backend
+can read them, and with a `SECRET_KEY_BASE` it can forge sessions of that
+application.
+
 **What a probe decided stays decided until a probe decides it again.**
 A probe that fails (the helper stopped or does not answer) or that does
 not get to a protection's attempts changes nothing the safeguards read,
@@ -2926,7 +3110,14 @@ event (`detail.held`), `openseat-hub check` and the warnings of
 how many integrations and users' connections the Hub holds, never a
 value or a secret's name. Treat them as readable by any content there
 and replace them: new values for the secrets, a new client secret at
-each provider, and each user connecting again.
+each provider, and each user connecting again. None of these warnings names
+the values the Hub made; treat those of every space as read too. `openseat-hub
+rotate-keys` does not replace them: it seals the same values under a new key.
+To replace the `SECRET_KEY_BASE` of an application, its publisher sets a secret
+of that name, once the space is on a backend that is not unprotected: before
+that the Hub refuses every secret, and content could read the new value too.
+The instances are replaced, the secret is used from then on, and visitors sign
+in again. Do not remove that secret later: the Hub's old value would come back.
 
 To watch for it: the gauge `openseat.backend.unprotected` counts, for
 each backend (attribute `backend`), the protections it lacks; it is 6

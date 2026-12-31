@@ -14,6 +14,7 @@ const ARGUMENTS: &[(&str, &str)] = &[
     ("health", "health = http_get(...)"),
     ("warmup", "warmup = http_get(...)"),
     ("base_path_header", "routing(base_path_header = ...)"),
+    ("allow_empty", "setting(allow_empty = ...)"),
 ];
 
 /// The functions that are unstable parts.
@@ -21,6 +22,7 @@ const CALLS: &[(&str, &str)] = &[
     ("step", "build = [step(...)]"),
     ("rust_cargo", "rust_cargo(...)"),
     ("prebuilt_binary", "prebuilt_binary(...)"),
+    ("elixir_mix", "elixir_mix(...)"),
 ];
 
 /// The attributes that are unstable parts: the name of the object, the
@@ -28,6 +30,7 @@ const CALLS: &[(&str, &str)] = &[
 /// `ctx.platform.rust`.
 const ATTRIBUTES: &[(&str, &str, &str)] = &[
     ("platform", "rust", "ctx.platform.rust"),
+    ("platform", "elixir", "ctx.platform.elixir"),
     ("ctx", "settings_given", "ctx.settings_given"),
 ];
 
@@ -161,6 +164,8 @@ mod tests {
             scan("e = prebuilt_binary(path = \"x\")"),
             ["prebuilt_binary(...)"]
         );
+        assert_eq!(scan("e = elixir_mix()"), ["elixir_mix(...)"]);
+        assert_eq!(scan("v = ctx.platform.elixir\n"), ["ctx.platform.elixir"]);
         assert_eq!(scan("n = ctx.settings_given\n"), ["ctx.settings_given"]);
         assert!(scan("n = other.settings_given\n").is_empty());
     }

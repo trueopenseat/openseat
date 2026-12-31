@@ -16,7 +16,7 @@ use openseat_types::api::deployments::{
 };
 use openseat_types::api::galaxies::{CreateGalaxy, Galaxy, GalaxyMember, PutMember, UpdateGalaxy};
 use openseat_types::api::roles::CreateRole;
-use openseat_types::api::secrets::{PutSecret, SecretBatch, SecretSummary};
+use openseat_types::api::secrets::{PutSecret, SecretBatch, SecretList, SecretSummary};
 use openseat_types::api::spaces::{
     CreateSpace, Space, SpaceKind, SpaceState, SpaceSummary, UpdateSpace,
 };
@@ -24,10 +24,10 @@ use openseat_types::api::users::User;
 use openseat_types::api::versions::{Program, Version};
 use openseat_types::api::{ErrorBody, LogStream, Page, Phase, SseFrame, Timestamp};
 use openseat_types::error::{Error, ErrorCode};
-use openseat_types::id::{BundleId, ChangeId, DeploymentId, SpaceId, UserId, VersionId};
+use openseat_types::id::{BundleId, ChangeId, DeploymentId, RunId, SpaceId, UserId, VersionId};
 use openseat_types::project::{ProjectFile, Visibility};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -761,6 +761,590 @@ fn init_writes_the_type_the_server_finds_for_a_cargo_project() {
     }
 }
 
+/// The type is found by what `mix.lock` names, so its text is sent. Mix has a
+/// lockfile of its own, and `mix.exs` is a program that nobody has to read.
+#[test]
+fn init_writes_the_type_the_server_finds_for_an_elixir_project() {
+    let mock = Mock::start(|r| {
+        r.is("POST", "/api/v1/content-types/detect").then(|| {
+            let request: DetectRequest = r.json();
+            assert!(!request.contents.contains_key("mix.exs"));
+            assert!(request.files.iter().any(|f| f.path == "mix.exs"));
+            let mut matches = Vec::new();
+            if request
+                .contents
+                .get("mix.lock")
+                .is_some_and(|text| text.contains("\"phoenix\":"))
+            {
+                matches.push(DetectMatch {
+                    content_type: "elixir".into(),
+                    reason: "mix.lock names phoenix".into(),
+                    priority: 0,
+                });
+            }
+            Reply::Json(
+                200,
+                serde_json::to_value(DetectResponse { matches }).unwrap(),
+            )
+        })
+    });
+    let home = Home::new();
+    let dir = home.project("hello");
+    fs::write(dir.join("mix.exs"), "defmodule Hello.MixProject do\nend\n").unwrap();
+    let init = || run(home.signed_in(&mock).arg("init").current_dir(&dir), "");
+    // One that names no web library is told what is looked for.
+    fs::write(dir.join("mix.lock"), "%{\n}\n").unwrap();
+    let ran = init().expect(2);
+    assert!(
+        ran.stderr
+            .contains("an Elixir project a mix.lock that names phoenix, bandit or plug_cowboy"),
+        "{ran:#?}"
+    );
+
+    fs::write(
+        dir.join("mix.lock"),
+        "%{\n  \"phoenix\": {:hex, :phoenix, \"1.8.19\"},\n}\n",
+    )
+    .unwrap();
+    // Of a tool the project uses: no Python lockfile is offered.
+    fs::write(dir.join("requirements.txt"), "mkdocs\n").unwrap();
+    let ran = init().expect(0);
+    assert!(ran.stdout.contains("mix.lock names phoenix"), "{ran:#?}");
+    assert_eq!(ran.stderr, "");
+    let text = fs::read_to_string(dir.join("openseat.toml")).unwrap();
+    let file = ProjectFile::parse(&text).unwrap();
+    assert_eq!(file.space.content_type, "elixir");
+    assert!(file.runtime.is_empty(), "{text}");
+}
+
+/// Every file below `dir` with its text, but for `openseat.toml`.
+fn texts_of(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(next) = dirs.pop() {
+        for entry in fs::read_dir(next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path != dir.join("openseat.toml") {
+                found.insert(path.display().to_string(), fs::read(&path).unwrap());
+            }
+        }
+    }
+    found
+}
+
+/// What `mix phx.new shop` writes, as far as `init` reads it.
+const SHOP_CONFIG: &str = r#"# General application configuration
+import Config
+
+config :shop,
+  ecto_repos: [Shop.Repo]
+
+# Configure the endpoint
+# config :old, OldWeb.Endpoint, url: [host: "localhost"]
+config :shop, ShopWeb.Endpoint,
+  url: [host: "localhost"],
+  adapter: Bandit.PhoenixAdapter
+
+config :shop, Shop.Mailer, adapter: Swoosh.Adapters.Local
+"#;
+
+const SHOP_RUNTIME: &str = r#"import Config
+
+config :shop, ShopWeb.Endpoint, http: [port: String.to_integer(System.get_env("PORT", "4000"))]
+
+if config_env() == :prod do
+  host = System.get_env("PHX_HOST") || "example.com"
+  config :shop, ShopWeb.Endpoint, url: [host: host, port: 443, scheme: "https"]
+end
+"#;
+
+/// The lines of the project that `mix phx.new shop` makes.
+const SHOP_LINES: &str = r#"
+if socket = System.get_env("OPENSEAT_SOCKET") do
+  config :shop, ShopWeb.Endpoint,
+    http: [ip: {:local, socket}, port: 0],
+    server: true
+end
+"#;
+
+/// An Elixir project whose `mix.lock` names these packages.
+fn mix_project(home: &Home, name: &str, packages: &[&str], files: &[(&str, &str)]) -> PathBuf {
+    let dir = home.project(name);
+    let mut lock = "%{\n".to_owned();
+    for package in packages {
+        lock += &format!("  \"{package}\": {{:hex, :{package}, \"1.0.0\"}},\n");
+    }
+    fs::write(dir.join("mix.exs"), "defmodule Shop.MixProject do\nend\n").unwrap();
+    fs::write(dir.join("mix.lock"), lock + "}\n").unwrap();
+    for (path, text) in files {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    dir
+}
+
+/// Runs `init --type elixir` with more arguments, and checks that it wrote
+/// `openseat.toml` and nothing else.
+fn init_elixir(home: &Home, dir: &Path, more: &[&str]) -> common::Ran {
+    let before = texts_of(dir);
+    let ran = run(
+        home.command()
+            .args(["init", "--force", "--type", "elixir", "--name", "shop"])
+            .args(more)
+            .current_dir(dir),
+        "",
+    )
+    .expect(0);
+    assert_eq!(ran.stderr, "");
+    assert_eq!(texts_of(dir), before, "a file of the project changed");
+    let text = fs::read_to_string(dir.join("openseat.toml")).unwrap();
+    assert!(text.contains("type = \"elixir\""), "{text}");
+    ran
+}
+
+#[test]
+fn init_offers_elixir_and_prints_the_lines() {
+    let mock = Mock::start(|r| {
+        r.is("POST", "/api/v1/content-types/detect").then(|| {
+            let matches = vec![DetectMatch {
+                content_type: "elixir".into(),
+                reason: "mix.lock names phoenix".into(),
+                priority: 0,
+            }];
+            Reply::Json(
+                200,
+                serde_json::to_value(DetectResponse { matches }).unwrap(),
+            )
+        })
+    });
+    let home = Home::new();
+    let files = [
+        ("config/config.exs", SHOP_CONFIG),
+        ("config/runtime.exs", SHOP_RUNTIME),
+    ];
+    let dir = mix_project(&home, "shop", &["bandit", "phoenix"], &files);
+    let before = texts_of(&dir);
+    let ran = run(home.signed_in(&mock).arg("init").current_dir(&dir), "").expect(0);
+    assert_eq!(ran.stderr, "");
+    assert!(ran.stdout.contains(SHOP_LINES), "{}", ran.stdout);
+    assert!(
+        ran.stdout.contains("at the end of config/runtime.exs"),
+        "{}",
+        ran.stdout
+    );
+    assert!(!ran.stdout.contains("example"), "{}", ran.stdout);
+    assert_eq!(texts_of(&dir), before, "a file of the project changed");
+    let text = fs::read_to_string(dir.join("openseat.toml")).unwrap();
+    let file = ProjectFile::parse(&text).unwrap();
+    assert_eq!(file.space.content_type, "elixir");
+
+    // For a program: the lines are in the result, which stays JSON.
+    let ran = init_elixir(&home, &dir, &["--json"]);
+    let value: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(value["socket_lines"], SHOP_LINES.trim_start());
+    let note = value["socket_note"].as_str().unwrap();
+    assert!(note.contains("at the end of config/runtime.exs"), "{note}");
+    assert!(!note.contains("example"), "{note}");
+    // Another type has nothing of it.
+    let ran = run(
+        home.command()
+            .args(["init", "--force", "--type", "static", "--json"])
+            .current_dir(&dir),
+        "",
+    )
+    .expect(0);
+    assert!(!ran.stdout.contains("socket_lines"), "{}", ran.stdout);
+}
+
+#[test]
+fn init_says_nothing_where_the_lines_are_there() {
+    let home = Home::new();
+    let with = format!("{SHOP_RUNTIME}{SHOP_LINES}");
+    let config = ("config/config.exs", SHOP_CONFIG);
+    let files = [config, ("config/runtime.exs", with.as_str())];
+    let dir = mix_project(&home, "shop", &["phoenix"], &files);
+    let ran = init_elixir(&home, &dir, &[]);
+    assert!(!ran.stdout.contains("OPENSEAT_SOCKET"), "{}", ran.stdout);
+    let ran = init_elixir(&home, &dir, &["--json"]);
+    assert!(!ran.stdout.contains("socket_lines"), "{}", ran.stdout);
+
+    // Lines that are comments do nothing.
+    let comment = format!("{SHOP_RUNTIME}{}", SHOP_LINES.replace('\n', "\n# "));
+    fs::write(dir.join("config/runtime.exs"), comment).unwrap();
+    let ran = init_elixir(&home, &dir, &[]);
+    assert!(ran.stdout.contains(SHOP_LINES), "{}", ran.stdout);
+    let trailing = format!("{SHOP_RUNTIME}x = 1 # not OPENSEAT_SOCKET yet\n");
+    fs::write(dir.join("config/runtime.exs"), trailing).unwrap();
+    let ran = init_elixir(&home, &dir, &[]);
+    assert!(ran.stdout.contains(SHOP_LINES), "{}", ran.stdout);
+}
+
+/// The settings of `mix phx.new shop --database sqlite3`, the part about the
+/// database.
+const SHOP_SQLITE: &str = r#"
+if config_env() == :prod do
+  database_path =
+    System.get_env("DATABASE_PATH") ||
+      raise """
+      environment variable DATABASE_PATH is missing.
+      For example: /etc/shop/shop.db
+      """
+
+  config :shop, Shop.Repo, database: database_path
+end
+"#;
+
+const DATABASE_LINES: &str = r#"
+  database_path =
+    System.get_env("DATABASE_PATH") ||
+      Path.join(System.fetch_env!("OPENSEAT_DATA_DIR"), "app.db")
+"#;
+
+/// A generated project with SQLite stops at start when nobody names the file.
+#[test]
+fn init_says_where_the_file_of_a_database_goes() {
+    let home = Home::new();
+    let config = ("config/config.exs", SHOP_CONFIG);
+    let settings = format!("{SHOP_RUNTIME}{SHOP_SQLITE}{SHOP_LINES}");
+    let files = [config, ("config/runtime.exs", settings.as_str())];
+    let dir = mix_project(&home, "shop", &["ecto_sqlite3", "phoenix"], &files);
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    // The lines for the socket are there already: these are said alone.
+    assert!(out.contains(DATABASE_LINES), "{out}");
+    assert!(out.contains("In config/runtime.exs"), "{out}");
+    assert!(out.contains("every version of the space keeps"), "{out}");
+    assert!(!out.contains("OPENSEAT_SOCKET"), "{out}");
+    let ran = init_elixir(&home, &dir, &["--json"]);
+    let value: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(value["database_lines"], &DATABASE_LINES[1..]);
+    let note = value["database_note"].as_str().unwrap();
+    assert!(note.contains("config/runtime.exs"), "{note}");
+    assert!(value.get("socket_lines").is_none(), "{value}");
+
+    // The older name of the file, and both kinds of lines.
+    let older = format!("{SHOP_RUNTIME}{SHOP_SQLITE}");
+    fs::remove_file(dir.join("config/runtime.exs")).unwrap();
+    fs::write(dir.join("config/releases.exs"), &older).unwrap();
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    assert!(out.contains("In config/releases.exs"), "{out}");
+    let socket = out.find(SHOP_LINES).unwrap_or_else(|| panic!("{out}"));
+    assert!(socket < out.find(DATABASE_LINES).unwrap(), "{out}");
+
+    // Another database, a file that names the directory, and one that does
+    // not read the variable but in a comment.
+    let named = older.replace(
+        "/etc/shop/shop.db",
+        "#{System.get_env(\"OPENSEAT_DATA_DIR\")}",
+    );
+    let comment = format!("{SHOP_RUNTIME}# System.get_env(\"DATABASE_PATH\")\n");
+    for (name, database, text) in [
+        ("postgres", "postgrex", older.as_str()),
+        ("named", "ecto_sqlite3", named.as_str()),
+        ("comment", "ecto_sqlite3", comment.as_str()),
+    ] {
+        let files = [config, ("config/runtime.exs", text)];
+        let dir = mix_project(&home, name, &[database, "phoenix"], &files);
+        let out = init_elixir(&home, &dir, &[]).stdout;
+        assert!(!out.contains("DATABASE_PATH"), "{name}: {out}");
+        assert!(out.contains(SHOP_LINES), "{name}: {out}");
+        let out = init_elixir(&home, &dir, &["--json"]).stdout;
+        assert!(!out.contains("database_lines"), "{name}: {out}");
+    }
+}
+
+const IN_A_MODULE: &str = "A module of the project names `OPENSEAT_SOCKET`. \
+                           If it already listens there, change nothing.";
+
+/// That a module names the variable does not say that it listens there.
+#[test]
+fn init_prints_the_lines_where_only_a_module_names_the_socket() {
+    let home = Home::new();
+    let module =
+        "defmodule Shop.Health do\n  def at, do: System.get_env(\"OPENSEAT_SOCKET\")\nend\n";
+    let files = [
+        ("config/config.exs", SHOP_CONFIG),
+        ("config/runtime.exs", SHOP_RUNTIME),
+        ("lib/shop/health.ex", module),
+    ];
+    let dir = mix_project(&home, "shop", &["phoenix"], &files);
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    let said = out.find(IN_A_MODULE).unwrap_or_else(|| panic!("{out}"));
+    assert!(said < out.find(SHOP_LINES).unwrap(), "{out}");
+    assert!(!out.contains("health"), "{out}");
+
+    // A module of a package says nothing about the project.
+    fs::create_dir_all(dir.join("deps/x/lib")).unwrap();
+    fs::rename(dir.join("lib/shop/health.ex"), dir.join("deps/x/lib/x.ex")).unwrap();
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    assert!(!out.contains(IN_A_MODULE), "{out}");
+    assert!(out.contains(SHOP_LINES), "{out}");
+}
+
+/// Mix reads `config/releases.exs` only while there is no
+/// `config/runtime.exs`: making one would drop the project's settings.
+#[test]
+fn init_names_releases_exs_where_the_release_reads_that() {
+    let home = Home::new();
+    let files = [
+        ("config/config.exs", SHOP_CONFIG),
+        ("config/releases.exs", SHOP_RUNTIME),
+    ];
+    let dir = mix_project(&home, "shop", &["phoenix"], &files);
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    // It reads `PHX_HOST`, so the lines are without the address.
+    assert!(out.contains(SHOP_LINES), "{out}");
+    assert!(out.contains("at the end of config/releases.exs"), "{out}");
+    assert!(!out.contains("runtime.exs"), "{out}");
+
+    let with = format!("{SHOP_RUNTIME}{SHOP_LINES}");
+    fs::write(dir.join("config/releases.exs"), &with).unwrap();
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    assert!(!out.contains("OPENSEAT_SOCKET"), "{out}");
+
+    // With both, Mix reads `runtime.exs` alone.
+    fs::write(dir.join("config/runtime.exs"), SHOP_RUNTIME).unwrap();
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    assert!(out.contains(SHOP_LINES), "{out}");
+    assert!(out.contains("at the end of config/runtime.exs"), "{out}");
+}
+
+#[test]
+fn init_says_when_runtime_exs_is_left_out() {
+    let home = Home::new();
+    let files = [
+        ("config/config.exs", SHOP_CONFIG),
+        ("config/runtime.exs", SHOP_RUNTIME),
+        (".gitignore", "/config/runtime.exs\n"),
+    ];
+    let dir = mix_project(&home, "shop", &["phoenix"], &files);
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    assert!(
+        out.contains("config/runtime.exs is left out by an ignore rule"),
+        "{out}"
+    );
+    assert!(!out.contains("make one"), "{out}");
+    assert!(out.contains(SHOP_LINES), "{out}");
+}
+
+#[test]
+fn init_says_when_releases_exs_is_left_out() {
+    const LEFT_OUT: &str = "config/releases.exs is left out by an ignore rule, and the \
+                            application would start without its settings: remove the rule from \
+                            .gitignore or .openseatignore.";
+    let home = Home::new();
+    let config = ("config/config.exs", SHOP_CONFIG);
+    let releases = ("config/releases.exs", SHOP_RUNTIME);
+    let rule = (".gitignore", "/config/*s.exs\n");
+    let dir = mix_project(&home, "shop", &["phoenix"], &[config, releases, rule]);
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    assert!(out.contains(LEFT_OUT), "{out}");
+    assert!(!out.contains("make one"), "{out}");
+    assert!(!out.contains("runtime.exs"), "{out}");
+    // The file is read for it: it has the address already.
+    assert!(out.contains(SHOP_LINES), "{out}");
+
+    // Mix reads `runtime.exs` alone when it is there, so that one is named.
+    fs::write(dir.join("config/runtime.exs"), SHOP_RUNTIME).unwrap();
+    fs::write(dir.join(".gitignore"), "/config/*e*.exs\n").unwrap();
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    assert!(
+        out.contains("config/runtime.exs is left out by an ignore rule"),
+        "{out}"
+    );
+    assert!(!out.contains("releases.exs"), "{out}");
+}
+
+/// The lines of a Plug project go into its code, and it needs its settings all
+/// the same.
+#[test]
+fn init_says_it_to_a_plug_project_too() {
+    let settings = "import Config\n";
+    for name in ["config/runtime.exs", "config/releases.exs"] {
+        let home = Home::new();
+        let dir = mix_project(&home, "shop", &["bandit"], &[(name, settings)]);
+        let out = init_elixir(&home, &dir, &[]).stdout;
+        assert!(!out.contains("ignore rule"), "{name}: {out}");
+        fs::write(dir.join(".gitignore"), format!("/{name}\n")).unwrap();
+        let out = init_elixir(&home, &dir, &[]).stdout;
+        assert!(
+            out.contains(&format!(
+                "{name} is left out by an ignore rule, and the application would start without \
+                 its settings: remove the rule from .gitignore or .openseatignore.\n"
+            )),
+            "{name}: {out}"
+        );
+        assert!(out.contains("children = [{Bandit, "), "{name}: {out}");
+        assert!(!out.contains("add them at its end"), "{name}: {out}");
+    }
+}
+
+/// Files that are not read: nothing of them is taken, and nothing fails.
+#[test]
+fn init_takes_nothing_from_a_settings_file_it_cannot_read() {
+    let home = Home::new();
+    let outside = home.project("outside");
+    let with = format!("{SHOP_CONFIG}{SHOP_RUNTIME}{SHOP_LINES}");
+    fs::write(outside.join("x.exs"), &with).unwrap();
+    let large = format!("{with}# {}\n", "x".repeat(1024 * 1024));
+    let odd = [with.as_bytes(), b"# \xff\xfe\n"].concat();
+    type Write<'a> = &'a dyn Fn(&Path);
+    let writes: [(&str, Write); 3] = [
+        ("large", &|to| fs::write(to, &large).unwrap()),
+        ("not UTF-8", &|to| fs::write(to, &odd).unwrap()),
+        #[cfg(unix)]
+        ("a link", &|to| {
+            std::os::unix::fs::symlink(outside.join("x.exs"), to).unwrap()
+        }),
+        #[cfg(not(unix))]
+        ("large", &|to| fs::write(to, &large).unwrap()),
+    ];
+    for (case, write) in writes {
+        for name in ["config/config.exs", "config/runtime.exs"] {
+            let dir = home.project("shop");
+            fs::create_dir_all(dir.join("config")).unwrap();
+            fs::write(dir.join("mix.lock"), "%{\n  \"phoenix\": {},\n}\n").unwrap();
+            for (path, text) in [
+                ("config/config.exs", SHOP_CONFIG),
+                ("config/runtime.exs", SHOP_RUNTIME),
+            ] {
+                let path = dir.join(path);
+                let _ = fs::remove_file(&path);
+                if path == dir.join(name) {
+                    write(&path);
+                } else {
+                    fs::write(&path, text).unwrap();
+                }
+            }
+            let out = init_elixir(&home, &dir, &[]).stdout;
+            assert!(out.contains("OPENSEAT_SOCKET"), "{case}, {name}: {out}");
+            let names_shown = name != "config/config.exs";
+            assert_eq!(
+                out.contains("ShopWeb"),
+                names_shown,
+                "{case}, {name}: {out}"
+            );
+        }
+    }
+}
+
+/// Names that are not there, or are not plain names, are never printed.
+#[test]
+fn init_prints_example_names_where_the_project_shows_none() {
+    let long = format!("config :shop, {}.Endpoint, a: 1\n", "A".repeat(100_000));
+    let odd = [
+        None,
+        Some("import Config\n"),
+        // In an umbrella project the names may be in the applications.
+        Some("import_config \"../apps/*/config/config.exs\"\n"),
+        Some("config :\"sh\u{1b}[31mop\", ShopWeb.Endpoint, a: 1\n"),
+        Some("config :sh\u{1b}[31mop, ShopWeb.Endpoint, a: 1\n"),
+        Some("config :shop, Shop\u{1b}]0;x\u{7}Web.Endpoint, a: 1\n"),
+        Some("config :shop, Shöp\u{202E}Web.Endpoint, a: 1\n"),
+        Some("config :shop, @endpoint, a: 1\n"),
+        Some(long.as_str()),
+        // Two of them: which one is served is not known.
+        Some("config :shop, ShopWeb.Endpoint, a: 1\nconfig :shop, AdminWeb.Endpoint, a: 1\n"),
+        Some("config :shop, ShopWeb.Endpoint, a: 1\nconfig :shop, ShopWeb.AdminEndpoint, a: 1\n"),
+    ];
+    for config in odd {
+        let home = Home::new();
+        let mut files = vec![("config/runtime.exs", SHOP_RUNTIME)];
+        files.extend(config.map(|text| ("config/config.exs", text)));
+        let dir = mix_project(&home, "shop", &["phoenix"], &files);
+        let out = init_elixir(&home, &dir, &[]).stdout;
+        let case = config.map(|c| c.chars().take(80).collect::<String>());
+        assert!(
+            out.contains("  config :hello, HelloWeb.Endpoint,\n"),
+            "{case:?}: {out}"
+        );
+        assert!(out.contains("`:hello` and `HelloWeb.Endpoint` are examples"));
+        assert!(out.len() < 2000, "{case:?}: {} bytes", out.len());
+        let strange = |c: char| (c.is_control() && c != '\n') || !c.is_ascii();
+        assert!(!out.contains(strange), "{case:?}: {out:?}");
+        assert!(!out.contains("ShopWeb"), "{case:?}: {out}");
+    }
+}
+
+/// The settings an umbrella project is generated with do not read `PHX_HOST`,
+/// and without it LiveView refuses the visitors' WebSocket.
+#[test]
+fn init_adds_the_address_where_the_project_does_not_read_it() {
+    let home = Home::new();
+    let files = [
+        (
+            "config/config.exs",
+            "import Config\nconfig :shop_web,\n  ShopWeb.Endpoint,\n  a: 1\n",
+        ),
+        ("config/runtime.exs", "import Config\n# PHX_HOST\n"),
+        (
+            "apps/shop_web/mix.exs",
+            "defmodule ShopWeb.MixProject do\nend\n",
+        ),
+    ];
+    let dir = mix_project(&home, "shop", &["phoenix"], &files);
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    let lines = r#"
+if socket = System.get_env("OPENSEAT_SOCKET") do
+  config :shop_web, ShopWeb.Endpoint,
+    http: [ip: {:local, socket}, port: 0],
+    url: [host: System.get_env("PHX_HOST"), port: 443, scheme: "https"],
+    server: true
+end
+"#;
+    assert!(out.contains(lines), "{out}");
+
+    // A project from before `config/runtime.exs`: the file has to be made.
+    fs::remove_file(dir.join("config/runtime.exs")).unwrap();
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    assert!(out.contains(lines), "{out}");
+    assert!(
+        out.contains("There is no config/runtime.exs") && out.contains("`import Config`"),
+        "{out}"
+    );
+}
+
+/// A Plug project has no endpoint: its own code starts the web server.
+#[test]
+fn init_prints_other_lines_for_a_plug_project() {
+    let home = Home::new();
+    let bandit = "{Bandit, [plug: Hello.Router] ++ listen}";
+    let cowboy = "{Plug.Cowboy, scheme: :http, plug: Hello.Router, options: listen}";
+    for (package, child, other) in [("bandit", bandit, cowboy), ("plug_cowboy", cowboy, bandit)] {
+        let files = [("lib/shop.ex", "# OPENSEAT_SOCKET\ndefmodule Shop do\nend\n")];
+        let dir = mix_project(&home, package, &["plug", package], &files);
+        let out = init_elixir(&home, &dir, &[]).stdout;
+        assert!(out.contains(child), "{package}: {out}");
+        assert!(!out.contains(other), "{package}: {out}");
+        assert!(
+            out.contains("[ip: {:local, socket}, port: 0]"),
+            "{package}: {out}"
+        );
+        assert!(!out.contains("Endpoint"), "{package}: {out}");
+
+        // Its code may do that already.
+        let code = "defmodule Shop do\n  def at, do: System.get_env(\"OPENSEAT_SOCKET\")\nend\n";
+        fs::write(dir.join("lib/shop.ex"), code).unwrap();
+        let out = init_elixir(&home, &dir, &[]).stdout;
+        assert!(out.contains(IN_A_MODULE), "{package}: {out}");
+        assert!(out.contains(child), "{package}: {out}");
+        let ran = init_elixir(&home, &dir, &["--json"]);
+        let value: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+        let note = value["socket_note"].as_str().unwrap();
+        for part in [IN_A_MODULE, "starts its web server", "`Hello.Router`"] {
+            assert!(note.contains(part), "{package}: {note}");
+        }
+        // Its settings may read the variable instead.
+        let settings = "import Config\nconfig :shop, socket: System.get_env(\"OPENSEAT_SOCKET\")\n";
+        fs::create_dir_all(dir.join("config")).unwrap();
+        fs::write(dir.join("config/runtime.exs"), settings).unwrap();
+        let out = init_elixir(&home, &dir, &[]).stdout;
+        assert!(!out.contains("socket"), "{package}: {out}");
+    }
+}
+
 /// A server older than the types for Rust finds nothing in a Cargo project,
 /// which has the manifest already.
 #[test]
@@ -1101,6 +1685,90 @@ fn a_program_of_120_mib_is_in_the_bundle_and_the_rest_of_target_is_not() {
             .contains("Left out target/, except target/release/hello"),
         "{ran:#?}"
     );
+}
+
+/// The Hub makes both directories itself, whatever the bundle holds.
+#[test]
+fn an_elixir_upload_leaves_out_deps_and_build() {
+    let home = Home::new();
+    let files = [
+        ("deps/phoenix/mix.exs", "x"),
+        ("_build/prod/lib/x.beam", "x"),
+        ("apps/a/priv/deps/x", "x"),
+        ("apps/a/_build/x", "x"),
+        ("priv/static/assets/app.js", "x"),
+        ("notes.md", "x"),
+        // It cannot bring back what the server leaves out too, but it can
+        // send the finished assets that Phoenix's own rules leave out.
+        (".openseatignore", "*.md\n!deps/\n!/priv/static/assets/\n"),
+        (".gitignore", "/_build/\n/priv/static/assets/\n"),
+        // A crash dump may hold secrets.
+        ("erl_crash.dump", "x"),
+        ("apps/a/erl_crash.dump", "x"),
+        (".elixir_ls/build/x", "x"),
+        ("apps/a/.elixir_ls/x", "x"),
+    ];
+    let dir = mix_project(&home, "shop", &["phoenix"], &files);
+    let write = |content_type: &str| {
+        let text =
+            format!("schema_version = 1\n\n[space]\nname = \"shop\"\ntype = \"{content_type}\"\n");
+        fs::write(dir.join("openseat.toml"), text).unwrap();
+    };
+    write("elixir");
+    let (ran, bytes) = bundle_to(&home, &dir, "one.tar.gz");
+    let ran = ran.expect(0);
+    let elixir = [
+        ".gitignore",
+        ".openseatignore",
+        "apps/a/.elixir_ls/x",
+        "apps/a/_build/x",
+        "apps/a/priv/deps/x",
+        "mix.exs",
+        "mix.lock",
+        "openseat.toml",
+        "priv/static/assets/app.js",
+    ];
+    assert_eq!(archive_names(&bytes), elixir);
+    assert!(
+        ran.stderr
+            .contains("Left out _build/, deps/, .elixir_ls/ and erl_crash.dump: "),
+        "{ran:#?}"
+    );
+
+    // For another type they are directories like others.
+    fs::remove_file(dir.join(".gitignore")).unwrap();
+    write("static");
+    let (ran, bytes) = bundle_to(&home, &dir, "two.tar.gz");
+    let ran = ran.expect(0);
+    let names = archive_names(&bytes);
+    for name in [
+        "deps/phoenix/mix.exs",
+        "_build/prod/lib/x.beam",
+        ".elixir_ls/build/x",
+        "erl_crash.dump",
+    ] {
+        assert!(names.contains(&name.to_owned()), "{names:?}");
+    }
+    assert!(!ran.stderr.contains("Left out _build"), "{ran:#?}");
+}
+
+/// Two umbrella projects may share the packages through a link, which the
+/// server would refuse.
+#[cfg(unix)]
+#[test]
+fn an_elixir_upload_leaves_out_a_link_to_the_packages_too() {
+    let home = Home::new();
+    let toml = "schema_version = 1\n\n[space]\nname = \"shop\"\ntype = \"elixir\"\n";
+    let dir = mix_project(&home, "shop", &["phoenix"], &[("openseat.toml", toml)]);
+    let shared = home.project("shared");
+    std::os::unix::fs::symlink(&shared, dir.join("deps")).unwrap();
+    let (ran, bytes) = bundle_to(&home, &dir, "one.tar.gz");
+    let ran = ran.expect(0);
+    assert_eq!(
+        archive_names(&bytes),
+        ["mix.exs", "mix.lock", "openseat.toml"]
+    );
+    assert!(ran.stderr.contains("Left out deps/: "), "{ran:#?}");
 }
 
 #[test]
@@ -1582,12 +2250,16 @@ fn a_deployment_in_progress_is_refused_unless_wait_is_given() {
     assert!(ran.stderr.contains("deploy.cancelled"), "{ran:#?}");
 }
 
+/// What `openseat deploy` says when Ctrl-C ends it. The first connection to
+/// the log gives these frames and ends; the next one stays open and silent.
 #[cfg(unix)]
-#[test]
-fn interrupting_deploy_leaves_the_deployment_running_and_says_how_to_follow() {
+fn interrupted(first: Vec<SseFrame>) -> String {
     use std::io::Read;
     use std::process::Stdio;
-    let mock = deploy_mock(true, succeeded(), |_, _| Reply::Hang);
+    let mock = deploy_mock(true, succeeded(), move |n, _| match n {
+        0 => Reply::Sse(first.clone()),
+        _ => Reply::Hang,
+    });
     let home = Home::new();
     let dir = fastapi_project(&home);
     let mut child = home
@@ -1601,7 +2273,8 @@ fn interrupting_deploy_leaves_the_deployment_running_and_says_how_to_follow() {
         .unwrap();
     // Wait until it follows the log.
     let started = std::time::Instant::now();
-    while !mock.requests().iter().any(|r| r.path.ends_with("/log")) {
+    let logs = |r: &&Recorded| r.path.ends_with("/log");
+    while mock.requests().iter().filter(logs).count() < 2 {
         assert!(
             started.elapsed().as_secs() < 30,
             "the log was never followed"
@@ -1623,10 +2296,424 @@ fn interrupting_deploy_leaves_the_deployment_running_and_says_how_to_follow() {
         .read_to_string(&mut stderr)
         .unwrap();
     assert_eq!(status.code(), Some(130), "{stderr}");
-    assert!(stderr.contains("continues on the server"), "{stderr}");
-    assert!(stderr.contains("openseat deploy --follow"), "{stderr}");
     // Nothing asked the server to cancel.
     assert!(mock.requests().iter().all(|r| !r.path.ends_with("/cancel")));
+    stderr
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupting_deploy_leaves_the_deployment_running_and_says_how_to_follow() {
+    let events = vec![phase(Phase::Migrate, PhaseStatus::Started)];
+    let stderr = interrupted(frames(&events, false));
+    assert!(stderr.contains("continues on the server"), "{stderr}");
+    assert!(stderr.contains("openseat deploy --follow"), "{stderr}");
+    assert!(
+        stderr.contains("It can be cancelled in the dashboard, on the deployment's own screen."),
+        "{stderr}"
+    );
+    // It is migrating: what a cancel would leave behind is said.
+    assert!(
+        stderr.contains(
+            "It is migrating the database: after a cancel, a part of the changes may already be \
+             in the database, and the Hub does not undo them."
+        ),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupting_a_migration_warns_after_a_status_it_does_not_know() {
+    let status = |name: &str, status: &str| {
+        SseFrame::json(
+            "phase",
+            &serde_json::json!({ "name": name, "status": status }),
+        )
+    };
+    const WARNING: &str = "It is migrating the database";
+    for (then, warns) in [
+        (status("migrate", "paused"), true),
+        (status("migrate", "succeeded"), false),
+        (status("start", "started"), false),
+    ] {
+        let stderr = interrupted(vec![status("migrate", "started"), then]);
+        assert_eq!(stderr.contains(WARNING), warns, "{stderr}");
+    }
+}
+
+/// EL5: the migration is a phase with its log lines, and a failure shows the
+/// Hub's text whole.
+#[test]
+fn deploy_shows_the_migration_step() {
+    let message = "the migration did not succeed: the run ended with the exit code 1. The previous \
+                   version is still active. A part of the changes may already be in the database, \
+                   and the Hub does not undo them. Correct the migration and deploy again.";
+    let end = ResultEvent {
+        state: DeploymentState::Failed,
+        error: Some(
+            ErrorBody::from(Error::new(ErrorCode::DeployMigrationFailed, message))
+                .phase(Phase::Migrate),
+        ),
+    };
+    let events = vec![
+        phase(Phase::Restore, PhaseStatus::Succeeded),
+        phase(Phase::Migrate, PhaseStatus::Started),
+        line("== Running 20261231 Hello.Repo.Migrations.AddNotes.change/0 forward"),
+        line("** (Postgrex.Error) relation \"notes\" already exists"),
+        phase(Phase::Migrate, PhaseStatus::Failed),
+        DeploymentLogEvent::Result(end.clone()),
+    ];
+    let mock = deploy_mock(true, end, move |_, _| Reply::Sse(frames(&events, false)));
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    let ran = run(home.signed_in(&mock).arg("deploy").current_dir(&dir), "").expect(1);
+    let mut from = 0;
+    for part in [
+        "restore   done",
+        "migrate   ...     (migrating the database)\n",
+        "  | == Running 20261231",
+        "  | ** (Postgrex.Error) relation \"notes\" already exists\n",
+        "migrate   failed",
+    ] {
+        let at = ran.stdout[from..].find(part);
+        from += at.unwrap_or_else(|| panic!("no `{part}` in its place: {ran:#?}")) + part.len();
+    }
+    for part in [
+        &format!("error: deploy.migration_failed: {message}\n")[..],
+        "  phase: migrate\n",
+        "  fault: bundle",
+        "    | ** (Postgrex.Error)",
+    ] {
+        assert!(ran.stderr.contains(part), "{part}: {ran:#?}");
+    }
+}
+
+/// A Hub that answers with words this program does not know. `end` is its
+/// `result` event and the end of its record.
+fn newer_hub(end: serde_json::Value) -> Mock {
+    let id = DeploymentId::new();
+    let bundle_id = BundleId::new();
+    let record = move |state: &str, over: Option<&serde_json::Value>| {
+        serde_json::json!({
+            "id": id, "space": "demo", "bundle_id": bundle_id, "state": state,
+            "phase": "rehearse", "version": over.and_then(|e| e["version"].as_u64()),
+            "trigger": "moonlight", "error": over.map(|e| &e["error"]), "user": "alice",
+            "created_at": ts(), "finished_at": over.map(|_| ts()), "of_later": { "a": 1 },
+        })
+    };
+    Mock::start(move |r| {
+        if r.is("GET", "/api/v1/spaces/demo") {
+            return json(200, &space(1, Some(4)));
+        }
+        if r.is("POST", "/api/v1/spaces/demo/bundles") {
+            let content_hash = "ab".repeat(32);
+            return json(
+                201,
+                &Bundle {
+                    id: bundle_id,
+                    content_hash,
+                    existing: false,
+                },
+            );
+        }
+        if r.is("POST", "/api/v1/spaces/demo/deployments") {
+            return json(202, &record("rehearsing", None));
+        }
+        if r.is("GET", &format!("/api/v1/deployments/{id}/log")) {
+            let frame = |name: &str, data: serde_json::Value| SseFrame::json(name, &data);
+            return Some(Reply::Sse(vec![
+                frame(
+                    "phase",
+                    serde_json::json!({ "name": "rehearse", "status": "started" }),
+                ),
+                frame(
+                    "line",
+                    serde_json::json!({ "stream": "telemetry", "text": "all is well" }),
+                ),
+                frame(
+                    "phase",
+                    serde_json::json!({ "name": "rehearse", "status": "postponed" }),
+                ),
+                frame("confetti", serde_json::json!({ "colour": 7 })),
+                frame("result", end.clone()),
+            ]));
+        }
+        r.is("GET", &format!("/api/v1/deployments/{id}"))
+            .then(|| json(200, &record(end["state"].as_str().unwrap(), Some(&end))))
+            .flatten()
+    })
+}
+
+#[test]
+fn an_older_client_reads_a_state_it_does_not_know() {
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    let deploy = |mock: &Mock, args: &[&str]| {
+        let mut command = home.signed_in(mock);
+        run(command.arg("deploy").args(args).current_dir(&dir), "")
+    };
+
+    // Unknown on the way: it goes on, and shows the result.
+    let good = serde_json::json!({ "state": "succeeded", "version": 5, "error": null });
+    let mock = newer_hub(good);
+    let ran = deploy(&mock, &[]).expect(0);
+    for part in [
+        "rehearse  ...\n",
+        "  | all is well\n",
+        "rehearse  postponed\n",
+        "Deployed `demo`, version 5.\n",
+        URL,
+    ] {
+        assert!(ran.stdout.contains(part), "{part}: {ran:#?}");
+    }
+    // `--json` and `--detach` keep every word of the Hub.
+    let ran = deploy(&mock, &["--json"]).expect(0);
+    let shown: serde_json::Value = ran.parse();
+    assert_eq!(shown["phase"], "rehearse", "{ran:#?}");
+    // But a trigger is `unknown`, as in every list.
+    assert_eq!(shown["trigger"], "unknown", "{ran:#?}");
+    assert_eq!(shown["of_later"]["a"], 1, "{ran:#?}");
+    let ran = deploy(&mock, &["--json", "--detach"]).expect(0);
+    assert_eq!(ran.parse::<serde_json::Value>()["state"], "rehearsing");
+
+    // An end of a later release, without a reason: its name is said.
+    let mock = newer_hub(serde_json::json!({ "state": "postponed", "error": null }));
+    let ran = deploy(&mock, &[]).expect(1);
+    assert!(
+        ran.stderr.contains(
+            "the deployment ended in the state `postponed`, which this `openseat` does not know"
+        ),
+        "{ran:#?}"
+    );
+
+    // A failure whose code and phase are of a later release: nothing is lost.
+    let mock = newer_hub(serde_json::json!({ "state": "failed", "error": {
+        "code": "rehearse.stage_fright", "message": "The cast ran away.\nCall them back.",
+        "fault": "audience", "phase": "rehearse", "log_tail": ["exit, pursued by a bear"],
+        "request_id": "r-1",
+    } }));
+    let ran = deploy(&mock, &[]).expect(1);
+    for part in [
+        "error: rehearse.stage_fright: The cast ran away.\n    Call them back.\n",
+        "  phase: rehearse\n",
+        "  code:  rehearse.stage_fright\n",
+        "  fault: audience\n",
+        "    | exit, pursued by a bear\n",
+        "  request id: r-1\n",
+        "keeps serving",
+    ] {
+        assert!(ran.stderr.contains(part), "{part}: {ran:#?}");
+    }
+    let ran = deploy(&mock, &["--json"]).expect(1);
+    let last = ran.stderr.lines().last().unwrap();
+    let error: serde_json::Value = serde_json::from_str(last).unwrap();
+    assert_eq!(error["error"]["phase"], "rehearse", "{ran:#?}");
+}
+
+#[test]
+fn a_cancelled_deployment_is_not_called_failed() {
+    let message = "the deployment was cancelled during its migration. The previous version is \
+                   still active. A part of the changes may already be in the database, and the \
+                   Hub does not undo them. The next deployment runs the migration again.";
+    let end = ResultEvent {
+        state: DeploymentState::Cancelled,
+        error: Some(
+            ErrorBody::from(Error::new(ErrorCode::DeployCancelled, message)).phase(Phase::Migrate),
+        ),
+    };
+    let result = end.clone();
+    let mock = deploy_mock(true, end, move |_, _| {
+        Reply::Sse(frames(&[DeploymentLogEvent::Result(result.clone())], false))
+    });
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    let mut command = home.signed_in(&mock);
+    let ran = run(command.args(["deploy", "--wait"]).current_dir(&dir), "").expect(1);
+    assert!(ran.stderr.contains(message), "{ran:#?}");
+    assert!(
+        ran.stderr
+            .contains("The deployment was cancelled. The version that was active"),
+        "{ran:#?}"
+    );
+    assert!(!ran.stderr.contains("failed"), "{ran:#?}");
+}
+
+/// A run as the API gives it, with these words.
+fn worded_run(id: RunId, trigger: &str, state: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id, "space": "demo", "version": 3, "trigger": trigger, "retry_of": null,
+        "attempt": 1, "requested_by": "alice", "state": state, "exit_code": null,
+        "reason": "run.eclipsed", "output_id": null, "created_at": ts(), "started_at": ts(),
+        "finished_at": ts(), "params": null, "variant": null, "of_later": true,
+    })
+}
+
+#[test]
+fn a_migration_among_the_runs_is_named_and_unknown_words_are_shown() {
+    let (migration, later) = (RunId::new(), RunId::new());
+    let mock = Mock::start(move |r| {
+        let mine = worded_run(migration, "migrate", "running");
+        let new = worded_run(later, "moonlight", "eclipsed");
+        if r.is("GET", "/api/v1/spaces/demo/runs") {
+            return json(
+                200,
+                &serde_json::json!({ "items": [mine, new], "next": null }),
+            );
+        }
+        if r.is("POST", &format!("/api/v1/runs/{migration}/cancel")) {
+            return json(202, &mine);
+        }
+        if r.is("GET", &format!("/api/v1/runs/{later}/log")) {
+            let data = serde_json::json!({ "state": "eclipsed", "reason": "run.eclipsed", "exit_code": null });
+            return Some(Reply::Sse(vec![SseFrame::json("result", &data)]));
+        }
+        for run in [&mine, &new] {
+            if r.is(
+                "GET",
+                &format!("/api/v1/runs/{}", run["id"].as_str().unwrap()),
+            ) {
+                return json(200, run);
+            }
+        }
+        None
+    });
+    let home = Home::new();
+    let runs = |args: &[&str]| run(home.signed_in(&mock).arg("runs").args(args), "");
+    let ran = runs(&["demo"]).expect(0);
+    let rows: Vec<_> = ran.stdout.lines().skip(1).collect();
+    assert!(rows[0].contains("  database migration  "), "{ran:#?}");
+    assert!(rows[1].contains("  eclipsed  "), "{ran:#?}");
+    assert!(rows[1].contains("  unknown  "), "{ran:#?}");
+    assert!(rows[1].contains("  run.eclipsed  "), "{ran:#?}");
+    let page: serde_json::Value = runs(&["demo", "--json"]).expect(0).parse();
+    assert_eq!(page["items"][0]["trigger"], "migrate");
+    assert_eq!(page["items"][1]["trigger"], "unknown");
+    assert_eq!(page["items"][1]["of_later"], true);
+
+    let ran = runs(&["show", &migration.to_string()]).expect(0);
+    assert!(
+        ran.stdout.contains("trigger:   database migration\n"),
+        "{ran:#?}"
+    );
+    let ran = runs(&["show", &later.to_string()]).expect(0);
+    assert!(ran.stdout.contains("trigger:   unknown\n"), "{ran:#?}");
+    assert!(ran.stdout.contains("state:     eclipsed\n"), "{ran:#?}");
+
+    let ran = runs(&["log", &later.to_string(), "--follow"]).expect(1);
+    assert!(
+        ran.stderr.contains("ended as `eclipsed` (run.eclipsed)"),
+        "{ran:#?}"
+    );
+
+    // To end the migration is to end its deployment.
+    let ran = runs(&["cancel", &migration.to_string()]).expect(0);
+    assert!(
+        ran.stdout.contains(
+            "It is the migration of a deployment, which does not go on without it. A part of the \
+             changes may already be in the database, and the Hub does not undo them.\n"
+        ),
+        "{ran:#?}"
+    );
+}
+
+/// A time is read as one, so nothing else that the Hub sends in its place
+/// reaches the terminal.
+#[test]
+fn a_time_of_a_run_that_is_none_is_not_printed() {
+    let id = RunId::new();
+    for field in ["created_at", "started_at", "finished_at", "scheduled_for"] {
+        let mut sent = worded_run(id, "api", "succeeded");
+        sent[field] = "\u{1b}[2J\u{1b}[31m".into();
+        let mock = Mock::start(move |r| {
+            r.is("GET", &format!("/api/v1/runs/{id}"))
+                .then(|| json(200, &sent))
+                .flatten()
+        });
+        let home = Home::new();
+        let id = id.to_string();
+        let ran = run(home.signed_in(&mock).args(["runs", "show", &id]), "");
+        assert_ne!(ran.code, 0, "{field}: {ran:#?}");
+        let all = format!("{}{}", ran.stdout, ran.stderr);
+        assert!(!all.contains('\u{1b}'), "{field}: {ran:#?}");
+    }
+}
+
+/// The error of a deployment that is no object of ours is still said.
+#[test]
+fn an_error_of_a_deployment_that_is_no_object_is_shown() {
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    for (error, says) in [
+        (
+            serde_json::json!("The cast\u{1b}[31m ran away."),
+            "ran away.",
+        ),
+        (serde_json::json!(["gone", 7]), "[\"gone\",7]"),
+        (serde_json::json!(7), "7"),
+    ] {
+        let mock = newer_hub(serde_json::json!({ "state": "failed", "error": error }));
+        let ran = run(home.signed_in(&mock).arg("deploy").current_dir(&dir), "").expect(1);
+        assert!(ran.stderr.contains("error: unknown: "), "{ran:#?}");
+        assert!(ran.stderr.contains(says), "{ran:#?}");
+        assert!(ran.stderr.contains("  phase: rehearse"), "{ran:#?}");
+        assert!(!ran.stderr.contains('\u{1b}'), "{ran:#?}");
+        assert!(!ran.stderr.contains("panicked"), "{ran:#?}");
+    }
+}
+
+#[test]
+fn the_list_of_secrets_ends_with_what_the_hub_provides() {
+    let page = |items: Vec<&str>, next: Option<&str>, provided: Vec<String>| SecretList {
+        items: items
+            .into_iter()
+            .map(|name| SecretSummary {
+                name: name.into(),
+                updated_at: ts(),
+            })
+            .collect(),
+        next: next.map(Into::into),
+        provided_by_hub: provided,
+    };
+    for (provided, last) in [
+        (
+            vec!["SECRET_KEY_BASE".to_owned()],
+            Some("`SECRET_KEY_BASE` is provided by the Hub"),
+        ),
+        (Vec::new(), None),
+    ] {
+        let said = provided.clone();
+        let mock = Mock::start(move |r| {
+            if !r.is("GET", "/api/v1/spaces/demo/secrets") {
+                return None;
+            }
+            if r.query.contains("after=more") {
+                return json(200, &page(vec!["TOKEN"], None, provided.clone()));
+            }
+            json(200, &page(vec!["API_KEY"], Some("more"), provided.clone()))
+        });
+        let home = Home::new();
+        let list = |more: &[&str]| {
+            let mut command = home.signed_in(&mock);
+            run(
+                command.args(["secrets", "list", "-s", "demo"]).args(more),
+                "",
+            )
+            .expect(0)
+        };
+        let ran = list(&[]);
+        assert!(
+            ran.stdout.contains("API_KEY") && ran.stdout.contains("TOKEN"),
+            "{ran:#?}"
+        );
+        match last {
+            Some(last) => assert_eq!(ran.stdout.lines().last(), Some(last), "{ran:#?}"),
+            None => assert!(!ran.stdout.contains("provided"), "{ran:#?}"),
+        }
+        let listed: SecretList = list(&["--json"]).parse();
+        assert_eq!(listed.items.len(), 2);
+        assert_eq!(listed.provided_by_hub, said);
+    }
 }
 
 // ---- operating a space ----
@@ -6639,6 +7726,27 @@ fn versions_and_status_say_where_the_program_came_from() {
         (
             Some(built(None)),
             Some("built, Rust of a version that is not known"),
+        ),
+        (
+            Some(Program::Elixir {
+                elixir: Some("1.18.4".into()),
+                otp: Some("27.3.4".into()),
+            }),
+            Some("built, Elixir 1.18.4, Erlang/OTP 27.3.4"),
+        ),
+        (
+            Some(Program::Elixir {
+                elixir: Some("1.18.4".into()),
+                otp: None,
+            }),
+            Some("built, Elixir 1.18.4"),
+        ),
+        (
+            Some(Program::Elixir {
+                elixir: None,
+                otp: None,
+            }),
+            Some("built, Elixir of a version that is not known"),
         ),
         (
             Some(Program::Unknown),

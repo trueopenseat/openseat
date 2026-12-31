@@ -6,11 +6,12 @@ fits a project. `plan` returns how a bundle is restored, launched and
 checked. A definition reads only the bundle and the type settings, and
 changes nothing.
 
-This release loads thirteen built-in types. Six are services, which keep
+This release loads fourteen built-in types. Seven are services, which keep
 instances running:
 
 | Type | Version of the definition | Slot unit | Default `slots_per_instance` |
 | --- | --- | --- | --- |
+| `elixir` | 1.0.0 | session | 100 |
 | `fastapi` | 1.0.0 | request | 50 |
 | `plumber` | 0.1.0 | request | 1 |
 | `shiny-python` | 1.0.0 | session | 20 |
@@ -89,6 +90,7 @@ What was tried:
 | `streamlit` | Works without being told the prefix: the page finds its scripts and `_stcore/stream` relative to its own address. Tested in Chromium with the fixture's one page, in same-origin mode and in `host` mode over TLS; `server.baseUrlPath` is not set. |
 | `shiny-r` | Works without being told the prefix: the page uses relative addresses. Tested in `host` mode with requests as a browser sends them, WebSocket included; not in a browser. |
 | `plumber` | Works: the router is asked without the prefix. Tested in `host` mode with plain requests. Plumber's documentation pages are not served. |
+| `elixir` | A Phoenix project works after four small changes, which are [below](#elixir) under "Under a path". Without them it loads none of its files. Tested in Chromium in same-origin mode over TLS, with LiveView over a WebSocket and by long polling; not tried in `host` mode. |
 | `quarto`, `rmarkdown` | The rendered files refer to each other with relative addresses. Tested in `host` mode with a Quarto document: every file the page names loads under the prefix. |
 
 Detection is used by `openseat init` only. A deployment always uses the type
@@ -358,6 +360,257 @@ A Rust web program, built by Cargo from `Cargo.lock`.
     runs.
 *   **Slots:** one slot is one request in progress, 100 for each instance.
     WebSocket connections are allowed.
+
+## `elixir`
+
+A web application made with Phoenix, Phoenix LiveView or Plug, built by Mix
+from `mix.lock` into a release. It is built on a `systemd` or `process`
+backend; on another one a deployment ends with `plan.tool_unavailable`.
+[phoenix.md](./phoenix.md) leads from a new Phoenix project to its open page;
+this section is the reference.
+
+*   **Detects:** `mix.exs` and `mix.lock` at the top of the bundle, where
+    `mix.lock` has an entry `phoenix`, `bandit` or `plug_cowboy`. The
+    `mix.exs` of an umbrella project is at the top too. A Rust project with
+    an Elixir project in a directory of its own stays `rust`. Where the top
+    has both an Elixir and a Rust web project, both types fit and
+    `openseat init` asks.
+*   **Needs:** `mix.exs` and `mix.lock` at the top of the bundle. Without
+    them: `plan.lockfile_missing`.
+*   **Runs:** `{env}/bin/openseat-release start`, which starts the release
+    whatever its name is. The application listens on the Unix socket named
+    by the variable `OPENSEAT_SOCKET`; see below.
+*   **Settings in `[runtime]`:** `elixir`, `release`, `assets`, `migrate`
+    and `health`, in the table below. A value that cannot be right is
+    refused with `plan.invalid_project_file`.
+*   **Readiness:** `GET /` every 500 milliseconds until the answer is 200,
+    204, 301, 302, 303, 307, 308, 401, 403 or 404. With `health`, that path
+    must answer 200, and is checked every 10 seconds while the instance
+    runs. The request is for the host `localhost`, which the settings Phoenix
+    generates leave out of the redirect to HTTPS. Leave `health` unset in a
+    project that redirects `localhost` too.
+*   **Slots:** one slot is one visitor's session, 100 for each instance.
+    WebSocket connections are allowed.
+*   **Instances:** one, unless `[capacity] max_instances` says more.
+    Instances are not connected to each other. An application that uses
+    PubSub or Presence and needs more than one shares them through its
+    database or Redis.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `elixir` | unset | The Elixir version. Without it, the version for `elixir` in `.tool-versions`, else the newest one listed. |
+| `release` | unset | The release to build, for a project that defines more than one: a lower-case letter, then up to 63 lower-case letters, digits or `_`. |
+| `assets` | `"assets.deploy"` | The Mix task that builds the assets, used when the project names it. `""` builds none. |
+| `migrate` | unset | A function that changes the database, such as `"Hello.Release.migrate"`. Each deployment runs it once, before the first instance of the new version starts. See below. |
+| `health` | unset | A path that answers 200 when the application is well. |
+
+**Assets.** The Hub looks for the task in the `mix.exs` at the top and in
+those of `apps/*/`. It reads them as text: the task counts as named where its
+name stands in quotes, as in `"assets.deploy": [...]`, or, for a name without
+a dot, as a key such as `build: [...]`. A comment that holds the name in
+quotes counts too; set `assets = ""` if the build then fails for a task that
+does not exist. If no `mix.exs` names `assets.deploy`, no assets are built. A
+task that you set yourself and no `mix.exs` names is refused with
+`plan.invalid_project_file`.
+
+**The socket.** A Phoenix project adds these lines at the end of
+`config/runtime.exs`, with its own names:
+
+```elixir
+if socket = System.get_env("OPENSEAT_SOCKET") do
+  config :hello, HelloWeb.Endpoint,
+    http: [ip: {:local, socket}, port: 0],
+    server: true
+end
+```
+
+Without them the application starts on a port that nobody can reach, and the
+instance does not become ready. The files that Phoenix generates for an
+umbrella project do not read `PHX_HOST`. Such a project also adds
+`url: [host: System.get_env("PHX_HOST"), port: 443, scheme: "https"]`:
+without it LiveView refuses the visitors' WebSocket. A space with more than
+one address lists them in `check_origin`.
+
+A project without Phoenix has no endpoint: its own code starts the web server,
+usually in `start/2` of its application. With Bandit:
+
+```elixir
+listen =
+  case System.get_env("OPENSEAT_SOCKET") do
+    nil -> [port: 4000]
+    socket -> [ip: {:local, socket}, port: 0]
+  end
+
+children = [{Bandit, [plug: Hello.Router] ++ listen}]
+```
+
+With Plug.Cowboy the last line is
+`children = [{Plug.Cowboy, scheme: :http, plug: Hello.Router, options: listen}]`.
+
+An older project may have `config/releases.exs` and no `config/runtime.exs`.
+Add the lines at the end of that file, and do not make a `config/runtime.exs`
+beside it: Mix then reads only the new file, and the release loses its
+settings.
+
+`openseat init` prints the lines a project needs, and does not change the
+project's files. When an instance is not ready in time, the message of the
+failed deployment shows the lines for Phoenix again.
+
+**What is sent and what is built.** `openseat deploy` leaves out `deps/`,
+`_build/` and `.elixir_ls/` at the top, and `erl_crash.dump` in any directory,
+because a crash dump may hold secrets. A deployment from Git takes what is in
+the repository: `deps/` and `_build/` count towards the limits of a bundle and
+the build does not copy them, but it copies the other two, so do not commit
+them. All else that no ignore rule names is sent and copied, so name what only
+your machine needs, such as `node_modules/`, in `.gitignore` or
+`.openseatignore`. A link in the bundle is refused. Phoenix's `.gitignore` names
+`priv/static/assets/`, because the build makes the assets. A project that sets
+`assets = ""` and brings finished ones adds `!/priv/static/assets/` and
+`!/priv/static/cache_manifest.json` to `.openseatignore`.
+
+**A database in a file.** What `mix phx.new --database sqlite3` generates
+stops at start when `DATABASE_PATH` is not set. Give it a file in the space's
+data directory, which every version of the space keeps, in
+`config/runtime.exs`:
+
+```elixir
+database_path =
+  System.get_env("DATABASE_PATH") ||
+    Path.join(System.fetch_env!("OPENSEAT_DATA_DIR"), "app.db")
+```
+
+`openseat init` prints these lines for such a project.
+
+The project changes its tables by itself: its `application.ex` runs the
+migrations whenever a release starts. If you set `migrate`, take the child
+`{Ecto.Migrator, …}` and the function `skip_migrations?` out of that file, as
+[the guide](./phoenix.md#migrations) shows, or both run them. At its very first start the log may hold
+an `[error]` line or two of `Exqlite.Connection` that end with
+`database is locked`: the application's own connections met on the new file, and
+those that failed connect again.
+
+**HTTPS.** What Phoenix generates in `config/prod.exs` (`force_ssl`) sends a
+visitor of plain HTTP to `https`. The Hub tells the application how the visitor
+came. Behind a proxy that ends TLS, the proxy must send
+`X-Forwarded-Proto: https` and be listed in the Hub's
+[`server.trusted_proxies`](./configuration.md#server); else the browser is sent
+from `https` to `https` without end. On a Hub that serves plain HTTP only, take
+`force_ssl` out.
+
+**Under a path.** In `host` and `same-origin` mode the space is at a path of a
+host, and what Phoenix generates knows only a host of its own: without its
+files, its page is bare and LiveView does not connect. Four changes make it work
+in every mode, with the names of your project for `HelloWeb`. In
+`config/runtime.exs`, add `path:` to the endpoint's `url:`. It gives the prefix
+to everything written as `~p"/..."`, the files under `priv/static` included:
+
+```elixir
+url: [host: host, port: 443, scheme: "https", path: System.get_env("OPENSEAT_BASE_PATH", "/")],
+```
+
+In `lib/hello_web/components/layouts/root.html.heex`, below the line of
+`csrf-token`, tell the page where LiveView is:
+
+```heex
+<meta name="live-path" content={HelloWeb.Endpoint.path("/live")} />
+```
+
+In `assets/js/app.js`, connect there instead of to `"/live"`:
+
+```javascript
+const livePath = document.querySelector("meta[name='live-path']").getAttribute("content")
+const liveSocket = new LiveSocket(livePath, Socket, {
+```
+
+In `lib/hello_web/components/layouts.ex`, and wherever else a link is written as
+a plain `href="/"`, use `~p`:
+
+```heex
+<a href={~p"/"} class="flex-1 flex w-fit items-center gap-2">
+```
+
+The Hub puts the prefix in front of the path of the application's cookies.
+LiveView's check of the origin needs nothing: it compares the host, which is
+`PHX_HOST`. Give visitors the space's
+[primary address](./addresses.md#the-primary-address): the page names that one
+also for a visitor who came by an alias, and LiveView does not connect there.
+
+**Variables.** Besides the [common ones](./project-file.md#launch), an
+instance gets:
+
+| Variable | Value | Can the space set another? |
+| --- | --- | --- |
+| `PHX_HOST` | The host of `OPENSEAT_URL` | yes |
+| `PHX_SERVER` | `true` | yes |
+| `LANG` | `C.UTF-8` | yes |
+| `SECRET_KEY_BASE` | 64 random characters that the Hub makes for the space; see below | yes |
+| `RELEASE_TMP` | A private directory that goes with the instance | no |
+| `RELEASE_DISTRIBUTION` | `none`: the instance opens no port for other Erlang nodes | no |
+| `ERL_CRASH_DUMP_BYTES` | `0`: no crash dump, which would hold the secrets | no |
+
+A value for one of the last three in `[launch] env` or in a secret has no
+effect. A release may write its settings to `RELEASE_TMP` before it starts,
+secrets included. On the `systemd` backend the directory is in the `/tmp` of
+the instance's own unit, on `process` in the instance's runtime directory. A
+run, such as the migration, has a directory of its own.
+
+**The migration.** With `migrate`, each deployment runs
+`{env}/bin/openseat-release eval` with that function once, after the build and
+before the first instance of the new version starts. The function is written as
+`Module.function`, in at most 200 characters. It has the variables, the
+secrets, the volumes and the memory of an instance, but no `OPENSEAT_SOCKET`.
+Its output is in the deployment's log.
+
+The version before answers its visitors meanwhile, so it must be able to work
+with the changed database. If the function fails, or takes longer than the
+operator allows, the deployment fails and the version before stays active:
+see [`deploy.migration_failed`](./troubleshooting.md#deploymigration_failed).
+A part of the changes may then be in the database, and the next deployment
+runs the function again. The migrations of Ecto go on where they stopped.
+
+The Hub makes no copy of the database before the migration. Make your own copy
+before a change that removes or rewrites data. Change the database in two
+deployments: the first one adds what the new version needs, and a later one
+removes what no version uses any more. Then the version before works during
+the migration, and after a rollback.
+
+Two migrations of one space never run at the same time. A migration that has
+to wait, for an earlier one or for a free place for a run, says so in the
+deployment's log. If it waits too long, the deployment fails and nothing was
+run. If the deployment is cancelled, or its Hub stops, the migration is
+stopped too.
+
+When the Hub stops during the deployment of a commit that the space
+[follows](./deploy-from-git.md), it deploys that commit again without a request, and
+the migration runs again. Ecto keeps a list of the migrations that ran, so it
+runs only the others. A function of your own must be able to run twice. After
+a migration that failed, took too long or was lost, the commit is not tried
+again.
+
+A rollback, a restart, a rebuild and a change of settings or secrets do not
+run it. A rollback does not undo what it changed.
+
+**`SECRET_KEY_BASE`.** Phoenix signs its sessions with it. The Hub makes the
+value when the space first needs it and keeps it sealed, as it keeps secrets.
+It stays the same across versions, rollbacks and restarts, on every node, and
+when the space moves, so visitors stay signed in. Every instance gets it, and
+so does every run in an Elixir environment. The Hub never shows it, and it is
+not one of the space's secrets: it cannot be deleted, and an owner's approval
+stands when it is made. The answer of `GET /api/v1/spaces/{name}/secrets` has
+the name under `provided_by_hub` while it is in use.
+
+To use a value of your own, set a secret of that name with at least 64
+characters, such as the output of `mix phx.gen.secret`:
+`openseat secrets set SECRET_KEY_BASE`. A plain variable of that name in
+`[launch] env` works too, but everyone who may read the settings can read it.
+Visitors then sign in again. When the secret and the variable are removed, the
+Hub's value is used again, the same one as before; so after the Hub's value was
+exposed, keep the secret.
+
+**Programs without cookies.** A session is recognised by its cookie. A
+program that calls the application and does not keep the cookie takes a new
+slot with each request, until `[session] session_idle_timeout`. For an API
+called this way, set more `slots_per_instance` or a shorter timeout.
 
 ## Job types
 

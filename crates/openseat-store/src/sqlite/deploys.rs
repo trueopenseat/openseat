@@ -182,6 +182,15 @@ fn serves_uploaded_from(row: &SqliteRow) -> StoreResult<Option<ServesUploaded>> 
     }))
 }
 
+/// What [`DeploymentRepo::migration_succeeded`] reads.
+const MIGRATION_SUCCEEDED: &str =
+    "SELECT EXISTS (SELECT 1 FROM spaces WHERE active_version_id = ?1)
+    OR EXISTS (SELECT 1 FROM deployments WHERE version_id = ?1 AND state = 'succeeded')
+    OR EXISTS (SELECT 1 FROM runs
+               WHERE space_id = (SELECT space_id FROM versions WHERE id = ?1)
+                 AND version_id = ?1 AND trigger = 'migrate' AND state = 'succeeded')
+    AS migrated";
+
 impl SqliteStore {
     /// The names of the spaces of the database at `path` whose active
     /// version is a program that its publisher uploaded and a Hub checked, by
@@ -905,6 +914,15 @@ impl DeploymentRepo for SqliteStore {
             deployment_from,
         )
         .await
+    }
+
+    async fn migration_succeeded(&self, version: VersionId) -> StoreResult<bool> {
+        let found: i64 = sqlx::query_scalar(MIGRATION_SUCCEEDED)
+            .bind(version.to_string())
+            .fetch_one(&self.readers)
+            .await
+            .map_err(map_error)?;
+        Ok(found != 0)
     }
 
     async fn list_versions(&self, space: SpaceId) -> StoreResult<Vec<Version>> {

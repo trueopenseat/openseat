@@ -4,7 +4,7 @@
 //! can fetch from, and every host it needs must be allowed. A build never
 //! changes the lockfile.
 
-use super::lock_hosts::MAX_LOCKFILE_BYTES;
+use super::lock_hosts::{self, MAX_LOCKFILE_BYTES};
 use openseat_types::config::{
     CRATES_IO_HOSTS, DEFAULT_CARGO_REPOSITORY, cargo_registry_host, https_url_host,
 };
@@ -106,6 +106,8 @@ pub struct CargoRepositories<'a> {
     pub cargo: &'a str,
     pub registries: &'a [CargoRegistry],
     pub allowed_hosts: &'a [String],
+    /// The ports the build's proxy serves.
+    pub ports: &'a [u16],
 }
 
 fn missing(why: impl std::fmt::Display) -> Error {
@@ -274,6 +276,7 @@ impl CargoLock {
     pub fn check(&self, repos: &CargoRepositories<'_>, vendored: bool) -> Result<Vec<String>> {
         let mut unsupported: Vec<String> = Vec::new();
         let mut hosts: BTreeSet<String> = BTreeSet::new();
+        let mut crates_io = false;
         for package in &self.packages {
             let who = format!("`{} {}`", package.name, package.version);
             match &package.source {
@@ -282,6 +285,7 @@ impl CargoLock {
                     if package.checksum.is_none() {
                         unsupported.push(format!("{who} has no checksum"));
                     }
+                    crates_io = true;
                     hosts.extend(host_of_index(repos.cargo));
                     if repos.cargo == DEFAULT_CARGO_REPOSITORY {
                         hosts.extend(CRATES_IO_HOSTS.iter().map(|h| (*h).to_owned()));
@@ -340,6 +344,29 @@ impl CargoLock {
         }
         if vendored {
             return Ok(Vec::new());
+        }
+        let mut used: Vec<(&str, &str)> = Vec::new();
+        if crates_io {
+            used.push(("repositories.cargo", repos.cargo));
+        }
+        let keys: Vec<String> = (0..repos.registries.len())
+            .map(|n| format!("repositories.cargo_registries[{n}].index"))
+            .collect();
+        for (key, registry) in keys.iter().zip(repos.registries) {
+            if !self
+                .used_registries(std::slice::from_ref(registry))
+                .is_empty()
+            {
+                used.push((key, &registry.index));
+            }
+        }
+        if let Some(why) = lock_hosts::port_problem(&used, repos.ports) {
+            return Err(Error::new(
+                ErrorCode::RestoreRepositoryDenied,
+                format!(
+                    "{why}. Or the project vendors its packages with `cargo vendor` and sets `[runtime] vendor`"
+                ),
+            ));
         }
         let denied: Vec<&String> = hosts
             .iter()
@@ -445,6 +472,7 @@ mod tests {
             cargo,
             registries,
             allowed_hosts,
+            ports: &[443],
         }
     }
 

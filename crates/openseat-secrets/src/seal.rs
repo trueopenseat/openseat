@@ -145,6 +145,20 @@ pub fn secret_binding(space_id: &str, name: &str) -> Vec<u8> {
     out
 }
 
+/// The table of the values the Hub makes for spaces, as their binding names
+/// it.
+pub const GENERATED_TABLE: &str = "space_generated_values";
+
+/// The associated data of a value the Hub made for a space: the
+/// [`row_binding`] of its table, with the space's id for the row and the
+/// value's name for the column. A sealed value copied to another space,
+/// another name or into the table of secrets does not open, nor does a
+/// secret copied here: [`secret_binding`] begins with a length, which is
+/// never the text that begins a [`row_binding`].
+pub fn generated_value_binding(space_id: &str, name: &str) -> Vec<u8> {
+    row_binding(GENERATED_TABLE, space_id, name)
+}
+
 /// The associated data of a value sealed into a column of a row: the
 /// table, the row's id and the column, each with its length. A ciphertext
 /// copied to another row, another column or another table does not open,
@@ -280,6 +294,46 @@ mod tests {
             ));
         }
         assert!(s.open(&key_id, &sealed, &here).is_ok());
+    }
+
+    #[test]
+    fn a_value_the_hub_made_does_not_open_as_a_secret_nor_a_secret_as_one() {
+        let (_tmp, s) = sealer();
+        let made = generated_value_binding("space-a", "SECRET_KEY_BASE");
+        let secret = secret_binding("space-a", "SECRET_KEY_BASE");
+        assert_eq!(
+            made,
+            row_binding("space_generated_values", "space-a", "SECRET_KEY_BASE")
+        );
+        for (own, others) in [
+            (
+                &made,
+                [
+                    secret.clone(),
+                    generated_value_binding("space-b", "SECRET_KEY_BASE"),
+                    generated_value_binding("space-a", "ANOTHER"),
+                    generated_value_binding("space-aS", "ECRET_KEY_BASE"),
+                ],
+            ),
+            (
+                &secret,
+                [
+                    made.clone(),
+                    notify_secret_binding("space-a"),
+                    hook_secret_binding("space-a"),
+                    Vec::new(),
+                ],
+            ),
+        ] {
+            let (key_id, sealed) = s.seal(b"v", own).unwrap();
+            for other in others {
+                assert!(matches!(
+                    s.open(&key_id, &sealed, &other),
+                    Err(Error::NotOpened)
+                ));
+            }
+            assert!(s.open(&key_id, &sealed, own).is_ok());
+        }
     }
 
     #[test]

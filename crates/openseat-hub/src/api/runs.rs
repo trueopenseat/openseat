@@ -237,7 +237,7 @@ fn viewer_message(reason: Option<ErrorCode>, message: Option<String>) -> Option<
 }
 
 fn belongs_to_a_deployment(run: &model::Run) -> bool {
-    matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
+    run.trigger.is_a_step()
 }
 
 /// A run as a viewer sees it.
@@ -294,7 +294,9 @@ pub async fn cancel(
     let case = match run.trigger {
         // `Unknown` is never stored; were one met, it takes the strongest
         // permission rather than the weakest.
-        RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Unknown => "a deployment's run",
+        RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Migrate | RunTrigger::Unknown => {
+            "a deployment's run"
+        }
         RunTrigger::Api
         | RunTrigger::Retry
         | RunTrigger::SelfAccess

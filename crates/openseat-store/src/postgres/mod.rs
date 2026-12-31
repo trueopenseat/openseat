@@ -26,6 +26,7 @@ mod environments;
 mod events;
 mod foreign;
 mod galaxies;
+mod generated;
 mod hooks;
 mod host_accounts;
 mod hub_socket;
@@ -1084,6 +1085,7 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
     ("sessions_pkey", UniqueMeans::NameTaken),
     ("sessions_value_hash_key", UniqueMeans::NameTaken),
     ("sources_pkey", UniqueMeans::NameTaken),
+    ("space_generated_values_pkey", UniqueMeans::NameTaken),
     ("space_hub_pkey", UniqueMeans::NameTaken),
     ("space_integrations_pkey", UniqueMeans::NameTaken),
     ("space_mail_pkey", UniqueMeans::NameTaken),

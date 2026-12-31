@@ -45,7 +45,7 @@ use crate::model::{
 };
 use crate::model::{DeletedRole, DeploymentEnd, EndedDeployment, GroupWrite, GroupWritten};
 use crate::model::{FormerUser, Volume, VolumeMountRow, VolumeStep};
-use crate::model::{Galaxy, GalaxyMember};
+use crate::model::{Galaxy, GalaxyMember, GeneratedValue};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
 use crate::model::{MoveEvents, MoveTo, MovedSpace, SpaceOffer};
 use crate::model::{RoleRow, RoleUse, ServedTree, ServesUploaded, Written};
@@ -1059,6 +1059,43 @@ pub trait ForeignBundleRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 }
 
+/// Values the Hub makes for spaces (EL-14 of the design of Elixir
+/// applications). They are none of the space's secrets: no write here moves
+/// a revision of the space or of its secrets, and no method of the secrets
+/// answers with one. They go with the space, and there is no other way to
+/// delete one.
+pub trait GeneratedRepo: Send + Sync {
+    /// The values of a space, by name.
+    fn generated_values(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Vec<GeneratedValue>>> + Send;
+    /// Stores a value unless the space has one of that name; the stored one
+    /// is never replaced. Returns whether it stored it. Two nodes may make
+    /// a value at once, so the caller uses what
+    /// [`GeneratedRepo::generated_values`] answers afterwards, not what it
+    /// made. [`StoreError::NotFound`] if the space does not exist.
+    fn insert_generated_value_if_absent(
+        &self,
+        value: &GeneratedValue,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// Every value of every space, for re-sealing under a new key.
+    fn list_all_generated_values(
+        &self,
+    ) -> impl Future<Output = StoreResult<Vec<GeneratedValue>>> + Send;
+    /// Replaces a sealed value, the same value under a new key, if it is
+    /// still sealed with `old_key_id`. Nothing else of the row changes.
+    /// Returns whether it did.
+    fn reseal_generated_value(
+        &self,
+        space: SpaceId,
+        name: &str,
+        old_key_id: &str,
+        key_id: &str,
+        ciphertext: &[u8],
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+}
+
 /// Spaces.
 pub trait SpaceRepo: Send + Sync {
     /// Inserts the space with its generated address, which is primary.
@@ -1421,6 +1458,13 @@ pub trait DeploymentRepo: Send + Sync {
         &self,
         version: VersionId,
     ) -> impl Future<Output = StoreResult<Option<Deployment>>> + Send;
+    /// Whether the rows show that the migration of the version succeeded
+    /// (EL5): the version is the active one of its space, a deployment that
+    /// succeeded names it, or its run of the trigger `migrate` succeeded.
+    fn migration_succeeded(
+        &self,
+        version: VersionId,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// The versions of a space, newest first.
     fn list_versions(
         &self,
@@ -2279,7 +2323,10 @@ pub trait RunRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Run>> + Send;
 
     /// Deletes the finished runs of a space beyond the newest `keep`
-    /// runs, except those that produced an output that is still stored.
+    /// runs, except those that produced an output that is still stored, and
+    /// the migration that succeeded of a stored version without a
+    /// `definition_version`, which nothing else may show
+    /// ([`DeploymentRepo::migration_succeeded`]).
     /// Returns the ids of the deleted runs, whose logs can go: none for a
     /// space whose owner is not known.
     fn prune_runs(
@@ -2316,6 +2363,11 @@ pub trait RunRepo: Send + Sync {
     /// `queued` at `run`'s revision. One transaction under the space's
     /// placement row: the space is not held by another member, and
     /// `gate` allows one more over the space's running runs.
+    ///
+    /// A run with the trigger `migrate` is taken only while a deployment
+    /// that names it (`run_id`) is `migrating`, and only while no other
+    /// migration of the space runs, waits for longer, or may still run as a
+    /// stray unit at `run.updated_at` (EL5). Otherwise: `Taken::NoRoom`.
     ///
     /// A take that finds the row `running` under `node` with the
     /// instance that `run` holds is the same take, made before and
@@ -4258,6 +4310,7 @@ pub trait Store:
     + ReviewRepo
     + SpaceRepo
     + ForeignBundleRepo
+    + GeneratedRepo
     + AddressRepo
     + AccessRepo
     + DeploymentRepo
@@ -4296,6 +4349,7 @@ impl<T> Store for T where
         + ReviewRepo
         + SpaceRepo
         + ForeignBundleRepo
+        + GeneratedRepo
         + AddressRepo
         + AccessRepo
         + DeploymentRepo

@@ -47,8 +47,8 @@ shown.
 
 | What | Where | In `openseat-hub backup` |
 | --- | --- | --- |
-| The database: users, spaces, versions, settings, sealed secrets, events | `<data_dir>/hub.db` | yes |
-| The keys: one signs tokens and sessions, one seals secrets | `<keys_dir>/` | yes |
+| The database: users, spaces, versions, settings, sealed secrets, the sealed values the Hub made for spaces, events | `<data_dir>/hub.db` | yes |
+| The keys: one signs tokens and sessions, one seals the secrets and the values the Hub made for spaces | `<keys_dir>/` | yes |
 | The layout version of the data directory | `<data_dir>/layout_version` | yes |
 | Bundles, unpacked, read-only | `<data_dir>/bundles/` | no |
 | Each space's writable data directory | `<data_dir>/spaces/<space id>/data/` | no |
@@ -569,7 +569,8 @@ What happens, and what the test checks:
     give them one. Instances started after the upgrade keep their socket
     across later restarts of the Hub.
 *   **Secret keys.** `openseat-hub rotate-keys`, with the Hub stopped, adds
-    a key and encrypts every stored secret again under it. Keep the older
+    a key and encrypts every stored secret, and every value the Hub made for a
+    space, again under it. Keep the older
     keys while a backup made before the rotation may be restored.
 *   **The configuration and the keys are untouched**: content, owner, mode
     and time of change of every file under `/etc/openseat`, and owner and
@@ -1027,6 +1028,31 @@ needs a rebuild, as others do. While the switch is off that rebuild is refused,
 so the space may stay down until the switch is on again or its source is
 deployed. `openseat-hub check` names these spaces.
 
+### Deployments that change a database (Elixir)
+
+A deployment of an `elixir` space with `[runtime] migrate` has a state that
+releases before this one do not know: `migrating`.
+
+*   **The CLI.** An older `openseat` cannot read such a deployment. While the
+    migration runs, `openseat deploy` and the commands that show deployments
+    end with an error about the answer. The deployment goes on. Upgrade the
+    CLI together with the Hub.
+*   **A cluster.** During a rolling upgrade a member of the older release
+    cannot read a deployment that is `migrating`, nor the run of a migration.
+    Until the migration is over it starts no run of any space, and it cannot
+    list the runs of the migrated space at all. It does not know the content type `elixir` either, so
+    it cannot deploy such a space. Do not deploy a space that migrates until
+    every member runs the new release.
+
+### The versions of Elixir and Erlang/OTP
+
+A version of an Elixir space keeps both, as the text `1.18.4 (Erlang/OTP
+27.3.4)` where only `1.18.4` stood before. No migration is needed, and
+versions made before stay as they are: they show no version of Erlang/OTP. A
+node of the release before shows the text as it is, in `interpreter_version`.
+The API gives them apart, in the new kind `elixir` of a version's `program`; a
+client that does not know the kind goes on with `interpreter_version`.
+
 ## A rolling upgrade across one release (stage 5, piece 5.2e2)
 
 A cluster is upgraded one node at a time, and across one release only:
@@ -1115,6 +1141,17 @@ without migration 41. A build from between the two writes no rows to the
 table: when it ends a mount, another node may allow a second writer too
 early. Do not run such a build beside this release; stop all of its nodes
 first.
+
+Migration 42 adds the table `space_generated_values`: values that the Hub
+makes for a space itself, such as the `SECRET_KEY_BASE` of a Phoenix
+application, sealed with the keys in `keys_dir`. It changes no row of another
+table. The first deployment of a space of the type `elixir` makes its value;
+without such a space the table stays empty. `db copy` and a backup carry it,
+`rotate-keys` seals its values again, and a value goes with its space. A build
+without this migration runs beside this one, but does not know the table. It
+can delete a space that has such a value, and the value goes too. Its
+`rotate-keys` leaves these values under the older key, and its `db copy`
+refuses the database: do these two with this release.
 
 A build of serial 1 can run beside this release only if it knows that a
 space may have an owner other than an account. The first builds of serial 1

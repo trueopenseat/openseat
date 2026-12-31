@@ -133,6 +133,7 @@ pub const RUNTIME_SCRIPTS: &[RuntimeScript] =
 /// the lockfile; `plumber.star` has no text in the specification.
 pub fn confirmed_definitions() -> Vec<DefinitionSource> {
     vec![
+        DefinitionSource::new("elixir.star", include_str!("../builtin/elixir.star")),
         DefinitionSource::new("fastapi.star", include_str!("../builtin/fastapi.star")),
         DefinitionSource::new("plumber.star", include_str!("../builtin/plumber.star")),
         DefinitionSource::new("quarto.star", include_str!("../builtin/quarto.star")),

@@ -626,7 +626,7 @@ impl Work {
 }
 
 /// A pod that is not an instance.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Task {
     pub kind: PodKind,
     pub space: SpaceId,
@@ -654,6 +654,46 @@ pub struct Task {
     pub run: Option<RunPart>,
     /// What it is for, in its row and its annotation.
     pub purpose: String,
+}
+
+impl std::fmt::Debug for Task {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so that a new one is thought of here.
+        let Self {
+            kind,
+            space,
+            uid,
+            image,
+            image_id,
+            command,
+            env,
+            workdir,
+            mounts,
+            log_dir,
+            memory_bytes,
+            cpu_millis,
+            proxy_port,
+            run,
+            purpose,
+        } = self;
+        f.debug_struct("Task")
+            .field("kind", kind)
+            .field("space", space)
+            .field("uid", uid)
+            .field("image", image)
+            .field("image_id", image_id)
+            .field("command", command)
+            .field("env", &openseat_types::spec::NamesOnly(env))
+            .field("workdir", workdir)
+            .field("mounts", mounts)
+            .field("log_dir", log_dir)
+            .field("memory_bytes", memory_bytes)
+            .field("cpu_millis", cpu_millis)
+            .field("proxy_port", proxy_port)
+            .field("run", run)
+            .field("purpose", purpose)
+            .finish()
+    }
 }
 
 /// What a run's pod is beside a task: the attempt's run, its version,
@@ -1872,6 +1912,32 @@ pub(super) async fn check_planned_pods(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pod's task is made from a run's spec, and prints its environment as
+    /// the spec does.
+    #[test]
+    fn a_task_prints_the_names_of_its_variables_and_no_value() {
+        let task = Task {
+            kind: PodKind::Run,
+            space: SpaceId::new(),
+            uid: 1,
+            image: String::new(),
+            image_id: None,
+            command: Vec::new(),
+            env: BTreeMap::from([("DB_URL".to_owned(), "opened-secret".to_owned())]),
+            workdir: PathBuf::from("/tmp"),
+            mounts: Vec::new(),
+            log_dir: None,
+            memory_bytes: 1,
+            cpu_millis: 1,
+            proxy_port: None,
+            run: None,
+            purpose: "run".to_owned(),
+        };
+        let text = format!("{task:?} {task:#?}");
+        assert!(text.contains("DB_URL"), "{text}");
+        assert!(!text.contains("opened-"), "{text}");
+    }
 
     /// The application's socket of every pod is inside its shared
     /// directory, a run's as an instance's, so that the pod is built.

@@ -6,6 +6,7 @@
 //! method added to a trait and not listed there does not compile.
 
 use crate::hold::LeaseTiming;
+use crate::model::GeneratedValue;
 use crate::model::{
     AccessRule, Address, AddressAdded, Approved, Attachment, AttemptPolicy, AuthCode, Bundle,
     Change, ChangeState, Connection, ContentSession, Deployment, DeploymentSource, DeploymentState,
@@ -869,6 +870,12 @@ forward! {
         fn list_foreign_bundles() -> StoreResult<Vec<ForeignBundle>>;
         fn delete_foreign_bundle(id: ForeignBundleId) -> StoreResult<bool>;
     }
+    GeneratedRepo {
+        fn generated_values(space: SpaceId) -> StoreResult<Vec<GeneratedValue>>;
+        fn insert_generated_value_if_absent(value: &GeneratedValue) -> StoreResult<bool>;
+        fn list_all_generated_values() -> StoreResult<Vec<GeneratedValue>>;
+        fn reseal_generated_value(space: SpaceId, name: &str, old_key_id: &str, key_id: &str, ciphertext: &[u8]) -> StoreResult<bool>;
+    }
     SpaceRepo {
         fn insert_space(space: &Space) -> StoreResult<()>;
         fn space(id: SpaceId) -> StoreResult<Option<Space>>;
@@ -929,6 +936,7 @@ forward! {
         fn list_serving_uploaded() -> StoreResult<Vec<ServesUploaded>>;
         fn list_served_trees() -> StoreResult<Vec<ServedTree>>;
         fn deployment_of_version(version: VersionId) -> StoreResult<Option<Deployment>>;
+        fn migration_succeeded(version: VersionId) -> StoreResult<bool>;
         fn list_versions(space: SpaceId) -> StoreResult<Vec<Version>>;
         fn delete_version(id: VersionId, now: Millis) -> StoreResult<()>;
     }

@@ -568,6 +568,8 @@ impl<S: Store + 'static> Deployer<S> {
     /// After a try of `commit` failed, by following (`by_follow`) or by a
     /// person's deployment from the source: the commit is given up if the
     /// fault was the bundle's or the caller's, or this was its third try.
+    /// `deploy.in_progress` is the caller's fault and passes: it is tried
+    /// again.
     /// Only following records `source.follow_failed` and mails the source
     /// owner, `user`, about a commit given up. A cancelled followed
     /// deployment is given up without a mail.
@@ -590,8 +592,12 @@ impl<S: Store + 'static> Deployer<S> {
         if source.tried_commit.as_deref() != Some(commit) {
             return Ok(());
         }
-        let give_up =
-            matches!(error.fault, Fault::Bundle | Fault::Caller) || source.tries >= MAX_TRIES;
+        // It only waited for too long, for another change of the space or a
+        // place for its migration, and what it waited for passes.
+        let waited = error.code == ErrorCode::DeployInProgress;
+        let give_up = (matches!(error.fault, Fault::Bundle | Fault::Caller) && !waited)
+            || crate::migration::was_lost(error)
+            || source.tries >= MAX_TRIES;
         if by_follow {
             self.event(
                 "source.follow_failed",

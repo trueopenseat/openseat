@@ -920,6 +920,36 @@ fn a_server_that_gives_out_no_commit_by_its_id_is_asked_for_its_branches() {
     assert!(build.has_no_deps());
 }
 
+/// A `git` that was stopped has refused nothing: the branches are not asked
+/// for, which would write as much again.
+#[test]
+fn a_git_that_was_stopped_is_not_started_again_for_the_branches() {
+    let repository = Repository::start(&[]);
+    let proxy = Proxy::start(&["localhost"]);
+    let build = Build::new();
+    let (programs, log) = (build.path("programs"), build.path("log"));
+    std::fs::create_dir(&programs).unwrap();
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in *' fetch '*) truncate -s 600M large; sleep 60;; esac\n",
+        log.display()
+    );
+    std::fs::write(programs.join("git"), script).unwrap();
+    std::fs::set_permissions(programs.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = build
+        .command(
+            &git_plan(&repository, &"a".repeat(40), None),
+            &repository,
+            &proxy,
+        )
+        .env("PATH", format!("{}:/usr/bin:/bin", programs.display()))
+        .output()
+        .unwrap();
+    let why = refused(&output, "restore.package_build_failed");
+    assert!(why.contains("more than 512 MiB"), "{why}");
+    let log = std::fs::read_to_string(log).unwrap();
+    assert_eq!(log.matches(" fetch ").count(), 1, "{log}");
+}
+
 #[test]
 fn a_git_host_that_is_denied_or_broken_has_its_own_code() {
     let served = tempfile::tempdir().unwrap();

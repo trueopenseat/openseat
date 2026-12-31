@@ -41,8 +41,18 @@ use std::path::{Component, Path, PathBuf};
 /// interpreter (Rust design, RS-10). Version 8 added the credentials of
 /// private Cargo registries to the fetch step of a Rust build. Version 9
 /// added the volumes of `start_instance` and `start_run`, and the five
-/// operations on a volume (galaxies, GX-65).
-pub const PROTOCOL_VERSION: u32 = 9;
+/// operations on a volume (galaxies, GX-65). Version 10 added the
+/// procedure `elixir_mix` with its phases (Elixir design, EL3).
+pub const PROTOCOL_VERSION: u32 = 10;
+
+/// The version that added the procedure `elixir_mix`.
+pub const ELIXIR_PROTOCOL_VERSION: u32 = 10;
+
+/// What the Hub says when its helper does not know the procedure
+/// `elixir_mix`: one of an earlier release reads no request of
+/// [`ELIXIR_PROTOCOL_VERSION`] and answers in its own version.
+pub const OLDER_HELPER_FOR_ELIXIR: &str = "this server's openseat-helper is of an earlier \
+     release and cannot build Elixir; the operator updates openseat-helper to the Hub's release";
 
 /// The version that added volumes: the field of a start, and the operations
 /// `volume_create`, `volume_resize`, `volume_measure`, `volume_remove` and
@@ -121,6 +131,51 @@ pub enum Procedure {
     RRenv,
     /// A Rust build in two phases (version 7): `RustStart` says which.
     RustCargo,
+    /// An Elixir build in two phases (version 10): `ElixirStart` says which.
+    ElixirMix,
+}
+
+/// The two phases of an Elixir build, each a unit of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildPhase {
+    /// `openseat-mix fetch`, with the build's proxy. No code of the project
+    /// or of a package runs, and Elixir is not shown.
+    Fetch,
+    /// The commands of Mix and `openseat-mix finish`, with no network but a
+    /// loopback of the unit's own. When a command fails, the unit's status
+    /// is [`BUILD_STEP_STATUS_BASE`] and its number: 1 `mix deps.compile`,
+    /// 2 `mix compile`, 3 the assets, 4 `mix release`, 5 `openseat-mix
+    /// finish`. A build without assets has no command 3; the others keep
+    /// their numbers.
+    Compile,
+}
+
+/// The highest number of a command in [`BuildPhase::Compile`], for
+/// [`failed_build_step`].
+pub const ELIXIR_COMPILE_STEPS: usize = 5;
+
+/// What an Elixir build needs besides the common parts of `start_build`
+/// (version 10). The helper holds the commands and the variables. The three
+/// directories are real ones, without links, and must be those of one entry
+/// of the helper's own `[[interpreters.elixir]]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ElixirStart {
+    pub phase: BuildPhase,
+    /// The directory of Elixir. The build's `interpreter_path` is its
+    /// `bin/elixir`.
+    pub elixir_dir: PathBuf,
+    /// The directory of Erlang, with `bin/erl`.
+    pub erlang_dir: PathBuf,
+    /// The directory with Hex and Rebar.
+    pub mix_home: PathBuf,
+    /// The release to build, of a project with several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+    /// The Mix task that builds the assets; without it none does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assets: Option<String>,
 }
 
 /// The two phases of a Rust build, each a unit of its own.
@@ -199,17 +254,101 @@ pub const MAX_RUST_FEATURES: usize = 64;
 /// (the rule of the Python interpreter's root, which the helper keeps too),
 /// and the Hub's own directories are never a toolchain. `avoid` lists them.
 pub fn toolchain_dir_refused(dir: &Path, avoid: &[&Path]) -> Option<String> {
-    if dir != Path::new("/usr") && dir.components().count() < 3 {
+    if near_root(dir) {
         return Some(
             "the toolchain's directory is too near the root of the host; install it beneath \
              a directory of its own, such as `/opt/rust/1.97.0`"
                 .to_owned(),
         );
     }
+    meets(dir, avoid)
+        .then(|| "the toolchain's directory holds or lies inside the Hub's own".to_owned())
+}
+
+fn near_root(dir: &Path) -> bool {
+    dir != Path::new("/usr") && dir.components().count() < 3
+}
+
+fn meets(dir: &Path, avoid: &[&Path]) -> bool {
     avoid
         .iter()
         .any(|hub| dir.starts_with(hub) || hub.starts_with(dir))
-        .then(|| "the toolchain's directory holds or lies inside the Hub's own".to_owned())
+}
+
+/// What an installation of Elixir, one of Erlang and a filled `mix_home`
+/// each have: plain directories, not links. A directory of another kind,
+/// such as a home with `~/bin/elixir`, is so not shown to a build. The
+/// helper requires them, and the Hub says so before it asks.
+pub const ELIXIR_PARTS: [&[&str]; 3] = [&["bin", "lib"], &["bin", "lib"], &["archives", "elixir"]];
+
+/// The refusal of a directory without one of [`ELIXIR_PARTS`].
+pub fn elixir_part_missing(dir: &Path, part: &str) -> String {
+    format!(
+        "`{}` of the Elixir toolchain has no directory `{part}`, or it is a link",
+        dir.display()
+    )
+}
+
+/// The `PATH` of the phase of an Elixir build that fetches the packages, on
+/// every backend. `git` is looked for there; Elixir and Erlang are not in it.
+pub const ELIXIR_FETCH_PATH: &str = "/usr/bin:/bin";
+
+/// The checks of an [`ElixirStart`] that need no look at the disk; `avoid`
+/// as for [`check_rust_start`]. Whether the operator listed the toolchain
+/// is not among them: the entries of the configuration may be links, so the
+/// helper compares them on the disk.
+pub fn check_elixir_start(
+    start: &ElixirStart,
+    interpreter: &Path,
+    avoid: &[&Path],
+) -> Result<(), String> {
+    for (what, dir) in [
+        ("elixir_dir", &start.elixir_dir),
+        ("erlang_dir", &start.erlang_dir),
+        ("mix_home", &start.mix_home),
+    ] {
+        if !crate::config::is_plain_path(dir) {
+            return Err(format!(
+                "`{what}` is not a plain absolute path: no `.` or `..` part, no `/` at the end, \
+                 no `:` and no control character"
+            ));
+        }
+        if near_root(dir) {
+            return Err(format!(
+                "`{what}` is too near the root of the host; install it beneath a directory of \
+                 its own, such as `/opt/elixir/1.18.4`"
+            ));
+        }
+        if meets(dir, avoid) {
+            return Err(format!("`{what}` holds or lies inside the Hub's own"));
+        }
+    }
+    if interpreter != start.elixir_dir.join("bin/elixir") {
+        return Err("the interpreter is not `bin/elixir` of `elixir_dir`".to_owned());
+    }
+    // Both become arguments of `mix`: none begins with `-`.
+    let named = |text: &Option<String>, more: &[u8]| {
+        text.as_ref().is_none_or(|text| {
+            text.len() <= 64
+                && text.starts_with(|c: char| c.is_ascii_lowercase())
+                && text.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || more.contains(&b)
+                })
+        })
+    };
+    if !named(&start.release, b"") {
+        return Err(
+            "`release` is not a lower-case letter and at most 63 more of a-z, 0-9 and `_`"
+                .to_owned(),
+        );
+    }
+    if !named(&start.assets, b".") {
+        return Err(
+            "`assets` is not a lower-case letter and at most 63 more of a-z, 0-9, `_` and `.`"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 /// The checks of a [`RustStart`] that need no look at the disk. `avoid`
@@ -338,6 +477,9 @@ pub enum Operation {
         /// Present exactly when `procedure` is `rust_cargo` (version 7).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rust: Option<RustStart>,
+        /// Present exactly when `procedure` is `elixir_mix` (version 10).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elixir: Option<ElixirStart>,
     },
     /// Start the unit of a Python resolution (version 3): in the sandbox
     /// of a build, `uv pip compile` turns the package file into a
@@ -1100,8 +1242,6 @@ impl Operation {
         )
     }
 
-    /// Whether the request holds what version 7 added: a Rust build, or an
-    /// instance or a run whose environment has no interpreter.
     fn has_registry_credentials(&self) -> bool {
         matches!(
             self,
@@ -1109,6 +1249,14 @@ impl Operation {
         )
     }
 
+    /// Whether the request holds what version 10 added.
+    fn needs_elixir_version(&self) -> bool {
+        matches!(self, Operation::StartBuild { elixir, procedure, .. }
+            if elixir.is_some() || *procedure == Procedure::ElixirMix)
+    }
+
+    /// Whether the request holds what version 7 added: a Rust build, or an
+    /// instance or a run whose environment has no interpreter.
     fn needs_rust_version(&self) -> bool {
         match self {
             Operation::StartBuild {
@@ -1152,6 +1300,7 @@ impl Operation {
             Operation::StartResolve { .. } => RESOLVE_PROTOCOL_VERSION,
             Operation::ProbeShared { .. } => PROBE_SHARED_PROTOCOL_VERSION,
             Operation::SetDeadline { .. } => DEADLINE_PROTOCOL_VERSION,
+            op if op.needs_elixir_version() => ELIXIR_PROTOCOL_VERSION,
             op if op.needs_volumes_version() => VOLUMES_PROTOCOL_VERSION,
             op if op.has_registry_credentials() => CREDENTIALS_PROTOCOL_VERSION,
             op if op.needs_rust_version() => RUST_PROTOCOL_VERSION,
@@ -1167,6 +1316,7 @@ impl Operation {
             Operation::StartResolve { .. } => RESOLVE_PROTOCOL_VERSION,
             Operation::ProbeShared { .. } => PROBE_SHARED_PROTOCOL_VERSION,
             Operation::SetDeadline { .. } => DEADLINE_PROTOCOL_VERSION,
+            op if op.needs_elixir_version() => ELIXIR_PROTOCOL_VERSION,
             op if op.needs_volumes_version() => VOLUMES_PROTOCOL_VERSION,
             op if op.has_registry_credentials() => CREDENTIALS_PROTOCOL_VERSION,
             op if op.needs_rust_version() => RUST_PROTOCOL_VERSION,
@@ -1246,9 +1396,40 @@ impl Operation {
                 steps,
                 bundle_path,
                 rust,
+                elixir,
             } => {
                 key(environment_key)?;
-                interpreter(interpreter_path)?;
+                if *procedure != Procedure::ElixirMix {
+                    interpreter(interpreter_path)?;
+                }
+                match (*procedure == Procedure::ElixirMix, elixir) {
+                    (true, Some(start)) => {
+                        // Not the list of interpreters: the request names
+                        // where the entry of the configuration really is,
+                        // which the helper looks up on the disk.
+                        check_elixir_start(
+                            start,
+                            interpreter_path,
+                            &[layout.data_dir(), layout.run_dir(), &layout.volumes_dir()],
+                        )?;
+                        if *lockfile != layout.build(*build_id).join("project").join("mix.lock") {
+                            return Err(
+                                "the lockfile is not `project/mix.lock` in the build's directory"
+                                    .to_owned(),
+                            );
+                        }
+                        if !steps.is_empty() || bundle_path.is_some() {
+                            return Err("an Elixir build takes no steps and no bundle".to_owned());
+                        }
+                    }
+                    (true, None) => {
+                        return Err("an Elixir build names its toolchain in `elixir`".to_owned());
+                    }
+                    (false, Some(_)) => {
+                        return Err("`elixir` belongs to the Elixir procedure only".to_owned());
+                    }
+                    (false, None) => {}
+                }
                 match (procedure, rust) {
                     (Procedure::RustCargo, Some(start)) => {
                         check_rust_start(
@@ -1292,11 +1473,14 @@ impl Operation {
                 if !is_within(lockfile, &layout.build(*build_id).join("project")) {
                     return Err("the lockfile is not in the build's project directory".to_owned());
                 }
-                // The compile of a Rust build has no proxy and no network: it
-                // names no port, and none is looked at.
+                // The compile of a Rust or Elixir build has no proxy: it names
+                // no port, and none is looked at.
                 let no_proxy = rust
                     .as_ref()
-                    .is_some_and(|start| start.phase == RustPhase::Compile);
+                    .is_some_and(|start| start.phase == RustPhase::Compile)
+                    || elixir
+                        .as_ref()
+                        .is_some_and(|start| start.phase == BuildPhase::Compile);
                 if !no_proxy && *proxy_port < 1024 {
                     return Err("the proxy port is not an unprivileged port".to_owned());
                 }
@@ -1876,6 +2060,7 @@ mod tests {
                 procedure: Procedure::PythonUvLock,
                 proxy_port: 40123,
                 rust: None,
+                elixir: None,
             }
             .validate(&ctx())
         };
@@ -1987,6 +2172,7 @@ mod tests {
                 procedure: Procedure::PythonUvLock,
                 proxy_port: 40123,
                 rust: None,
+                elixir: None,
             };
             change(&mut op);
             op.validate(&ctx())
@@ -2186,6 +2372,7 @@ mod tests {
             proxy_port: 40123,
             steps: Vec::new(),
             bundle_path: None,
+            elixir: None,
             rust: Some(RustStart {
                 phase,
                 toolchain_dir: "/usr/lib/rust-toolchains/1.97.0".into(),
@@ -2262,6 +2449,7 @@ mod tests {
             steps: Vec::new(),
             bundle_path: None,
             rust: None,
+            elixir: None,
         };
         assert_eq!(
             serde_json::to_string(&build).unwrap(),
@@ -2709,6 +2897,7 @@ mod tests {
                     steps: Vec::new(),
                     bundle_path: None,
                     rust: None,
+                    elixir: None,
                 },
                 2,
                 1,
@@ -2823,7 +3012,7 @@ mod tests {
         assert_eq!(names.len(), 16, "one of every operation before version 4");
         assert_eq!(OLDEST_PROTOCOL_VERSION, 1);
         assert_eq!(PREVIOUS_PROTOCOL_VERSION, 2);
-        assert_eq!(PROTOCOL_VERSION, 9);
+        assert_eq!(PROTOCOL_VERSION, 10);
         for (op, version, introduced) in operations {
             let name = op.name();
             assert_eq!(op.version(), version, "{name}");
@@ -3200,6 +3389,314 @@ mod tests {
             (HelperErrorCode::VolumeTooMany, "volume_too_many"),
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), text);
+        }
+    }
+
+    const ELIXIR: &str = "/opt/elixir/1.18.4/bin/elixir";
+
+    fn elixir_build(phase: BuildPhase) -> Operation {
+        let build_id: BuildId = "018f2b7e-0000-7000-8000-000000000001".parse().unwrap();
+        Operation::StartBuild {
+            build_id,
+            lockfile: format!("/var/lib/openseat/builds/{build_id}/project/mix.lock").into(),
+            interpreter_path: ELIXIR.into(),
+            environment_key: "b".repeat(64),
+            procedure: Procedure::ElixirMix,
+            proxy_port: match phase {
+                BuildPhase::Fetch => 3128,
+                BuildPhase::Compile => 0,
+            },
+            steps: Vec::new(),
+            bundle_path: None,
+            rust: None,
+            elixir: Some(ElixirStart {
+                phase,
+                elixir_dir: "/opt/elixir/1.18.4".into(),
+                erlang_dir: "/opt/erlang/27.3.4".into(),
+                mix_home: "/opt/elixir/mix-1.18".into(),
+                release: None,
+                assets: None,
+            }),
+        }
+    }
+
+    fn elixir_start() -> ElixirStart {
+        match elixir_build(BuildPhase::Compile) {
+            Operation::StartBuild {
+                elixir: Some(start),
+                ..
+            } => start,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn an_elixir_build_is_a_request_of_version_ten() {
+        for (phase, word, port) in [
+            (BuildPhase::Fetch, "fetch", 3128),
+            (BuildPhase::Compile, "compile", 0),
+        ] {
+            let build = elixir_build(phase);
+            assert_eq!((build.version(), build.introduced_in()), (10, 10));
+            assert_eq!(build.version(), ELIXIR_PROTOCOL_VERSION);
+            // The toolchain is on no list here: the helper compares it with
+            // its own configuration, on the disk.
+            build.validate(&ctx()).unwrap();
+            assert_eq!(
+                serde_json::to_string(&build).unwrap(),
+                format!(
+                    r#"{{"op":"start_build","build_id":"018f2b7e-0000-7000-8000-000000000001","lockfile":"/var/lib/openseat/builds/018f2b7e-0000-7000-8000-000000000001/project/mix.lock","interpreter_path":"/opt/elixir/1.18.4/bin/elixir","environment_key":"{}","procedure":"elixir_mix","proxy_port":{port},"elixir":{{"phase":"{word}","elixir_dir":"/opt/elixir/1.18.4","erlang_dir":"/opt/erlang/27.3.4","mix_home":"/opt/elixir/mix-1.18"}}}}"#,
+                    "b".repeat(64)
+                )
+            );
+            let request = Request {
+                version: build.version(),
+                id: 1,
+                operation: build,
+            };
+            let read: Request = decode_body(&encode_frame(&request).unwrap()[4..]).unwrap();
+            assert_eq!(read, request);
+        }
+        // A request can set no variable: there is no field for one.
+        let mut json = serde_json::to_value(elixir_build(BuildPhase::Compile)).unwrap();
+        json["elixir"]["env"] = serde_json::json!({ "ERL_FLAGS": "-eval x" });
+        assert!(serde_json::from_value::<Operation>(json).is_err());
+    }
+
+    /// Byte for byte, and in the version it always had: a helper of an
+    /// earlier release reads every build but an Elixir one.
+    #[test]
+    fn requests_of_the_other_procedures_are_written_as_before() {
+        let id = "018f2b7e-0000-7000-8000-000000000001";
+        let key = "b".repeat(64);
+        for (procedure, name, lockfile) in [
+            (Procedure::PythonUvLock, "python_uv_lock", "uv.lock"),
+            (Procedure::PythonPylock, "python_pylock", "pylock.toml"),
+            (Procedure::RRenv, "r_renv", "renv.lock"),
+        ] {
+            let build = Operation::StartBuild {
+                build_id: id.parse().unwrap(),
+                lockfile: format!("/var/lib/openseat/builds/{id}/project/{lockfile}").into(),
+                interpreter_path: "/opt/python/3.13.1/bin/python3".into(),
+                environment_key: key.clone(),
+                procedure,
+                proxy_port: 3128,
+                steps: Vec::new(),
+                bundle_path: None,
+                rust: None,
+                elixir: None,
+            };
+            assert_eq!(
+                serde_json::to_string(&build).unwrap(),
+                format!(
+                    r#"{{"op":"start_build","build_id":"{id}","lockfile":"/var/lib/openseat/builds/{id}/project/{lockfile}","interpreter_path":"/opt/python/3.13.1/bin/python3","environment_key":"{key}","procedure":"{name}","proxy_port":3128}}"#
+                )
+            );
+            assert_eq!((build.version(), build.introduced_in()), (2, 1));
+        }
+        for (phase, word) in [(RustPhase::Fetch, "fetch"), (RustPhase::Compile, "compile")] {
+            let mut build = rust_build(phase);
+            if let Operation::StartBuild {
+                build_id, lockfile, ..
+            } = &mut build
+            {
+                *build_id = id.parse().unwrap();
+                *lockfile = format!("/var/lib/openseat/builds/{id}/project/Cargo.lock").into();
+            }
+            assert_eq!(
+                serde_json::to_string(&build).unwrap(),
+                format!(
+                    r#"{{"op":"start_build","build_id":"{id}","lockfile":"/var/lib/openseat/builds/{id}/project/Cargo.lock","interpreter_path":"/usr/lib/rust-toolchains/1.97.0/bin/cargo","environment_key":"{key}","procedure":"rust_cargo","proxy_port":40123,"rust":{{"phase":"{word}","toolchain_dir":"/usr/lib/rust-toolchains/1.97.0","host":"x86_64-unknown-linux-gnu","bin":"hello","features":["serde/derive"],"default_features":true,"profile":"release"}}}}"#
+                )
+            );
+            assert_eq!((build.version(), build.introduced_in()), (7, 7));
+        }
+    }
+
+    #[test]
+    fn an_elixir_build_with_a_value_outside_its_place_is_invalid() {
+        type Change = Box<dyn Fn(&mut Operation)>;
+        fn field(change: impl Fn(&mut ElixirStart) + 'static) -> Change {
+            Box::new(move |op| {
+                if let Operation::StartBuild {
+                    elixir: Some(start),
+                    ..
+                } = op
+                {
+                    change(start);
+                }
+            })
+        }
+        let bad: Vec<(&str, Change)> = vec![
+            (
+                "another program",
+                field(|e| e.elixir_dir = "/opt/elixir/1.17.3".into()),
+            ),
+            ("no toolchain", {
+                Box::new(|op| {
+                    if let Operation::StartBuild { elixir, .. } = op {
+                        *elixir = None;
+                    }
+                })
+            }),
+            (
+                "another procedure",
+                Box::new(|op| {
+                    if let Operation::StartBuild {
+                        procedure,
+                        interpreter_path,
+                        ..
+                    } = op
+                    {
+                        *procedure = Procedure::PythonUvLock;
+                        *interpreter_path = "/opt/python/3.13.1/bin/python3".into();
+                    }
+                }),
+            ),
+            (
+                "lockfile",
+                Box::new(|op| {
+                    if let Operation::StartBuild { lockfile, .. } = op {
+                        lockfile.set_file_name("uv.lock");
+                    }
+                }),
+            ),
+            (
+                "steps",
+                Box::new(|op| {
+                    if let Operation::StartBuild {
+                        steps, bundle_path, ..
+                    } = op
+                    {
+                        *bundle_path =
+                            Some(format!("/var/lib/openseat/bundles/{}/b", SpaceId::new()).into());
+                        steps.push(PlanStep {
+                            command: vec!["/usr/bin/true".into()],
+                            env: Default::default(),
+                        });
+                    }
+                }),
+            ),
+        ];
+        for (name, change) in &bad {
+            for phase in [BuildPhase::Fetch, BuildPhase::Compile] {
+                let mut op = elixir_build(phase);
+                change(&mut op);
+                assert!(op.validate(&ctx()).is_err(), "{name}");
+            }
+        }
+        // Only the fetch has a proxy.
+        let mut fetch = elixir_build(BuildPhase::Fetch);
+        if let Operation::StartBuild { proxy_port, .. } = &mut fetch {
+            *proxy_port = 80;
+        }
+        assert!(fetch.validate(&ctx()).is_err());
+    }
+
+    #[test]
+    fn the_directories_of_an_elixir_toolchain_are_plain_and_not_the_hubs() {
+        let layout = Layout::default();
+        let avoid = [layout.data_dir(), layout.run_dir()];
+        let check = |start: &ElixirStart| {
+            check_elixir_start(start, &start.elixir_dir.join("bin/elixir"), &avoid)
+        };
+        check(&elixir_start()).unwrap();
+        // A distribution's.
+        let debian = ElixirStart {
+            elixir_dir: "/usr/lib/elixir".into(),
+            erlang_dir: "/usr/lib/erlang".into(),
+            ..elixir_start()
+        };
+        check(&debian).unwrap();
+        for bad in [
+            "opt/x/y",
+            "",
+            "/opt/x/../y",
+            "/opt/x/./y",
+            "/opt/x/y/",
+            "/opt//x/y",
+            "/opt/x\ny",
+            "/opt/x\0y",
+            "/opt/x/a:b",
+            "/",
+            "/opt",
+            "/var/lib",
+            "/var/lib/openseat",
+            "/var/lib/openseat/builds",
+            "/run/openseat/x",
+        ] {
+            for which in 0..3 {
+                let mut start = elixir_start();
+                *[
+                    &mut start.elixir_dir,
+                    &mut start.erlang_dir,
+                    &mut start.mix_home,
+                ][which] = bad.into();
+                assert!(check(&start).is_err(), "{bad:?} as directory {which}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_release_and_a_task_are_mix_names() {
+        let start = |release: Option<&str>, assets: Option<&str>| ElixirStart {
+            release: release.map(str::to_owned),
+            assets: assets.map(str::to_owned),
+            ..elixir_start()
+        };
+        let ok = |start: &ElixirStart| check_elixir_start(start, Path::new(ELIXIR), &[]).is_ok();
+        let long = "a".repeat(64);
+        for name in ["a", "hello_2", long.as_str()] {
+            assert!(ok(&start(Some(name), Some(name))), "{name}");
+        }
+        assert!(ok(&start(None, Some("assets.deploy"))));
+        assert!(!ok(&start(Some("assets.deploy"), None)));
+        let longer = "a".repeat(65);
+        for name in [
+            "",
+            "--eval",
+            "-e",
+            "a b",
+            "A",
+            "aB",
+            "a\n",
+            "\na",
+            "a\0",
+            "1a",
+            "_a",
+            ".a",
+            "a/b",
+            "a-b",
+            "a+b",
+            "a,b",
+            "\u{e9}",
+            longer.as_str(),
+        ] {
+            assert!(!ok(&start(Some(name), None)), "release {name:?}");
+            assert!(!ok(&start(None, Some(name))), "assets {name:?}");
+        }
+    }
+
+    #[test]
+    fn an_older_helper_is_named_when_an_elixir_build_is_refused() {
+        // The helper before this version reads no request of version 10, and
+        // answers in its own: the Hub then says this.
+        for phase in [BuildPhase::Fetch, BuildPhase::Compile] {
+            assert!(elixir_build(phase).version() > VOLUMES_PROTOCOL_VERSION);
+        }
+        for word in ["openseat-helper", "earlier release", "Elixir", "updates"] {
+            assert!(OLDER_HELPER_FOR_ELIXIR.contains(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn a_failed_command_of_an_elixir_compile_is_named_by_the_units_status() {
+        for (status, step) in [(91, Some(1)), (95, Some(5)), (96, None), (1, None)] {
+            assert_eq!(
+                failed_build_step(Some(status), ELIXIR_COMPILE_STEPS),
+                step,
+                "{status}"
+            );
         }
     }
 }

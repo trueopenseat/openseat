@@ -1,6 +1,6 @@
 //! Rows of galaxies by raw SQL (§11 of the design of galaxies), for the
 //! tests of what the store does not write itself, and migrations 40
-//! and 41 taken out again, for the tests of an upgrade. Behind the feature `testing`.
+//! to 42 taken out again, for the tests of an upgrade. Behind the feature `testing`.
 
 use crate::conformance::schema::Schema;
 use crate::model::{Grant, Owner, Principal};
@@ -21,13 +21,14 @@ pub enum OwnerKindAt {
     Notify(SpaceId),
 }
 
-/// Takes migrations 40 and 41 out of a SQLite database, for a test that needs
+/// Takes migrations 40 to 42 out of a SQLite database, for a test that needs
 /// one of a release before galaxies. The schema is then the one of migration 39
 /// (`undone_it_is_the_schema_of_39`), and the rows of before are as they
 /// were. Every space must be an account's. To be run in one piece on one
 /// connection, outside a transaction. References are enforced afterwards.
 pub const UNDO_ON_SQLITE: &str = r#"
 PRAGMA foreign_keys = OFF;
+DROP TABLE space_generated_values;
 DROP TABLE space_offers;
 DROP TABLE volume_former_users;
 DROP TABLE volume_mounts;
@@ -75,7 +76,7 @@ ALTER TABLE space_notify DROP COLUMN owner_kind;
 DELETE FROM roles WHERE kind = 'galaxy';
 ALTER TABLE roles DROP COLUMN space_role;
 UPDATE access_revision SET value = value - 1;
-DELETE FROM schema_migrations WHERE number IN (40, 41);
+DELETE FROM schema_migrations WHERE number IN (40, 41, 42);
 PRAGMA foreign_keys = ON;
 "#;
 
@@ -153,7 +154,7 @@ pub async fn add_later_columns(store: &HubStore) -> StoreResult<()> {
     }
 }
 
-/// Takes migrations 40 and 41 out of an open database. The handle is only read by
+/// Takes migrations 40 to 42 out of an open database. The handle is only read by
 /// [`rows`] after this; close it and open the database again to upgrade it.
 pub async fn undo(store: &HubStore) -> StoreResult<()> {
     match store.pinned() {
@@ -880,6 +881,53 @@ pub async fn remove_viewers(store: &HubStore, space: SpaceId) -> StoreResult<()>
         HubStore::Following(_) => return Err(PINNED),
     };
     changed(rows.map_err(failed)?)
+}
+
+/// Deletes a space as a build older than migration 42 does: its other rows
+/// by name, then its own, and `space_generated_values` not at all. The
+/// addresses are the only other rows deleted here, so the space must be one
+/// that was only inserted.
+pub async fn delete_space_as_before_42(store: &HubStore, space: SpaceId) -> StoreResult<()> {
+    let space = space.to_string();
+    match store.pinned() {
+        HubStore::Sqlite(s) => {
+            let mut tx = s.writer_pool().begin().await.map_err(failed)?;
+            sqlx::query("DELETE FROM addresses WHERE space_id = ?")
+                .bind(&space)
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
+            let rows = sqlx::query("DELETE FROM spaces WHERE id = ?")
+                .bind(&space)
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?
+                .rows_affected();
+            tx.commit().await.map_err(failed)?;
+            changed(rows)
+        }
+        HubStore::Postgres(s) => {
+            let mut tx = s
+                .pool_for_tests()
+                .begin_with(crate::postgres::tx::BEGIN_WRITING)
+                .await
+                .map_err(failed)?;
+            sqlx::query("DELETE FROM addresses WHERE space_id = $1")
+                .bind(&space)
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
+            let rows = sqlx::query("DELETE FROM spaces WHERE id = $1")
+                .bind(&space)
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?
+                .rows_affected();
+            tx.commit().await.map_err(failed)?;
+            changed(rows)
+        }
+        HubStore::Following(_) => Err(PINNED),
+    }
 }
 
 /// Leaves the attachment of a space unreadable: who attached it is no id.

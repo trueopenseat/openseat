@@ -45,6 +45,30 @@ The tests need:
     `OPENSEAT_TEST_PANDOC` name the two programs. Without a variable the
     tests that need the tool are skipped and say so. The fixtures of jobs
     are in `tests/fixtures/`.
+*   **Elixir, Erlang, Hex and Rebar**, for the tests of Elixir builds
+    (`elixir_build.rs` and the host test `host_elixir.rs`, both in
+    `crates/openseat-exec/tests/`). `OPENSEAT_TEST_ELIXIR`
+    names the program `elixir`, `OPENSEAT_TEST_ERLANG` the directory with
+    `bin/erl`, and `OPENSEAT_TEST_MIX_HOME` the `MIX_HOME` with Hex and
+    Rebar; `scripts/install-elixir.sh` installs all of them on x86_64 and
+    prints the variables. Without them the tests fail;
+    `OPENSEAT_SKIP_ELIXIR_TESTS=1` skips them and says so. The packages come
+    from a repository that the tests start themselves. The end-to-end test
+    of an application on the Hub, `crates/openseat-hub/tests/e2e_elixir.rs`,
+    needs the same.
+*   **esbuild, tailwind and the internet**, for the tests of a real Phoenix
+    project (`crates/openseat-hub/tests/e2e_browser_elixir.rs`, and
+    `e2e_systemd_elixir.rs` on a host). They also need the Elixir above and
+    the browser below. `OPENSEAT_TEST_ESBUILD` and `OPENSEAT_TEST_TAILWIND`
+    name the programs, which `scripts/install-elixir.sh` installs too; each
+    file's name ends with its version. The packages come from `repo.hex.pm`
+    and `github.com` through the Hub's own build proxy, which connects to
+    them directly, on port 443. The Hub runs
+    `/usr/lib/openseat/openseat-mix`: put it there on a test machine with
+    `sudo install -D target/debug/openseat-mix /usr/lib/openseat/openseat-mix`
+    (`scripts/host-tests.sh` does it by itself). Without one of these the
+    tests fail; `OPENSEAT_SKIP_PHOENIX_TESTS=1` skips them and says so. In CI
+    they run where the other slow tests do, never on a push.
 *   **Node with Playwright and its Chromium**, for the tests in a browser
     (`crates/openseat-hub/tests/e2e_browser*.rs`). Without them they fail;
     `OPENSEAT_SKIP_BROWSER_TESTS=1` skips them and says so.
@@ -62,9 +86,10 @@ The tests need:
 `OPENSEAT_SKIP_HOST_TESTS` exists for the host tests: the tests that need
 systemd as the service manager and a running `openseat-helper`. They are
 `tests/host_systemd.rs` of the helper, `tests/systemd_conformance.rs` and
-`tests/g3_isolation.rs` of `openseat-exec` (the hostile fixture of
+`tests/g3_isolation.rs`, `tests/host_rust.rs` and `tests/host_elixir.rs` of
+`openseat-exec` (the hostile fixture of
 acceptance test G-3 is in `tests/fixtures/hostile/`), and
-`tests/e2e_systemd.rs` of `openseat-hub`. On a machine without systemd they
+`tests/e2e_systemd*.rs` of `openseat-hub`. On a machine without systemd they
 fail. They do not skip themselves, because a security test that is silently
 skipped looks like one that passed. Setting the variable to `1` says by
 name that they are not run; each then reports that it was skipped.

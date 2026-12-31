@@ -109,7 +109,7 @@ fn list(points: &[String]) {
 /// cannot be read, or an error of the Hub itself.
 pub(super) fn unclear(failure: &Failure) -> bool {
     match failure {
-        Failure::Unreachable(_) | Failure::Unknown { .. } => true,
+        Failure::Unreachable(_) | Failure::Unknown(_) => true,
         Failure::Api(body) => body.code.http_status().is_none_or(|status| status >= 500),
         _ => false,
     }

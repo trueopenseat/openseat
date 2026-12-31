@@ -2123,6 +2123,7 @@ pub async fn bundles_and_deployments<S: Store>(store: &S) {
     let mut current = planning;
     for next in [
         DeploymentState::Restoring,
+        DeploymentState::Migrating,
         DeploymentState::Starting,
         DeploymentState::Activating,
     ] {
@@ -4314,8 +4315,8 @@ pub async fn reviews<S: Store>(store: &S) {
 }
 
 /// An environment of one program is written and read back as it is: its kind
-/// is stored as the word `rust_cargo` or `prebuilt_binary`, and it is private
-/// to its space.
+/// is stored as the word `rust_cargo`, `prebuilt_binary` or `elixir_mix`, and
+/// it is private to its space.
 pub async fn rust_environment<S: Store>(store: &S) {
     let ada = user("ada");
     store.insert_user(&ada).await.unwrap();
@@ -4324,6 +4325,7 @@ pub async fn rust_environment<S: Store>(store: &S) {
     for (key, kind) in [
         ("key-rust", EnvironmentKind::RustCargo),
         ("key-prebuilt", EnvironmentKind::PrebuiltBinary),
+        ("key-elixir", EnvironmentKind::ElixirMix),
     ] {
         let mut row = environment(key);
         row.kind = kind;

@@ -199,6 +199,9 @@ impl SqliteStore {
         let stored = fetch_opt(read(), &mut *tx, super::runs::run_from)
             .await?
             .ok_or(StoreError::NotFound)?;
+        if let Some(unit) = &writes.unit {
+            super::runs::put_stray(&mut tx, unit, stored.updated_at).await?;
+        }
         // The retry, under a savepoint: if it cannot be stored, the end
         // and the mail are all the same.
         let mut retry = None;

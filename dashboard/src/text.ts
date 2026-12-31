@@ -91,6 +91,73 @@ function words(state: string): string {
   return visible(cut(state.replace(/_/g, " "), 40));
 }
 
+// The states of a deployment that the Hub still cancels in.
+const CANCELLABLE = ["queued", "converting", "planning", "restoring", "migrating", "starting"];
+// The states a deployment ends in.
+const ENDED = ["succeeded", "failed", "cancelled"];
+// The state a deployment is in while a phase of it goes on.
+const STATE_OF_PHASE = new Map([
+  ["convert", "converting"],
+  ["plan", "planning"],
+  ["restore", "restoring"],
+  ["migrate", "migrating"],
+  ["start", "starting"],
+  ["activate", "activating"],
+]);
+
+// A state in words. One this release does not know is shown by its name.
+function stateWords(state: string): string {
+  return state === "migrating" ? "migrating the database" : words(state);
+}
+
+// Why a deployment in this state is not cancelled.
+function tooLateWords(state: string): string {
+  return state === "activating"
+    ? "It is too late to cancel it: it is activating."
+    : "This dashboard does not know the state \"" + stateWords(state) + "\", so it cannot tell whether the deployment can still be cancelled.";
+}
+
+// A phase of a deployment, and what started a run, in words: the Hub's own
+// but for a migration.
+function stepWords(name: string): string {
+  return name === "migrate" ? "database migration" : words(name);
+}
+
+// What a cancelled deployment leaves in the database, as the Hub says it in
+// `deploy.cancelled`.
+const PART_OF_A_MIGRATION = "A part of the changes may already be in the database, and the Hub does not undo them. The next deployment runs the migration again.";
+
+// The question before a deployment is cancelled. `migrated`: its migration has
+// succeeded.
+function cancelQuestion(state: string, migrated: boolean): string {
+  const question = "Cancel this deployment? Nothing of it is activated: the space goes on with what it serves now.";
+  if (state === "migrating") {
+    return question + " It is migrating the database. " + PART_OF_A_MIGRATION;
+  }
+  return migrated ? question + " The migration of this deployment succeeded, and its changes stay in the database." : question;
+}
+
+// The program of a version, in words: what it runs with, or was built with.
+function programWords(program: ProgramData | null | undefined, interpreter: string | null): string {
+  switch (program?.kind) {
+    case "built":
+      return "Rust " + (program.toolchain ?? "of a version that is not known");
+    case "elixir":
+      return "Elixir " + (program.elixir ?? "of a version that is not known") + (program.otp ? ", Erlang/OTP " + program.otp : "");
+    case "uploaded":
+      return "An uploaded program";
+    default:
+      return interpreter ?? "";
+  }
+}
+
+interface ProgramData {
+  kind: string;
+  toolchain?: string | null;
+  elixir?: string | null;
+  otp?: string | null;
+}
+
 // The page of the documentation that explains the Hub's error codes. Each
 // code has an entry whose anchor is the code without its dot (`auth.forbidden`
 // is `authforbidden`), as GitHub and the site make them. `dev` is the

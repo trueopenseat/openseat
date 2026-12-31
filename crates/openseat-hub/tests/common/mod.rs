@@ -824,7 +824,12 @@ pub fn delete_spaces_at(port: u16, host: &str, token: &str) {
             ),
         }
     }
-    // The units of instances and runs; the next test starts without them.
+    wait_for_units();
+}
+
+/// Waits a while, after spaces were deleted, for the units of instances and
+/// runs to end, so that the next test starts without them.
+pub fn wait_for_units() {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let listed = Command::new("systemctl")

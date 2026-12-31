@@ -124,7 +124,11 @@ pub fn mail_kind(trigger: RunTrigger, state: RunState) -> Option<MailKind> {
     match trigger {
         RunTrigger::Api | RunTrigger::Retry | RunTrigger::SelfAccess | RunTrigger::Schedule => {}
         // `Unknown` is never stored.
-        RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Refresh | RunTrigger::Unknown => {
+        RunTrigger::Deploy
+        | RunTrigger::Rollback
+        | RunTrigger::Migrate
+        | RunTrigger::Refresh
+        | RunTrigger::Unknown => {
             return None;
         }
     }
@@ -1016,7 +1020,11 @@ mod tests {
         }
         // The render of a deployment, or of a rollback: the person doing
         // it is watching.
-        for trigger in [RunTrigger::Deploy, RunTrigger::Rollback] {
+        for trigger in [
+            RunTrigger::Deploy,
+            RunTrigger::Rollback,
+            RunTrigger::Migrate,
+        ] {
             for state in RunState::ALL {
                 assert_eq!(mail_kind(trigger, state), None);
             }

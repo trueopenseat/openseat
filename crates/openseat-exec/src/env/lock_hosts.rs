@@ -6,6 +6,7 @@
 //! outside `repositories.allowed_hosts`.
 
 use crate::backend::EnvKind;
+use openseat_types::config::repository_port;
 use openseat_types::error::{Error, ErrorCode, Result};
 use std::collections::BTreeSet;
 
@@ -53,6 +54,8 @@ pub fn read(kind: EnvKind, text: &str) -> Result<LockInfo> {
         EnvKind::PythonPylock => read_pylock(text),
         EnvKind::RRenv => read_renv_lock(text),
         EnvKind::RustCargo => Err(super::rust_cargo::not_built_yet()),
+        // Read by `mix_lock`, which answers with another structure.
+        EnvKind::ElixirMix => Err(super::elixir_mix::built_in_two_phases()),
         // It has no lockfile.
         EnvKind::PrebuiltBinary => Err(super::uploaded_program_refused()),
     }
@@ -341,6 +344,37 @@ impl LockInfo {
         }
         Ok(())
     }
+}
+
+/// Which of the repositories of `hub.toml` a build cannot fetch from because
+/// their address names a port its proxy does not serve, and what to do; each
+/// is a key and its value. `ports` is `BuildSettings::proxy_ports`, which is
+/// 443 on a server. `None` when there is none.
+pub fn port_problem(repositories: &[(&str, &str)], ports: &[u16]) -> Option<String> {
+    let named: Vec<String> = repositories
+        .iter()
+        .filter(|(_, url)| {
+            repository_port(url).is_some_and(|port| !ports.iter().any(|p| u32::from(*p) == port))
+        })
+        .map(|(key, url)| format!("`{key}` is `{url}`"))
+        .collect();
+    (!named.is_empty()).then(|| {
+        format!(
+            "{}, and a build reaches port 443 only. The operator serves the repository on port \
+             443, for example behind a reverse proxy, and corrects the address in `hub.toml`",
+            named.join(", ")
+        )
+    })
+}
+
+/// Why nothing can be fetched from `repositories.r`, and what to do, if
+/// that is so. Otherwise its host.
+pub fn r_host(url: &str) -> std::result::Result<String, String> {
+    host_of(url).map_err(|why| {
+        port_problem(&[("repositories.r", url)], &[443]).unwrap_or_else(|| {
+            format!("`repositories.r` is `{url}`, which {why}; set it to an https URL")
+        })
+    })
 }
 
 /// The host of an `https` URL on the default port, lower-case. Anything

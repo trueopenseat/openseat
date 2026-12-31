@@ -20,13 +20,9 @@ pub enum Failure {
     /// The operation failed with one of the stable codes: on the server, or
     /// in a check the CLI makes with the same rules before it sends.
     Api(Box<ErrorBody>),
-    /// The server answered with an error whose code this release does not
-    /// know. It is shown as the server wrote it.
-    Unknown {
-        code: String,
-        message: String,
-        request_id: Option<String>,
-    },
+    /// The server answered with an error that has a word this release does
+    /// not know. It is shown as the server wrote it.
+    Unknown(Box<UnknownError>),
     /// The command was used wrongly, or the project directory is not ready.
     Usage(String),
     /// No token is stored for this server.
@@ -39,6 +35,30 @@ pub enum Failure {
     /// Another failure, with what to do next where the command knows it
     /// better than the code tells.
     Advised { failure: Box<Failure>, next: String },
+}
+
+/// An error with a word of a later release: its code, its phase or whose
+/// fault it is.
+#[derive(Debug)]
+pub struct UnknownError {
+    pub code: String,
+    pub message: String,
+    /// The whole of it, an object.
+    pub body: serde_json::Value,
+}
+
+impl UnknownError {
+    pub fn of(body: serde_json::Value) -> Self {
+        let text = |name: &str, none: &str| {
+            let text = body.get(name).and_then(|v| v.as_str());
+            text.unwrap_or(none).to_owned()
+        };
+        Self {
+            code: text("code", "unknown"),
+            message: text("message", "the server gave no reason"),
+            body,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Failure>;
@@ -64,8 +84,8 @@ impl Failure {
         match self {
             Failure::Api(body) if body.code.as_str().starts_with("auth.") => EXIT_NOT_ALLOWED,
             Failure::Api(_) => EXIT_FAILED,
-            Failure::Unknown { code, .. } if code.starts_with("auth.") => EXIT_NOT_ALLOWED,
-            Failure::Unknown { .. } => EXIT_FAILED,
+            Failure::Unknown(e) if e.code.starts_with("auth.") => EXIT_NOT_ALLOWED,
+            Failure::Unknown(_) => EXIT_FAILED,
             Failure::Usage(_) => EXIT_USAGE,
             Failure::NotSignedIn(_) => EXIT_NOT_ALLOWED,
             Failure::Unreachable(_) => EXIT_UNREACHABLE,
@@ -223,16 +243,7 @@ impl Output {
                 }
             },
             Failure::Api(body) => eprint!("{}", render_error(body)),
-            Failure::Unknown {
-                code,
-                message,
-                request_id,
-            } => {
-                eprintln!("error: {}: {}", clean(code), clean(message));
-                if let Some(id) = request_id {
-                    eprintln!("  request id: {}", clean(id));
-                }
-            }
+            Failure::Unknown(error) => eprint!("{}", render_unknown(error)),
             Failure::Usage(m) | Failure::NotSignedIn(m) | Failure::Unreachable(m) => {
                 eprintln!("error: {m}");
             }
@@ -245,13 +256,7 @@ impl Output {
 fn failure_json(failure: &Failure) -> Option<serde_json::Value> {
     Some(match failure {
         Failure::Api(body) => serde_json::json!({ "error": body }),
-        Failure::Unknown {
-            code,
-            message,
-            request_id,
-        } => serde_json::json!({ "error": {
-            "code": code, "message": message, "request_id": request_id,
-        } }),
+        Failure::Unknown(error) => serde_json::json!({ "error": error.body }),
         Failure::Usage(m) | Failure::NotSignedIn(m) | Failure::Unreachable(m) => {
             serde_json::json!({ "error": { "message": m } })
         }
@@ -272,28 +277,93 @@ pub fn print_json<T: Serialize>(value: &T) {
     }
 }
 
+/// The most lines an error's message is shown in. The last one holds all that
+/// comes after the others, at most [`MESSAGE_REST`] characters of it.
+const MESSAGE_LINES: usize = 20;
+const MESSAGE_REST: usize = 500;
+
 /// An error as a person reads it: the code first, then who has to act.
 pub fn render_error(body: &ErrorBody) -> String {
     render_with(body, suggestion(body.code))
 }
 
 fn render_with(body: &ErrorBody, next: Option<&str>) -> String {
-    let mut out = format!("error: {}: {}\n", body.code, clean(&body.message));
-    if let Some(phase) = body.phase {
-        out.push_str(&format!("  phase: {phase}\n"));
+    render(&Shown {
+        code: body.code.as_str(),
+        message: &body.message,
+        phase: body.phase.map(|p| p.as_str()),
+        fault: Some(fault_text(body.fault)),
+        next,
+        log_tail: body.log_tail.iter().map(String::as_str).collect(),
+        request_id: body.request_id.as_deref(),
+    })
+}
+
+/// An error with a word of a later release, by the words the Hub sent.
+fn render_unknown(error: &UnknownError) -> String {
+    let text = |name: &str| error.body.get(name).and_then(|v| v.as_str());
+    let tail = error.body.get("log_tail").and_then(|v| v.as_array());
+    render(&Shown {
+        code: &error.code,
+        message: &error.message,
+        phase: text("phase"),
+        fault: text("fault"),
+        next: None,
+        log_tail: tail
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l.as_str())
+            .collect(),
+        request_id: text("request_id"),
+    })
+}
+
+/// What is shown of an error.
+struct Shown<'a> {
+    code: &'a str,
+    message: &'a str,
+    phase: Option<&'a str>,
+    fault: Option<&'a str>,
+    next: Option<&'a str>,
+    log_tail: Vec<&'a str>,
+    request_id: Option<&'a str>,
+}
+
+fn render(error: &Shown<'_>) -> String {
+    // The first lines of a message stay lines, such as code to copy; what a
+    // very long one has after them is one line, and cut. They are set in
+    // deeper than the lines below, so that none passes for one of these.
+    let mut message = error.message.trim_end().splitn(MESSAGE_LINES, '\n');
+    let first = clean(message.next().unwrap_or_default());
+    let mut out = format!("error: {}: {first}\n", clean(error.code));
+    for (n, line) in message.enumerate() {
+        let rest = n + 2 == MESSAGE_LINES;
+        let cut = line.char_indices().nth(MESSAGE_REST).filter(|_| rest);
+        let line = match cut {
+            Some((at, _)) => format!("{} ... (`--json` shows all of it)", clean(&line[..at])),
+            None => clean(line),
+        };
+        let line = format!("    {line}");
+        out.push_str(line.trim_end());
+        out.push('\n');
     }
-    out.push_str(&format!("  code:  {}\n", body.code));
-    out.push_str(&format!("  fault: {}\n", fault_text(body.fault)));
-    if let Some(next) = next {
+    if let Some(phase) = error.phase {
+        out.push_str(&format!("  phase: {}\n", clean(phase)));
+    }
+    out.push_str(&format!("  code:  {}\n", clean(error.code)));
+    if let Some(fault) = error.fault {
+        out.push_str(&format!("  fault: {}\n", clean(fault)));
+    }
+    if let Some(next) = error.next {
         out.push_str(&format!("  next:  {next}\n"));
     }
-    if !body.log_tail.is_empty() {
+    if !error.log_tail.is_empty() {
         out.push_str("  log:\n");
-        for line in &body.log_tail {
+        for line in &error.log_tail {
             out.push_str(&format!("    | {}\n", clean(line)));
         }
     }
-    if let Some(id) = &body.request_id {
+    if let Some(id) = error.request_id {
         out.push_str(&format!("  request id: {}\n", clean(id)));
     }
     out
@@ -483,6 +553,24 @@ mod tests {
         assert!(text.contains("fault: bundle"), "{text}");
         assert!(text.contains("| gcc: error"), "{text}");
         assert!(text.contains("request id: 0193"), "{text}");
+    }
+
+    /// A message may hold lines to copy: they stay lines, set in so that none
+    /// passes for a line of the client's own.
+    #[test]
+    fn a_message_of_several_lines_is_shown_as_lines() {
+        let show = |message: &str| {
+            let body = ErrorBody::from(Error::new(ErrorCode::InstanceReadinessTimeout, message));
+            render_error(&body)
+        };
+        let text = show("not ready. Add:\n\nif x do\n  y\u{1b}[31m\r\nend\n");
+        let start = "error: instance.readiness_timeout: not ready. Add:\n\n    if x do\n      y [31m\n    end\n  code:";
+        assert!(text.starts_with(start), "{text}");
+        // A long one does not push everything else away.
+        let text = show(&"x\n".repeat(5000));
+        assert!(text.lines().count() < 40, "{}", text.lines().count());
+        assert!(text.len() < 2000, "{}", text.len());
+        assert!(text.contains("... (`--json` shows all of it)\n"), "{text}");
     }
 
     #[test]

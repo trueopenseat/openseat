@@ -396,6 +396,39 @@ async fn a_run_past_its_time_limit_is_ended_by_the_next_hub_that_looks() {
     second.remove_run(&run).await.unwrap();
 }
 
+/// A run past its time limit is asked to end, and has the stop time of a
+/// run to do so before it is ended by force, as on the other backends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_past_its_time_limit_is_asked_to_end_first() {
+    use openseat_exec::conformance::runs;
+    use openseat_types::spec::{RunEnd, RunStatus};
+    let fixture = Fixture::new();
+    let mut spec = fixture
+        .harness
+        .run_spec("trap 'echo asked; exit 0' TERM; while :; do sleep 0.1; done");
+    spec.timeout = openseat_types::units::Duration::from_secs(1);
+    let backend = fixture.backend();
+    let run = backend.start_run(spec).await.unwrap();
+    let status = runs::wait_ended(&backend, &run, Duration::from_secs(8)).await;
+    assert!(
+        matches!(
+            status,
+            RunStatus::Ended {
+                end: RunEnd::TimedOut,
+                ..
+            }
+        ),
+        "{status:?}"
+    );
+    let log = fixture
+        .layout
+        .run_logs()
+        .join(format!("{}.log", run.run_id));
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(log.contains("asked"), "{log}");
+    backend.remove_run(&run).await.unwrap();
+}
+
 /// The next Hub ends a run past its time limit. When the record of that
 /// end cannot be written, the end is still the answer, at the first look
 /// and at every later one (C123(5)): a later look finds the process gone

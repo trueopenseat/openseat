@@ -4590,6 +4590,14 @@ impl crate::backend::Environments for PodmanBackend {
         )
     }
 
+    // What the kind does not build is refused by `refused_on_image`.
+    fn able_to_build(
+        &self,
+        _: &openseat_types::plan::EnvironmentPlan,
+    ) -> crate::backend::BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn refused_on_image(
         &self,
         plan: &openseat_types::plan::EnvironmentPlan,

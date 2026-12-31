@@ -474,6 +474,14 @@ impl Environments for SocketBackend {
             .plan_on_image(plan, bundle_dir, space, steps, bundle, image)
     }
 
+    fn refused_on_image(&self, plan: &EnvironmentPlan, steps: &[PlanStep]) -> Result<()> {
+        self.inner.refused_on_image(plan, steps)
+    }
+
+    fn able_to_build(&self, plan: &EnvironmentPlan) -> BoxFuture<'_, Result<()>> {
+        self.inner.able_to_build(plan)
+    }
+
     fn check_binary(
         &self,
         bundle_dir: &Path,
@@ -601,6 +609,16 @@ mod tests {
         assert_eq!(checked.code, ErrorCode::BinaryTooLarge);
         let wrapped = check(&backend).unwrap_err();
         assert_eq!(wrapped.code, checked.code, "{wrapped}");
+
+        // Whether the backend can build at all, asked at plan.
+        fake.set_unable_to_build(openseat_types::error::Error::new(
+            ErrorCode::PlanToolUnavailable,
+            "the helper is of an earlier release",
+        ));
+        let unable = backend.able_to_build(&plan).await.unwrap_err();
+        assert!(unable.message.contains("earlier release"), "{unable}");
+        let refused = backend.refused_on_image(&plan, &[]).unwrap_err();
+        assert!(refused.message.contains("earlier release"), "{refused}");
     }
 
     /// [C22] A unit of a remote kind has no socket here: the wrapper binds

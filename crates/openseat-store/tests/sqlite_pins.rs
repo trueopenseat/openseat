@@ -218,6 +218,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "e910ac77bfcf3f070ed2c8fa3e111148b884824e824c95a5040b00b07101da1a",
     ),
     (
+        "migrations/sqlite/0042_generated_values.sql",
+        0,
+        "a17f86e509e84094a79c0d29025ec84f063d2b37ccd8bc76c8eb253239329c0d",
+    ),
+    (
         "src/sqlite/accounts.rs",
         66,
         "f431c017be4927ddd5a9ded36d10f540152a0baa8987dfc97ae32d74987ede2d",
@@ -244,8 +249,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/deploys.rs",
-        41,
-        "aaedd8856a7c5656da7cada80f9dcfb0452032455effa77312ad5d6bc0da2a95",
+        42,
+        "d116a616771f3b674f82e46216447a8b4bfff691991e3ce8ee36e6c46b3fea64",
     ),
     (
         "src/sqlite/environments.rs",
@@ -266,6 +271,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "src/sqlite/galaxies.rs",
         47,
         "31aef36635d38d45b467eedddf73818f2f7a5fa99759029cc28d79145f97c448",
+    ),
+    (
+        "src/sqlite/generated.rs",
+        5,
+        "39308522ccf0a092fee4f1cbe36b18d52878d9c63b235a6f7d8b7456bad9d28a",
     ),
     (
         "src/sqlite/hooks.rs",
@@ -359,8 +369,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/runs.rs",
-        52,
-        "9f32c56f3d843aa1339b6c6acf5e1bce061eeb1788ace98c2eafb74b18ce3eff",
+        53,
+        "e8d4111cd796002ea5f552f4fa262939d2c73ecdd0b61075f12e665fc7f8807f",
     ),
     (
         "src/sqlite/safeguards.rs",
@@ -389,8 +399,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/spaces.rs",
-        97,
-        "c566ed693867ef031c6051f061a8f48043f4f1891fcb68ec83e3c64292b3cec2",
+        99,
+        "13b123c907a7654d5ea68d4fd8a5c85d5dc25d40be05a3380a15f07537ee05fe",
     ),
     (
         "src/sqlite/variants.rs",

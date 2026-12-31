@@ -35,6 +35,17 @@ pub const TOKEN_SCOPES_SERIAL: u32 = 1;
 /// never be greater than `SERIAL`.
 pub const PREBUILT_KINDS_SERIAL: u32 = 2;
 
+/// The serial of the first release whose members build and start
+/// `elixir_mix` environments (EL-20). It is a plain number and does not
+/// follow [`SERIAL`]: the pieces of EL3 to EL5 arrive in builds of serial 2,
+/// before any release of that serial. The value fails open, as
+/// [`PREBUILT_KINDS_SERIAL`] does: one that is too low lets a deployment pass
+/// while a member runs a release that does not know the kind. So a release of
+/// serial 2 must have all of them; if they come later, its release step raises
+/// this number to that release's serial, and nothing else reminds of it. No
+/// release after that changes it. It can never be greater than `SERIAL`.
+pub const ELIXIR_KINDS_SERIAL: u32 = 2;
+
 /// The serial of the first release whose members know galaxies (DL-6). It
 /// is frozen: a plain number, which no later release changes.
 pub const GALAXIES_SERIAL: u32 = 2;
@@ -109,6 +120,7 @@ mod tests {
         for (what, serial) in [
             ("PREBUILT_KINDS_SERIAL", PREBUILT_KINDS_SERIAL),
             ("GALAXIES_SERIAL", GALAXIES_SERIAL),
+            ("ELIXIR_KINDS_SERIAL", ELIXIR_KINDS_SERIAL),
         ] {
             assert_eq!(serial, 2, "{what}");
         }
@@ -127,6 +139,11 @@ mod tests {
     #[test]
     fn the_serial_of_galaxies_is_not_above_this_release() {
         assert_eq!(GALAXIES_SERIAL.max(SERIAL), SERIAL);
+    }
+
+    #[test]
+    fn the_serial_of_elixir_is_not_above_this_release() {
+        assert_eq!(ELIXIR_KINDS_SERIAL.max(SERIAL), SERIAL);
     }
 
     #[test]

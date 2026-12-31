@@ -1,16 +1,20 @@
 //! `openseat deploy`: bundle, upload, deploy, and follow to the end.
 
 use super::{Ctx, read_project};
+use crate::answers::{
+    Deployment, DeploymentEnd, DeploymentEvent, failure_of, is_migrate, phase_note, state_word,
+};
 use crate::bundle::{self, RustProject, human_size};
 use crate::client::{Auth, Client, Payload};
 use crate::config::{DeployedSources, RememberedSource};
 use crate::output::{self, Failure, Output, Result};
 use openseat_types::api::bundles::{Bundle, bundles_path};
 use openseat_types::api::deployments::{
-    CreateDeployment, Deployment, DeploymentLogEvent, DeploymentLogQuery, DeploymentState,
-    PhaseStatus, ResultEvent, deployment_path, deployments_path, log_path,
+    CreateDeployment, DeploymentLogQuery, DeploymentState, PhaseStatus, deployment_path,
+    deployments_path, log_path,
 };
 use openseat_types::api::galaxies::spaces_path;
+use openseat_types::api::roles::Answered;
 use openseat_types::api::sources::{ExpectedSource, Source, source_path};
 use openseat_types::api::spaces::{self, CreateSpace, Space, SpaceState, space_path};
 use openseat_types::api::users::{self, User};
@@ -22,6 +26,8 @@ use openseat_types::project::ProjectFile;
 use openseat_types::settings::check_env_name;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(clap::Args)]
@@ -87,13 +93,14 @@ fn seconds(duration: Duration) -> String {
     format!("{:.1}s", duration.as_secs_f64())
 }
 
-fn phase_line(out: &Output, phase: Phase, status: &str, took: Option<Duration>) {
+/// `note`: what is said behind the status, such as the time it took.
+fn phase_line(out: &Output, phase: &str, status: &str, note: Option<String>) {
     out.progress(
         format!(
             "{:<9} {:<7} {}",
-            phase.as_str(),
-            status,
-            took.map(seconds).unwrap_or_default()
+            output::clean(phase),
+            output::clean(status),
+            note.unwrap_or_default()
         )
         .trim_end(),
     );
@@ -217,49 +224,63 @@ struct Follow {
     last_id: Option<String>,
     last_number: Option<u64>,
     tail: VecDeque<String>,
-    started: Vec<(Phase, Instant)>,
+    started: Vec<(String, Instant)>,
+    /// Whether the database is being migrated now. Ctrl-C reads it.
+    migrating: Arc<AtomicBool>,
 }
 
 impl Follow {
-    fn show(&mut self, out: &Output, event: &DeploymentLogEvent) {
+    fn show(&mut self, out: &Output, event: DeploymentEvent) {
         match event {
-            DeploymentLogEvent::Phase(phase) => match phase.status {
-                PhaseStatus::Started => {
+            DeploymentEvent::Phase(phase) => {
+                let started = phase.status == Answered::Known(PhaseStatus::Started);
+                // A status of a later release need not be the end of it.
+                let goes_on = started || phase.status.known().is_none();
+                self.migrating
+                    .store(goes_on && is_migrate(&phase.name), Ordering::SeqCst);
+                if started {
+                    let note = phase_note(&phase.name).map(|note| format!("({note})"));
+                    phase_line(out, &phase.name, "...", note);
                     self.started.push((phase.name, Instant::now()));
-                    phase_line(out, phase.name, "...", None);
+                    return;
                 }
-                status => {
-                    let took = phase.duration_ms.map(Duration::from_millis).or_else(|| {
-                        self.started
-                            .iter()
-                            .rev()
-                            .find(|(name, _)| *name == phase.name)
-                            .map(|(_, at)| at.elapsed())
-                    });
-                    let word = if status == PhaseStatus::Succeeded {
-                        "done"
-                    } else {
-                        "failed"
-                    };
-                    phase_line(out, phase.name, word, took);
-                }
-            },
-            DeploymentLogEvent::Line(line) => {
-                let text = output::clean(&line.text);
+                let took = phase.duration_ms.map(Duration::from_millis).or_else(|| {
+                    // A word of a later release need not be an end.
+                    phase.status.known()?;
+                    self.started
+                        .iter()
+                        .rev()
+                        .find(|(name, _)| *name == phase.name)
+                        .map(|(_, at)| at.elapsed())
+                });
+                let word = match &phase.status {
+                    Answered::Known(PhaseStatus::Succeeded) => "done",
+                    Answered::Known(_) => "failed",
+                    Answered::Unknown(word) => word,
+                };
+                phase_line(out, &phase.name, word, took.map(seconds));
+            }
+            DeploymentEvent::Line(line) => {
+                let text = output::clean(&line);
                 out.progress(&format!("  | {text}"));
                 if self.tail.len() == TAIL_LINES {
                     self.tail.pop_front();
                 }
                 self.tail.push_back(text);
             }
-            DeploymentLogEvent::Result(_) => {}
+            DeploymentEvent::Result(_) => {}
         }
     }
 }
 
 /// Follows a deployment's log to its `result` event, reconnecting when the
 /// connection ends early.
-fn follow_log(client: &Client, out: &Output, id: DeploymentId) -> Result<(ResultEvent, Follow)> {
+fn follow_log(
+    client: &Client,
+    out: &Output,
+    id: DeploymentId,
+    migrating: Arc<AtomicBool>,
+) -> Result<(DeploymentEnd, Follow)> {
     let path = format!(
         "{}{}",
         log_path(id),
@@ -272,6 +293,7 @@ fn follow_log(client: &Client, out: &Output, id: DeploymentId) -> Result<(Result
         last_number: None,
         tail: VecDeque::new(),
         started: Vec::new(),
+        migrating,
     };
     let mut failed_connects = 0;
     // Set once the deployment is known to have ended: the next connection
@@ -283,13 +305,13 @@ fn follow_log(client: &Client, out: &Output, id: DeploymentId) -> Result<(Result
                 failed_connects = 0;
                 state.position = 0;
                 while let Ok(Some(frame)) = stream.next_frame() {
-                    let Ok(Some(event)) = DeploymentLogEvent::from_frame(&frame) else {
+                    let Some(event) = DeploymentEvent::from_frame(&frame) else {
                         // An event type of a later release, or one that
                         // cannot be read: skipped, as the API asks.
                         continue;
                     };
                     state.position += 1;
-                    if let DeploymentLogEvent::Result(result) = event {
+                    if let DeploymentEvent::Result(result) = event {
                         return Ok((result, state));
                     }
                     // A server that resumes after `Last-Event-ID` numbers
@@ -309,7 +331,7 @@ fn follow_log(client: &Client, out: &Output, id: DeploymentId) -> Result<(Result
                         state.last_number = number;
                         state.last_id = frame.id.clone();
                     }
-                    state.show(out, &event);
+                    state.show(out, event);
                 }
             }
             Err(failure @ Failure::Unreachable(_)) => {
@@ -324,7 +346,7 @@ fn follow_log(client: &Client, out: &Output, id: DeploymentId) -> Result<(Result
             // The whole log was read and had no result: the record says how
             // it ended.
             return Ok((
-                ResultEvent {
+                DeploymentEnd {
                     state: deployment.state,
                     error: deployment.error,
                 },
@@ -334,7 +356,7 @@ fn follow_log(client: &Client, out: &Output, id: DeploymentId) -> Result<(Result
         let pause = Duration::from_millis(200 * (1 << failed_connects.min(5)));
         std::thread::sleep(pause.min(Duration::from_secs(5)));
         match client.get::<Deployment>(&deployment_path(id)) {
-            Ok(deployment) if deployment.state.is_terminal() => ended = Some(deployment),
+            Ok(deployment) if deployment.is_over() => ended = Some(deployment),
             Ok(_) => {}
             Err(failure @ Failure::Unreachable(_)) => {
                 failed_connects += 1;
@@ -353,27 +375,46 @@ fn follow_hint(id: DeploymentId) -> String {
     )
 }
 
+/// What Ctrl-C says: nothing is cancelled by it.
+fn stopped_hint(id: DeploymentId, migrating: bool) -> String {
+    let mut hint = format!(
+        "{} It can be cancelled in the dashboard, on the deployment's own screen.",
+        follow_hint(id)
+    );
+    if migrating {
+        hint.push_str(
+            " It is migrating the database: after a cancel, a part of the changes may already be \
+             in the database, and the Hub does not undo them.",
+        );
+    }
+    hint
+}
+
 /// Follows a deployment to its end and reports how it ended.
 fn follow(ctx: &Ctx, client: &Client, deployment: &Deployment, had_version: bool) -> Result<()> {
     let id = deployment.id;
-    let hint = follow_hint(id);
+    let migrating = Arc::new(AtomicBool::new(false));
+    let now = migrating.clone();
     // Ctrl-C ends the CLI, not the deployment. A handler that cannot be
     // installed changes nothing about that.
     let _ = ctrlc::set_handler(move || {
+        let hint = stopped_hint(id, now.load(Ordering::SeqCst));
         eprintln!("\nStopped following. {hint}");
         std::process::exit(130);
     });
-    let (result, state) = follow_log(client, &ctx.out, id).inspect_err(|_| {
+    let (result, state) = follow_log(client, &ctx.out, id, migrating).inspect_err(|_| {
         eprintln!("{}", follow_hint(id));
     })?;
     // The record has the version number; the result event does not.
     let record = client.get::<Deployment>(&deployment_path(id)).ok();
 
-    if result.state == DeploymentState::Succeeded {
+    let ended = result.state.known();
+    if ended == Some(DeploymentState::Succeeded) {
         let space = client.get::<Space>(&space_path(&deployment.space));
-        let record = record.unwrap_or_else(|| Deployment {
-            state: result.state,
-            ..deployment.clone()
+        let record = record.unwrap_or_else(|| {
+            let mut record = deployment.clone();
+            record.state = result.state;
+            record
         });
         if ctx.out.json {
             output::print_json(&record);
@@ -399,30 +440,53 @@ fn follow(ctx: &Ctx, client: &Client, deployment: &Deployment, had_version: bool
     }
 
     let recorded = record.as_ref().and_then(|d| d.error.clone());
-    let mut error: ErrorBody = result.error.or(recorded).unwrap_or_else(|| {
-        if result.state == DeploymentState::Cancelled {
-            Error::new(ErrorCode::DeployCancelled, "The deployment was cancelled.").into()
-        } else {
-            Error::new(
+    let mut error = result.error.or(recorded).unwrap_or_else(|| {
+        let (code, message) = match &result.state {
+            Answered::Known(DeploymentState::Cancelled) => (
+                ErrorCode::DeployCancelled,
+                "The deployment was cancelled.".to_owned(),
+            ),
+            Answered::Known(_) => (
                 ErrorCode::DeployInterrupted,
-                "The deployment failed and the server gave no reason.",
-            )
-            .into()
-        }
+                "The deployment failed and the server gave no reason.".to_owned(),
+            ),
+            Answered::Unknown(_) => (
+                ErrorCode::DeployInterrupted,
+                format!(
+                    "the deployment ended in the state `{}`, which this `openseat` does not \
+                     know, and the server gave no reason",
+                    state_word(&result.state)
+                ),
+            ),
+        };
+        serde_json::json!(ErrorBody::from(Error::new(code, message)))
     });
-    if error.phase.is_none() {
-        error.phase = record.as_ref().and_then(|d| d.phase);
+    if !error.is_object() {
+        // Of a later release, or of no Hub: what it says is kept.
+        let message = match error {
+            serde_json::Value::String(text) => text,
+            other => other.to_string(),
+        };
+        error = serde_json::json!({ "code": "unknown", "message": message });
     }
-    if error.log_tail.is_empty() {
-        error.log_tail = state.tail.into_iter().collect();
+    if error["phase"].is_null() {
+        error["phase"] = record.as_ref().and_then(|d| d.phase.clone()).into();
+    }
+    if error["log_tail"].as_array().is_none_or(Vec::is_empty) {
+        error["log_tail"] = state.tail.into_iter().collect::<Vec<_>>().into();
     }
     if had_version && !ctx.out.json {
+        let how = match ended {
+            Some(DeploymentState::Cancelled) => "was cancelled",
+            Some(_) => "failed",
+            None => "did not succeed",
+        };
         eprintln!(
-            "The deployment failed. The version that was active before stays active: the \
+            "The deployment {how}. The version that was active before stays active: the \
              space keeps serving what it served."
         );
     }
-    Err(error.into())
+    Err(failure_of(error))
 }
 
 pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
@@ -441,13 +505,22 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
     check_locally(&file)?;
     let rust = RustProject::of(&file);
     let binary = rust.and_then(|r| r.binary);
-    let tree = bundle::walk_with(&args.dir, rust)?;
+    let tree = bundle::walk_project(&args.dir, &file)?;
     if tree.cargo_target {
         let except = binary
             .filter(|b| b.starts_with("target/") && tree.has(b))
             .map(|b| format!(", except {b}"))
             .unwrap_or_default();
         eprintln!("Left out target/{except}: Cargo builds there.");
+    }
+    if let Some((last, others)) = tree.mix_made.split_last() {
+        let others = match others {
+            [] => String::new(),
+            others => format!("{} and ", others.join(", ")),
+        };
+        eprintln!(
+            "Left out {others}{last}: the Hub's build of an Elixir project uses none of these."
+        );
     }
     for path in &tree.secrets {
         eprintln!(
@@ -517,7 +590,8 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
     let uploaded = match upload {
         Ok(uploaded) => uploaded,
         Err(Failure::Api(mut body)) => {
-            phase_line(&ctx.out, Phase::Upload, "failed", Some(started.elapsed()));
+            let took = Some(seconds(started.elapsed()));
+            phase_line(&ctx.out, Phase::Upload.as_str(), "failed", took);
             body.phase.get_or_insert(Phase::Upload);
             return Err(Failure::Api(body));
         }

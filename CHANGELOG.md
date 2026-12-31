@@ -9,12 +9,171 @@ evaluation and development on a machine where every publisher is trusted.
 See the status in [docs/status.md](./docs/status.md) and the known
 limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
+### A value the Hub makes for a space
+
+- A space of the type `elixir` gets a `SECRET_KEY_BASE` that the Hub makes when
+  it is first needed. It is the same for every version, on every node, and is
+  never shown. A secret or a plain variable of that name is used in its place.
+  The answer of `GET /api/v1/spaces/{name}/secrets` has a new field,
+  `provided_by_hub`, with the name while the Hub's value is in use; it is left
+  out for every other space. See
+  [docs/content-types.md](./docs/content-types.md#elixir).
+- Migration 42 adds the table `space_generated_values` for such values, which
+  are kept sealed and are not among the space's secrets.
+  `openseat-hub rotate-keys` seals it again and says how many it did; it leaves
+  and names one that does not open, and goes on. The safeguards of an
+  unprotected backend do not count these values. The value goes with its space;
+  `db copy` and a backup carry it. What a node without this migration does
+  beside it is in
+  [docs/upgrade.md](./docs/upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-52e2).
+
+### Migrations in the CLI and the dashboard
+
+- `openseat deploy` shows the phase of a migration as "migrating the database",
+  and `openseat runs` its run as "database migration", as the dashboard does.
+  After Ctrl-C, `openseat deploy` also says that the deployment can be
+  cancelled in the dashboard.
+- The dashboard can cancel a deployment, on its own screen, for who holds
+  `space.deploy`. It asks first, and says during a migration that a part of
+  the changes may already be in the database.
+- A version of an Elixir space shows the versions of Elixir and Erlang/OTP. In
+  the API it has the new kind `elixir` of `program`, with `elixir` and `otp`,
+  and its `interpreter_version` holds both. See
+  [docs/upgrade.md](./docs/upgrade.md#the-versions-of-elixir-and-erlangotp).
+- `openseat secrets list` and the dashboard's Secrets part name a value that
+  the Hub provides, such as `SECRET_KEY_BASE`. The JSON of `secrets list` has
+  the field `provided_by_hub` then.
+- The dashboard shows a long message, or one with several lines, whole and with
+  its line breaks. It was cut at 400 characters.
+- The CLI goes on when a newer Hub names a state, a phase or an error code of a
+  deployment or a run that it does not know, and shows the name. The command
+  failed with an unreadable answer before. An error that has such a word keeps
+  its phase, its log and all its fields.
+- A cancelled deployment is no longer called failed by `openseat deploy`.
+- When the CLI says that an answer of the server could not be read, it leaves
+  control characters out, as in its other messages.
+
 ### Elixir builds
 
+- The disk limit and the free space of an Elixir build on a `systemd` backend
+  are now also checked while `openseat-helper` ends what a command left
+  running, and once more after that. Such processes could fill the disk until
+  the build's time was over. Rust builds are measured as before.
+- With an `[[interpreters.elixir]]` entry, `openseat-hub check` also reports a
+  missing `openseat-mix` and, on a `systemd` backend, a running
+  `openseat-helper` of an earlier release as problems, and warns when `git` is
+  missing. It compares the toolchain with the real places of the Hub's
+  directories, so it finds one inside a directory that is configured by a link.
+- [docs/phoenix.md](./docs/phoenix.md) is a guide from a new Phoenix project to
+  its open page: the server's Elixir and Erlang, SQLite and PostgreSQL,
+  migrations, several instances, and what does not build.
+- A deployment can run a command of the new version once, before that
+  version's first instance starts. It is for the function that changes an
+  Elixir project's database. The version before serves meanwhile and stays
+  active when the command fails (`deploy.migration_failed`) or takes longer
+  than `elixir.migrate_timeout` (`deploy.migration_timeout`). A rollback, a
+  rebuild, a restart and a change of settings or secrets do not run it. The
+  deployment has the new state `migrating` and the new phase `migrate`, and
+  the run has the new trigger `migrate`. A migration runs only while its
+  deployment does, on every node, and two migrations of one space never run
+  at the same time. One that waits says so in the deployment's log. A version
+  whose migration has not succeeded is not listed, and a rollback to it is
+  refused (`deploy.migration_failed`, HTTP 409).
+- On the `process` backend, a run past its time limit is now asked to end
+  (`SIGTERM`) and has 10 seconds before it is ended by force, as on the
+  `systemd` backend. It was ended by force at once.
+- The last output of a run is no longer lost from a deployment's log when it
+  comes just before the end of the run or has no line end. This is so for the
+  render of a deployment too.
+- `openseat init` prints the lines an Elixir project needs to listen on the
+  socket the Hub names, with the project's own names, and changes none of its
+  files. A deployment whose Elixir instance is not ready in time shows the
+  lines in its message. See
+  [docs/content-types.md](./docs/content-types.md#elixir).
+- `openseat init` says when an ignore rule leaves out `config/releases.exs`, as
+  it does for `config/runtime.exs`, and says it to a Plug project as well.
+- For a project with SQLite that reads `DATABASE_PATH`, as Phoenix generates it,
+  `openseat init` also prints the lines that put the database's file into the
+  space's data directory. With `--json` they are in `database_lines`.
+- The log of a Rust or Elixir build says `compile  network closed` on a
+  `systemd` backend only. On a `process` backend, which does not close the
+  network to the compile, it says so: `compile  this backend does not close the
+  network`.
+- [docs/content-types.md](./docs/content-types.md#elixir) shows the changes with
+  which a Phoenix project works under a path, in `same-origin` mode.
+- The message of a failed Rust or Elixir compile no longer says of every
+  backend that the build has no network: only `systemd` closes it.
+- `openseat deploy` leaves `deps/`, `_build/` and `.elixir_ls/` at the top, and
+  `erl_crash.dump` in any directory, out of the bundle of a space of the type
+  `elixir`. For other types they are sent as before.
+- The message of an error that the CLI prints may now have several lines, at
+  most 20. The first line begins with `error: ` and the code as before. A
+  script should use `--json`, which gives the whole message.
+- A build that is cancelled, or stopped by the deployment's time limit, no
+  longer leaves its scratch directory until the Hub starts again. This is so
+  for every kind of environment.
+- On a `systemd` or `process` backend the Hub builds an environment of
+  `elixir_mix(...)`: it fetches the packages that `mix.lock` names, then
+  compiles them, the project and its assets, and keeps the release that
+  `mix release` makes. The limits are those of `[builds.elixir]`. A step that
+  fails says what to change, for example an asset tool that is not listed.
+- On a `systemd` backend the project's code runs in a unit without a network,
+  as a user of the build's own. `openseat-helper` must be of this release: with
+  an older one a deployment of Elixir ends in its plan with
+  `plan.tool_unavailable`, and the message names the helper. Upgrade it
+  together with the Hub.
 - The package and the image hold a new program,
-  `/usr/lib/openseat/openseat-mix`. It will fetch the packages of an Elixir
-  build, check them against `mix.lock` and unpack them inside the build's
-  sandbox. No content type uses it yet.
+  `/usr/lib/openseat/openseat-mix`. It fetches the packages of an Elixir
+  build, checks them against `mix.lock` and unpacks them, in the first of the
+  build's two steps.
+- `openseat-helper` can run the two steps of an Elixir build, each in a unit
+  of its own: fetching without Elixir, and compiling without a way to the
+  network. It accepts only a toolchain that `[[interpreters.elixir]]` lists
+  and applies the limits of `[builds.elixir]`. The helper's protocol is now
+  version 10; requests for everything else are written as before.
+- The built-in content type `elixir`, for Phoenix, Phoenix LiveView and Plug.
+  `openseat init` offers it for a project whose `mix.lock` names `phoenix`,
+  `bandit` or `plug_cowboy`. It is built on a `systemd` or `process` backend.
+  A slot is a session, and a space has one instance unless it sets
+  `max_instances`. `[runtime] migrate` names the function that a deployment
+  runs once. See [docs/content-types.md](./docs/content-types.md#elixir).
+- An instance of a release gets `RELEASE_TMP`, a private directory that is
+  gone with the instance. A run in an Elixir environment gets one too, which
+  is gone with the run.
+- A content type of the operator can let a text setting be empty, with
+  `setting(type = "string", allow_empty = True)`. This part is unstable.
+- An operator's own content type named `elixir` is no longer loaded, because
+  the name is now that of a built-in type. Give it another name.
+
+### Refusals at plan
+
+- Fixed: content that a `podman` or `kubernetes` backend does not build, such
+  as Rust, Elixir, or a content type with build steps, was refused only after
+  the deployment's plan had succeeded. It is now refused in the plan, as
+  [docs/troubleshooting.md](./docs/troubleshooting.md#plantool_unavailable)
+  says.
+
+### Package repositories on another port than 443
+
+- A build reaches port 443 only, but `repositories.cargo`, `repositories.hex`
+  and the `index` of a `[[repositories.cargo_registries]]` entry may name
+  another port. A project that would fetch from such an address is now refused
+  before its build, with a message that names the key and says what to do:
+  serve the repository on port 443, for example behind a reverse proxy, or
+  vendor the packages of a Rust project. Such a build failed before too, later.
+  The Hub still starts with such an address, and a vendored Rust project
+  still builds.
+- `openseat-hub check` names each such key as a problem, once a Rust or an
+  Elixir toolchain is listed.
+- Fixed: when a build was refused a connection to another port, the message
+  asked the operator to add `<host>:<port>` to `repositories.allowed_hosts`,
+  which takes no port. It now says what helps.
+
+### Units that start at the same time
+
+- Fixed: on a `systemd` backend, an instance or a run with network access could
+  fail with "cannot write `.../resolv.conf`: No such file or directory" when
+  another one started at the same moment. The run was then recorded as lost.
 
 ### Published outputs on an installed Hub
 
@@ -303,6 +462,17 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Fixes
 
+- A first deployment that failed no longer says that "the previous version is
+  still active": it says that no version of the space is active yet. The lines
+  that an Elixir project needs for its socket now stand at the end of the
+  message, also when the migration succeeded, so they can be copied.
+- Who cancels the run of a deployment's migration cancels the deployment
+  (`deploy.cancelled`). It ended as `deploy.migration_failed`, a fault of the
+  bundle.
+- The housekeeping keeps `runs_kept` migrations of a service too, so a smaller
+  number counts before the next migration. The record of a migration is kept
+  while only it shows that a stored version has migrated: on several nodes,
+  such a version could be refused for a rollback and removed.
 - A Rust build gets the time that `builds.rust.timeout` says, an hour by
   default. The restore step of a deployment ended after `builds.timeout` and
   five minutes, 35 minutes by default, and with it any longer Rust build. The
@@ -361,6 +531,19 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   attachment's `state`, a Podman run's state) read as one sentence again,
   and a test keeps it so. A build pod on Kubernetes no longer gets the Hub's
   own `SSL_CERT_FILE`, a path on the Hub's machine.
+- With several nodes, a deployment that is cancelled at another node than the
+  one that drives it ends as `cancelled` (`deploy.cancelled`) and is stopped
+  there, with its build or its migration. It ended as `failed` with
+  `deploy.interrupted`, and the other node went on until its next step. When
+  the node that drove it no longer answers, it still ends as interrupted.
+- A node that was declared gone and comes back no longer removes a version
+  that a newer deployment of the space has counted. The newer deployment could
+  fail with "the version's number changed while it was started".
+- A migration that a returning node could neither stop nor record is stopped
+  again until it ends. Its run stayed `running` until the Hub was restarted,
+  and held the space's next migrations.
+- The debug output of the types that hold the environment of an instance or a
+  run shows the names of the variables and no value.
 
 ### Changes
 
@@ -368,9 +551,15 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   tools that build a project's assets (`[[elixir.tools]]`), the Hex repository
   (`repositories.hex`), the limits of a build (`[builds.elixir]`) and
   `elixir.migrate_timeout`. `openseat-hub check` examines what is listed, and
-  `openseat-hub detect-interpreters` finds Elixir in `/usr` and `/opt`. Nothing
-  is built with them yet. In a cluster, upgrade every node before you set one:
-  an older Hub or helper refuses a file with a key it does not know.
+  `openseat-hub detect-interpreters` finds Elixir in `/usr` and `/opt`. In a
+  cluster, upgrade every node before you set one: an older Hub or helper
+  refuses a file with a key it does not know.
+- A content type of the operator can name an Elixir project as its environment
+  with `elixir_mix(...)`, and read the listed versions from
+  `ctx.platform.elixir`
+  ([docs/content-type-authoring.md](docs/content-type-authoring.md)). Both are
+  unstable parts. The Hub reads `mix.lock`, chooses the toolchain and computes
+  the environment's key. The keys of all other environments are the same.
 - Galaxies: a group of spaces that belongs to a team, with members and
   roles of its own ([docs/galaxies.md](docs/galaxies.md)). An administrator
   makes one with `openseat galaxy create`. `openseat deploy --galaxy` makes

@@ -18,6 +18,26 @@ use std::time::Duration;
 
 const MAIN_V2: &str = "# second version\n";
 
+/// A backend that cannot build the environment, such as a `systemd` one with
+/// a helper of an earlier release, says so in the plan: nothing is restored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backend_that_cannot_build_the_environment_refuses_at_plan() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    let why = "this server's openseat-helper is of an earlier release";
+    hub.fake
+        .set_unable_to_build(Error::new(ErrorCode::PlanToolUnavailable, why));
+    let project = project("sales", "");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_PY)).await;
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Failed);
+    let error = hub.deployer.deployment_error(&ended).unwrap();
+    assert_eq!(error.code, ErrorCode::PlanToolUnavailable);
+    assert_eq!(error.phase, Some(Phase::Plan));
+    assert!(error.message.contains(why), "{}", error.message);
+    assert!(hub.fake.prepared().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_first_deployment_goes_through_every_state_and_serves() {
     let hub = Hub::new().await;

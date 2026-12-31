@@ -201,6 +201,11 @@ rules, the Git source, the integrations and the
 *   Its instances are replaced, because they get the variables of the galaxy.
     The code is not deployed again.
 
+An Elixir application also keeps the `SECRET_KEY_BASE` that the Hub made for
+it, which signs its cookies. Who published to the space before may have read
+it from the running application. Look at
+[When somebody leaves](#when-somebody-leaves).
+
 The move is refused while a deployment or another change of the space is under
 way (`deploy.in_progress`), when the galaxy has as many spaces as it may have
 (`galaxy.at_limit`), and while an integration uses the owner's own account
@@ -246,12 +251,17 @@ says yes, the galaxy can still change the space, or withdraw the offer and
 make it again; he is not asked again. What the command names after he has
 accepted is what he has.
 
+The `SECRET_KEY_BASE` that the Hub made for an Elixir application stays too,
+and neither the offer nor the command names it. A former publisher may know
+it. Bob replaces it with a value of his own:
+`openseat secrets set SECRET_KEY_BASE`.
+
 ### When somebody leaves
 
 Remove the account from the galaxy, or from the group that is a member. Its
 rights in the galaxy and in all its spaces end, also those of the rule it got
 as the maker of a space. The spaces, their versions, schedules, secrets and
-integrations stay, and go on without it. Three things need a look:
+integrations stay, and go on without it. Four things need a look:
 
 *   A space that [follows a Git
     source](./deploy-from-git.md#following-a-branch) uses the account that
@@ -263,6 +273,13 @@ integrations stay, and go on without it. Three things need a look:
     them.
 *   The account may know the values of secrets that it set. Replace them if
     that matters.
+*   Who could publish to the space of an Elixir application may know the
+    `SECRET_KEY_BASE` that the Hub made for it, because the application can
+    read it. With it one can sign cookies that the application accepts. It
+    stays when the space gets another owner. `openseat secrets set
+    SECRET_KEY_BASE` replaces it with a value of your own, of at least 64
+    characters, and visitors sign in again. Keep that secret: without it the
+    Hub's value [is used again](./content-types.md#elixir).
 
 ### What no person can do there
 

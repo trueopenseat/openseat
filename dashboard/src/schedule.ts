@@ -84,7 +84,7 @@ function reviewWords(review: ReviewData): string {
 // A change that the Hub took and that ends later. The page has no timer, so the
 // person asks how it stands.
 function begunChange(id: string): HTMLElement {
-  const said = h("span", null, "The space is being brought to the change. ");
+  const said = h("div", null, "The space is being brought to the change. ");
   const look = on(h("button", { type: "button", class: "btn s" }, "See how it stands"), {
     click: () => {
       void (async () => {
@@ -96,7 +96,8 @@ function begunChange(id: string): HTMLElement {
             ["succeeded", "It is done: the space runs with the change. "],
             ["failed", "It did not work. "],
           ]);
-          mount(said, words.get(state) ?? "The Hub did not say how it stands. ", visible(cut(error?.message ?? note ?? "", 400)), " ");
+          const { line, whole } = messageParts(error?.message ?? note ?? "");
+          mount(said, words.get(state) ?? "The Hub did not say how it stands. ", line, " ", whole);
           look.hidden = state === "succeeded" || state === "failed";
         } catch (e) {
           mount(said, ...failureParts(e), " ");
@@ -104,7 +105,7 @@ function begunChange(id: string): HTMLElement {
       })();
     },
   });
-  return h("p", { "aria-live": "polite" }, said, look);
+  return h("div", { "aria-live": "polite" }, said, look);
 }
 
 // Shows how the review the browser came back from ended, in the place the

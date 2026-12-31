@@ -368,6 +368,15 @@ async fn end_row(
     }
 }
 
+/// What [`DeploymentRepo::migration_succeeded`] reads.
+const MIGRATION_SUCCEEDED: &str =
+    "SELECT EXISTS (SELECT 1 FROM spaces WHERE active_version_id = $1)
+    OR EXISTS (SELECT 1 FROM deployments WHERE version_id = $1 AND state = 'succeeded')
+    OR EXISTS (SELECT 1 FROM runs
+               WHERE space_id = (SELECT space_id FROM versions WHERE id = $1)
+                 AND version_id = $1 AND trigger = 'migrate' AND state = 'succeeded')
+    AS migrated";
+
 impl DeploymentRepo for PgStore {
     async fn insert_bundle(&self, bundle: &Bundle) -> StoreResult<()> {
         let space = bundle.space_id.to_string();
@@ -911,6 +920,15 @@ impl DeploymentRepo for PgStore {
             deployment_from,
         )
         .await
+    }
+
+    async fn migration_succeeded(&self, version: VersionId) -> StoreResult<bool> {
+        let found = self
+            .fetch_opt(sql(MIGRATION_SUCCEEDED).bind(version.to_string()), |row| {
+                get::<bool, _>(row, "migrated")
+            })
+            .await?;
+        Ok(found.unwrap_or(false))
     }
 
     async fn list_versions(&self, space: SpaceId) -> StoreResult<Vec<Version>> {

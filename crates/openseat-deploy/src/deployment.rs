@@ -15,7 +15,7 @@ use openseat_content::SpaceInfo;
 use openseat_dispatch::{Gate, WantedSpec};
 use openseat_exec::{EnvKind, EnvironmentSpec, LogSink, ReplaceCheck};
 use openseat_store::model::{
-    ChangeState, ClaimEnd, Deployment, DeploymentState, Environment, EnvironmentClaimed,
+    self, ChangeState, ClaimEnd, Deployment, DeploymentState, Environment, EnvironmentClaimed,
     EnvironmentKind, EnvironmentState, NodeId, Owner, Space, SpaceKind, Version,
 };
 use openseat_store::repo::{Store, StoreError};
@@ -32,7 +32,7 @@ use openseat_types::id::{
     VersionId,
 };
 use openseat_types::params::ParamDecls;
-use openseat_types::plan::{EnvironmentPlan, PLAN_VERSION, VersionPlan};
+use openseat_types::plan::{ELIXIR_SOCKET_LINES, EnvironmentPlan, PLAN_VERSION, VersionPlan};
 use openseat_types::project::{self, ProjectFile, Visibility};
 use openseat_types::settings::{
     EffectiveSettings, Identity, SettingsFor, SpaceSettings, VariantsAllowed, check_schedule,
@@ -168,13 +168,18 @@ pub struct StartupSpecs {
 /// The most a project file is read as. A longer file is refused.
 const PROJECT_FILE_BYTES: u64 = 1024 * 1024;
 
+/// How often the member that drives a deployment looks whether another
+/// member cancelled it.
+const LOOKS_FOR_A_CANCEL: Duration = Duration::from_secs(1);
+
 /// Who ended a deployment whose end this task could not store.
 enum Ended {
     /// Another writer: the row is over, in another state or at another
     /// time than this task's own end.
     Another,
     /// This task: its own write landed and only its answer was lost, or
-    /// the row is not over.
+    /// the row is not over, or another member cancelled it and leaves the
+    /// rest of the end to this task.
     Own,
     /// The row could not be read: the outcome is not known.
     Unknown,
@@ -186,6 +191,7 @@ fn api_state(state: DeploymentState) -> ApiState {
         DeploymentState::Converting => ApiState::Converting,
         DeploymentState::Planning => ApiState::Planning,
         DeploymentState::Restoring => ApiState::Restoring,
+        DeploymentState::Migrating => ApiState::Migrating,
         DeploymentState::Starting => ApiState::Starting,
         DeploymentState::Activating => ApiState::Activating,
         DeploymentState::Succeeded => ApiState::Succeeded,
@@ -229,10 +235,32 @@ pub(crate) async fn step<T>(
     }
 }
 
+/// What is said more to the publisher of an instance that was not ready in
+/// time. The Hub cannot set where an Elixir application listens, because each
+/// project names its endpoint itself (EL-12).
+fn readiness_hint(environment: Option<&EnvironmentPlan>) -> String {
+    match environment {
+        Some(EnvironmentPlan::ElixirMix { .. }) => format!(
+            " An Elixir application must listen on the socket that `OPENSEAT_SOCKET` names. \
+             If the project does not have them yet, add these lines at the end of \
+             `config/runtime.exs` (or of `config/releases.exs`, if it has only that), with its \
+             own names; without Phoenix, give Bandit or Plug.Cowboy the same `ip` and `port`:\n\n{ELIXIR_SOCKET_LINES}"
+        ),
+        Some(
+            EnvironmentPlan::PythonUv { .. }
+            | EnvironmentPlan::RRenv { .. }
+            | EnvironmentPlan::RustCargo { .. }
+            | EnvironmentPlan::PrebuiltBinary { .. },
+        )
+        | None => String::new(),
+    }
+}
+
 /// The key that limits the time of an environment's build.
 fn build_time_key(environment: Option<&EnvironmentPlan>) -> &'static str {
     match environment {
         Some(EnvironmentPlan::RustCargo { .. }) => "builds.rust.timeout",
+        Some(EnvironmentPlan::ElixirMix { .. }) => "builds.elixir.timeout",
         Some(
             EnvironmentPlan::PythonUv { .. }
             | EnvironmentPlan::RRenv { .. }
@@ -243,10 +271,15 @@ fn build_time_key(environment: Option<&EnvironmentPlan>) -> &'static str {
 }
 
 /// The state of one running deployment, as its task sees it.
-struct Run {
-    row: Deployment,
-    log: DeployLog,
-    cancel: watch::Receiver<bool>,
+pub(crate) struct Run {
+    pub(crate) row: Deployment,
+    pub(crate) log: DeployLog,
+    pub(crate) cancel: watch::Receiver<bool>,
+    /// Its migration ran to its end (EL5).
+    pub(crate) migrated: bool,
+    /// What the message says last of an instance that was not ready in time
+    /// ([`readiness_hint`]). It ends in lines to copy, so nothing follows it.
+    hint: String,
     content_type: String,
     phase: Option<Phase>,
     phase_started: u64,
@@ -314,7 +347,13 @@ struct Restored {
 
 impl Restored {
     fn interpreter_version(&self) -> Option<String> {
-        self.spec.as_ref().map(|s| s.interpreter.version.clone())
+        self.spec.as_ref().map(|spec| {
+            let version = &spec.interpreter.version;
+            match &spec.elixir {
+                Some(elixir) => model::elixir_version_text(version, &elixir.toolchain.otp),
+                None => version.clone(),
+            }
+        })
     }
 
     fn interpreter_path(&self) -> Option<String> {
@@ -819,6 +858,8 @@ impl<S: Store + 'static> Deployer<S> {
             cancel: cancel_rx,
             content_type: space.content_type.clone(),
             phase: None,
+            migrated: false,
+            hint: String::new(),
             phase_started: inner.clock.now(),
             proves: None,
             asked,
@@ -882,8 +923,12 @@ impl<S: Store + 'static> Deployer<S> {
     /// Asks a deployment to stop. It stops if it has not reached
     /// `activating`; the previous version stays active. Returns the
     /// deployment as it is now; it becomes `cancelled` shortly after.
+    ///
+    /// One that another living member drives is `cancelled` in its row at
+    /// once: its task finds that ([`Deployer::cancelled_elsewhere`]), stops,
+    /// and writes the event and the log's result of the cancel.
     pub async fn cancel_deployment(&self, id: DeploymentId) -> Result<Deployment> {
-        let row = self.deployment(id).await?;
+        let mut row = self.deployment(id).await?;
         if row.state.is_terminal() {
             return Ok(row);
         }
@@ -894,11 +939,111 @@ impl<S: Store + 'static> Deployer<S> {
             }
             None => false,
         };
-        if !known {
-            // No task of this process drives it: an earlier process did.
-            self.mark_interrupted(row).await?;
+        if known {
+            return self.deployment(id).await;
         }
-        self.deployment(id).await
+        for attempt in 1..=CAS_ATTEMPTS {
+            if !self.driven_elsewhere(&row).await? {
+                // Nothing that lives drives it: an earlier process did, or
+                // a member that no longer answers.
+                self.mark_interrupted(row).await?;
+                return self.deployment(id).await;
+            }
+            // Too late, as on the node that drives it: its version may be
+            // the active one already.
+            if row.state == DeploymentState::Activating {
+                return Ok(row);
+            }
+            let ended = self.mark_cancelled(&row).await?;
+            // Not ended: it went on to its next state in between.
+            row = self.deployment(id).await?;
+            if ended || row.state.is_terminal() {
+                return Ok(row);
+            }
+            tokio::time::sleep(Duration::from_millis(50 * attempt as u64)).await;
+        }
+        Err(StoreError::Conflict.into())
+    }
+
+    /// Whether another member that lives drives the deployment: it is not
+    /// ended, and its heartbeat is as young as the janitor asks of it.
+    async fn driven_elsewhere(&self, row: &Deployment) -> Result<bool> {
+        let inner = &self.inner;
+        if inner.config.one_member || row.node_id == self.node_id() {
+            return Ok(false);
+        }
+        let members = inner.store.members().await?;
+        let Some(beat) = members
+            .iter()
+            .find(|(member, _)| member.id.as_str() == row.node_id && !member.state.is_ended())
+            .and_then(|(_, beat)| beat.as_ref())
+        else {
+            return Ok(false);
+        };
+        let timeout = i64::try_from(inner.config.node_timeout.as_millis()).unwrap_or(i64::MAX);
+        let now = inner.store.database_now().await?;
+        Ok(now.saturating_sub(beat.beat_at) <= timeout)
+    }
+
+    /// Ends the row of a deployment that another member drives as
+    /// `cancelled`. That member writes the event and the log. `false` when
+    /// the row was no longer as `row` says.
+    async fn mark_cancelled(&self, row: &Deployment) -> Result<bool> {
+        let error = cancelled();
+        let mut last = row.clone();
+        last.state = DeploymentState::Cancelled;
+        last.error_code = Some(error.code);
+        last.fault = Some(error.fault);
+        last.updated_at = self.now();
+        last.finished_at = Some(last.updated_at);
+        match self.store_deployment_end(&last, row.state, None).await {
+            Ok(()) => {}
+            Err(StoreError::Conflict) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        // The commit is given up now, before a poll finds the space free and
+        // tries it again. The node that drove it records the failed try.
+        if let Some(fetched) = &row.source
+            && row.trigger != DeploymentTrigger::Rebuild
+            && let Err(e) = self
+                .followed_try_failed(
+                    row.space_id,
+                    row.user_id,
+                    &fetched.commit,
+                    &error,
+                    Some(row.id),
+                    false,
+                )
+                .await
+        {
+            tracing::warn!(deployment = %row.id, "the commit was not given up: {}", e.message);
+        }
+        self.inner.jobs.wake.notify_one();
+        Ok(true)
+    }
+
+    /// Whether the row of the deployment says `cancelled`. `false` also when
+    /// it cannot be read.
+    pub(crate) async fn is_deployment_cancelled(&self, id: DeploymentId) -> bool {
+        let row = self.inner.store.deployment(id).await;
+        matches!(row, Ok(Some(row)) if row.state == DeploymentState::Cancelled)
+    }
+
+    /// Follows the row of a deployment that this process drives, and asks its
+    /// task to stop once another member has cancelled it. Never returns.
+    async fn cancelled_elsewhere(&self, id: DeploymentId) -> std::convert::Infallible {
+        if !self.inner.config.one_member {
+            loop {
+                self.inner.clock.sleep(LOOKS_FOR_A_CANCEL).await;
+                if self.is_deployment_cancelled(id).await {
+                    break;
+                }
+            }
+            if let Some(running) = locked(&self.inner.running).get(&id) {
+                let _ = running.cancel.send(true);
+            }
+        }
+        std::future::pending().await
     }
 
     async fn deployment(&self, id: DeploymentId) -> Result<Deployment> {
@@ -930,6 +1075,12 @@ impl<S: Store + 'static> Deployer<S> {
         locked(&self.inner.running)
             .get(&id)
             .is_some_and(|running| *running.cancel.borrow())
+    }
+
+    /// Whether a task of this process drives the deployment. For tests.
+    #[doc(hidden)]
+    pub fn drives(&self, id: DeploymentId) -> bool {
+        locked(&self.inner.running).contains_key(&id)
     }
 
     /// The error of a deployment that failed or was cancelled, with its
@@ -968,10 +1119,12 @@ impl<S: Store + 'static> Deployer<S> {
         stored.unwrap_or_else(|| {
             // No result in the log: the Hub stopped before it wrote one,
             // or the log is past its retention.
-            let message = if code == ErrorCode::DeployInterrupted {
-                "the Hub stopped while the deployment was in progress; deploy again"
-            } else {
-                "the deployment failed; its log is no longer kept"
+            let message = match code {
+                ErrorCode::DeployInterrupted => {
+                    "the Hub stopped while the deployment was in progress; deploy again"
+                }
+                ErrorCode::DeployCancelled => "the deployment was cancelled",
+                _ => "the deployment failed; its log is no longer kept",
             };
             ErrorBody::from(Error::new(code, message))
         })
@@ -999,7 +1152,7 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(())
     }
 
-    async fn enter(&self, run: &mut Run, to: DeploymentState) -> Result<()> {
+    pub(crate) async fn enter(&self, run: &mut Run, to: DeploymentState) -> Result<()> {
         let now_ms = self.inner.clock.now();
         if let Some(phase) = run.phase.take() {
             run.log.phase(
@@ -1046,7 +1199,19 @@ impl<S: Store + 'static> Deployer<S> {
     /// when another writer ended the deployment first, and this task
     /// wrote no end of its own (stage 5, C130(3)).
     async fn run_deployment(&self, mut run: Run) -> bool {
-        let outcome = self.drive(&mut run).await;
+        let id = run.row.id;
+        let mut outcome = tokio::select! {
+            outcome = self.drive(&mut run) => outcome,
+            never = self.cancelled_elsewhere(id) => match never {},
+        };
+        // Cancelled at another member: a write of this task may have found
+        // that before the look at the row did.
+        if let Err(error) = &outcome
+            && error.code != ErrorCode::DeployCancelled
+            && self.is_deployment_cancelled(id).await
+        {
+            outcome = Err(cancelled());
+        }
         let inner = &self.inner;
         let now_ms = inner.clock.now();
         let took = Some(now_ms.saturating_sub(run.phase_started));
@@ -1060,7 +1225,13 @@ impl<S: Store + 'static> Deployer<S> {
                     .hub(&format!("version {} is active", version.number));
                 (DeploymentState::Succeeded, None)
             }
-            Err(error) => {
+            Err(mut error) => {
+                if run.migrated {
+                    error.message = crate::migration::with_its_changes(&error.message);
+                }
+                if error.code == ErrorCode::InstanceReadinessTimeout {
+                    error.message.push_str(&run.hint);
+                }
                 let mut body = ErrorBody::from(error).log_tail(run.log.take_tail());
                 if let Some(phase) = run.phase.take() {
                     run.log.phase(phase, PhaseStatus::Failed, took);
@@ -1078,6 +1249,7 @@ impl<S: Store + 'static> Deployer<S> {
         let failed = error.as_ref().map(|body| {
             let mut e = Error::new(body.code, body.message.clone());
             e.fault = body.fault;
+            e.detail.clone_from(&body.detail);
             e
         });
         // What a failure means for the source's commit is recorded while
@@ -1266,9 +1438,12 @@ impl<S: Store + 'static> Deployer<S> {
         loop {
             match self.inner.store.deployment(mine.id).await {
                 Ok(Some(row)) => {
-                    return if row.state.is_terminal()
-                        && !(row.state == mine.state && row.finished_at == mine.finished_at)
-                    {
+                    // A cancel at another member ends the row alone: the
+                    // task that stopped for it writes the rest of the end.
+                    let same = row.state == mine.state
+                        && (row.finished_at == mine.finished_at
+                            || row.state == DeploymentState::Cancelled);
+                    return if row.state.is_terminal() && !same {
                         Ended::Another
                     } else {
                         Ended::Own
@@ -1412,7 +1587,10 @@ impl<S: Store + 'static> Deployer<S> {
             }
         })?;
 
-        self.enter(run, DeploymentState::Starting).await?;
+        // With a migration, `migrating` comes first, once the gate is held.
+        if !crate::migration::applies(&planned.plan, run.row.trigger) {
+            self.enter(run, DeploymentState::Starting).await?;
+        }
         // From here to the end nothing else changes what the space runs.
         let gate = self.gate(space.id);
         let held = step(
@@ -2026,6 +2204,11 @@ impl<S: Store + 'static> Deployer<S> {
                 .backends
                 .refused_on_image(&backend, env_plan, plan.build())?;
         }
+        // So is what the backend cannot build as it is installed, such as
+        // Elixir with a helper of an earlier release.
+        if let Some(env_plan) = plan.environment() {
+            inner.backends.able_to_build(&backend, env_plan).await?;
+        }
         // Last: what was found is the Hub's word, and replaces whatever the
         // plan says. The restore copies the file and compares it with this.
         self.check_program(
@@ -2380,6 +2563,7 @@ impl<S: Store + 'static> Deployer<S> {
             EnvKind::RRenv => (EnvironmentKind::RRenv, "r_renv"),
             EnvKind::RustCargo => (EnvironmentKind::RustCargo, "rust_cargo"),
             EnvKind::PrebuiltBinary => (EnvironmentKind::PrebuiltBinary, "prebuilt_binary"),
+            EnvKind::ElixirMix => (EnvironmentKind::ElixirMix, "elixir_mix"),
         };
         log.hub(&format!(
             "environment {} with {} {}",
@@ -2830,6 +3014,15 @@ impl<S: Store + 'static> Deployer<S> {
                 settings,
             });
         }
+        let space = if crate::migration::applies(&planned.plan, run.row.trigger) {
+            self.migrate(run, &space, &version).await?;
+            self.enter(run, DeploymentState::Starting).await?;
+            // Read again: it may have been given away meanwhile, or have
+            // another name or address.
+            planned.typed(self.space_to_run(space.id).await?)
+        } else {
+            space
+        };
         let secrets = self.open_secrets(space.id).await?;
         let spec = self
             .spec_for_current(
@@ -2845,6 +3038,8 @@ impl<S: Store + 'static> Deployer<S> {
         }
         run.log.hub("starting one instance of the new version");
 
+        run.hint = readiness_hint(version.plan.environment());
+        let active = crate::migration::still_active(space.active_version_id.is_some());
         let limit = planned.settings.startup_timeout.as_std() + inner.config.timeouts.start_margin;
         if planned.moving.is_some() {
             // The one version whose instances start while the move holds
@@ -2877,9 +3072,8 @@ impl<S: Store + 'static> Deployer<S> {
                     return Err(Error::new(
                         code,
                         format!(
-                            "the new version did not start: {} The previous version is \
-                             still active",
-                            failure.message
+                            "the new version did not start: {} {active}",
+                            crate::migration::sentence(&failure.message)
                         ),
                     )
                     .with_detail(detail));
@@ -2887,8 +3081,9 @@ impl<S: Store + 'static> Deployer<S> {
             },
             () = inner.clock.sleep(limit) => Err(Error::new(
                 ErrorCode::InstanceReadinessTimeout,
-                "the new version did not become ready in time; the previous version is \
-                 still active",
+                format!(
+                    "the new version did not become ready in time. {active}"
+                ),
             )),
         };
         if let Err(error) = ended {
@@ -3005,10 +3200,10 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> Result<Version> {
         let inner = &self.inner;
         let space_id = run.row.space_id;
-        // A version stored early, for the holder's run, is not an earlier one.
-        let first = inner
-            .store
-            .list_versions(space_id)
+        // A version stored early, for the holder's run, is not an earlier one,
+        // and nor is one whose migration has not succeeded.
+        let first = self
+            .versions_of(space_id)
             .await?
             .iter()
             .all(|v| v.id == started.version_id);
@@ -3055,7 +3250,8 @@ impl<S: Store + 'static> Deployer<S> {
         };
         if version.number != started.number {
             // The instances were told another number than was stored.
-            let _ = inner.store.delete_version(version.id, self.now()).await;
+            self.remove_early(space_id, version.id, Some(run.row.id))
+                .await;
             return Err(internal(
                 "the version's number changed while it was started; deploy again",
             ));
@@ -4703,18 +4899,24 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// A Rust program is built and started by a release that knows the
-    /// kind, and so is an uploaded one. While a live member runs an earlier
-    /// release, a plan of a `rust_cargo` or a `prebuilt_binary` environment
-    /// is refused with `plan.cluster_mixed`, for a deployment and for a
-    /// rollback to a version that has one.
+    /// kind, and so are an uploaded one and an Elixir release. While a live
+    /// member runs an earlier release, a plan of a `rust_cargo`, a
+    /// `prebuilt_binary` or an `elixir_mix` environment is refused with
+    /// `plan.cluster_mixed`, for a deployment and for a rollback to a version
+    /// that has one.
     pub(crate) async fn check_cluster_knows(&self, plan: &VersionPlan) -> Result<()> {
-        use openseat_types::release::{PREBUILT_KINDS_SERIAL, RUST_KINDS_SERIAL};
+        use openseat_types::release::{
+            ELIXIR_KINDS_SERIAL, PREBUILT_KINDS_SERIAL, RUST_KINDS_SERIAL,
+        };
         let (serial, lacks) = match plan.environment() {
             Some(EnvironmentPlan::RustCargo { .. }) => {
                 (RUST_KINDS_SERIAL, "cannot build or start Rust content")
             }
             Some(EnvironmentPlan::PrebuiltBinary { .. }) => {
                 (PREBUILT_KINDS_SERIAL, "does not know uploaded programs")
+            }
+            Some(EnvironmentPlan::ElixirMix { .. }) => {
+                (ELIXIR_KINDS_SERIAL, "cannot build or start Elixir content")
             }
             Some(EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. }) | None => {
                 return Ok(());
@@ -5243,6 +5445,8 @@ mod tests {
             "kind": "rust_cargo", "lockfile": "Cargo.lock", "bin": "app", "profile": "release"
         });
         assert_eq!(key(rust), "builds.rust.timeout");
+        let elixir = serde_json::json!({ "kind": "elixir_mix", "lockfile": "mix.lock" });
+        assert_eq!(key(elixir), "builds.elixir.timeout");
         for (kind, lockfile) in [("python_uv", "uv.lock"), ("r_renv", "renv.lock")] {
             let plan = serde_json::json!({ "kind": kind, "lockfile": lockfile });
             assert_eq!(key(plan), "builds.timeout");

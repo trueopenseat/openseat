@@ -97,7 +97,8 @@ them, its choices; a field left empty takes the default, and a value is sent
 as the text typed, which the API reads in the parameter's type
 (`params.invalid` is shown as it is). **Cancel** ends a run that is queued or
 running. The runs of a deployment or a rollback are steps of it and have no
-Cancel here: the dashboard's token may not end them. Starting and cancelling are things the
+Cancel here: a deployment is cancelled as a whole, on its own screen. The run
+of a migration has the trigger "database migration". Starting and cancelling are things the
 dashboard's token does itself ([dashboard-token.md](dashboard-token.md)).
 
 ### Schedule
@@ -189,7 +190,8 @@ still shown and Clear still works, and nothing is sent.
 
 The versions the space keeps, newest first: number, whether it serves, when
 it was made, how (a request, a followed source, a rebuild), its source and
-its interpreter. A person with `space.deploy` has **Roll back** on each version that
+its program: the interpreter's version, or what it was built with ("Rust 1.97.0", "Elixir 1.18.4, Erlang/OTP
+27.3.4", "An uploaded program"). A person with `space.deploy` has **Roll back** on each version that
 does not serve and that this release can read. A rollback is a review of
 the first strength ([reviews.md](reviews.md)) unless it brings back a strong
 setting: the Hub's page says which version the space goes back to, what that
@@ -213,6 +215,26 @@ code and message. The Hub makes the rollback as a change of the space, which
 the review's outcome says is begun, not made: its end is on the Deployments
 part. It is refused with `review.object_changed` when another change of the
 space is not over. The review is the only change of its page.
+
+### Deployments
+
+The deployments of the space, each with a screen of its own that follows its
+state, its phases and its log. While the command that changes the database
+runs, the state is "migrating the database".
+
+A person with `space.deploy` has **Cancel the deployment** there, for as long
+as the Hub would still cancel it: not once the new version is being activated.
+In a state that the dashboard does not know it is not offered.
+It asks first. While the database is migrated, the question says that a part
+of the changes may already be in the database and that the Hub does not undo
+them. A deployment that ends before the cancel arrives is shown with its true
+end. The dashboard's token does this itself, with no review
+([dashboard-token.md](dashboard-token.md)).
+
+A message of more than 400 characters is shown with its beginning, and **The
+whole message** opens the rest with its line breaks; one of several short
+lines is open at once. It is shown as text, up to 20,000 characters. A state
+or a phase of a newer Hub is shown by its name.
 
 ### Settings
 
@@ -239,7 +261,9 @@ a key its words do not cover.
 ### Secrets
 
 The names of the space's secrets and when each was changed: never a value,
-because the API never gives one back. The changes need `space.secrets.edit`. **Delete** is a review of the first
+because the API never gives one back. A value the Hub makes for the space is
+named under the table, "`SECRET_KEY_BASE` is provided by the Hub": it is no
+secret of the space, and there is nothing to change or delete. The changes need `space.secrets.edit`. **Delete** is a review of the first
 strength. **Set a secret** takes a name and a value and is a strong review
 (a secret reaches the instances as an environment variable, as `launch.env`
 does): the person gives the password and the name of the space on the Hub's

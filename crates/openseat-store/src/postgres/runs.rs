@@ -23,6 +23,8 @@ const PRUNABLE: &str = "SELECT id FROM runs
     WHERE space_id = $1 AND state NOT IN ('queued', 'running')
        AND id NOT IN (SELECT id FROM runs WHERE space_id = $1 ORDER BY id DESC LIMIT $2)
        AND id NOT IN (SELECT run_id FROM outputs WHERE space_id = $1)
+       AND NOT (trigger = 'migrate' AND state = 'succeeded' AND version_id IN
+           (SELECT id FROM versions WHERE space_id = $1 AND definition_version = ''))
     ORDER BY id";
 /// The output deleted (kind P).
 pub(crate) const LOCK_OUTPUT_TO_DELETE: &str = "SELECT 1 FROM outputs WHERE id = $1 FOR UPDATE";
@@ -96,6 +98,24 @@ const UNFINISHED_OF_SPACE: &str = "SELECT id, state, variant FROM runs
 /// decides over, under the placement row's lock.
 const GOING_OF_SPACE: &str = "SELECT variant FROM runs
      WHERE space_id = $1 AND state = 'running' ORDER BY id";
+
+/// The deployment whose migration the run `$1` is, locked for sharing
+/// while it is `migrating`: its end waits for the take.
+const LOCK_MIGRATING: &str = "SELECT id FROM deployments
+     WHERE run_id = $1 AND state = 'migrating' FOR SHARE";
+
+/// Whether another migration of the space `$2` is under way beside the run
+/// `$1`: one that runs, one that waits for longer, or a unit of one that may
+/// still run at `$3`. One statement, so that a unit that is recorded before
+/// its run is ended is seen as the one or as the other.
+const MIGRATION_BESIDE: &str = "SELECT
+        EXISTS (SELECT 1 FROM runs
+                WHERE space_id = $2 AND trigger = 'migrate' AND id <> $1
+                  AND (state = 'running' OR (state = 'queued' AND id < $1)))
+     OR EXISTS (SELECT 1 FROM stray_units s
+                WHERE s.space_id = $2 AND s.until > $3
+                  AND NOT EXISTS (SELECT 1 FROM runs r
+                                  WHERE r.id = s.run_id AND r.trigger <> 'migrate')) AS beside";
 
 /// The run of an output, locked for sharing while it names the member
 /// `$2` and is `running`: the row that owns the decision of a write "as"
@@ -419,6 +439,28 @@ impl PgStore {
     }
 }
 
+/// Records a unit that may still run, and forgets those whose time is over.
+pub(super) async fn put_stray(tx: &mut Tx<'_>, unit: &StrayUnit, now: Millis) -> TxResult<()> {
+    tx.execute(sql("DELETE FROM stray_units WHERE until <= $1").bind(now))
+        .await?;
+    tx.execute(
+        sql(
+            "INSERT INTO stray_units (run_id, space_id, instance_id, until)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (run_id) DO UPDATE SET
+                space_id = EXCLUDED.space_id,
+                instance_id = EXCLUDED.instance_id,
+                until = EXCLUDED.until",
+        )
+        .bind(unit.run_id.to_string())
+        .bind(unit.space_id.to_string())
+        .bind(unit.instance_id.to_string())
+        .bind(unit.until),
+    )
+    .await?;
+    Ok(())
+}
+
 impl RunRepo for PgStore {
     async fn insert_run(&self, run: &Run) -> StoreResult<()> {
         with_retry!(self, "insert_run", |tx| {
@@ -630,6 +672,31 @@ impl RunRepo for PgStore {
             if !gate.admits(&going, &run.variant) {
                 return Ok(End::Rollback(Taken::NoRoom));
             }
+            // A migration belongs to a deployment that is `migrating`, and
+            // no other of the space may be under way (EL5). The end of the
+            // deployment waits for this take, or is seen by it.
+            if run.trigger == RunTrigger::Migrate {
+                let id = run.id.to_string();
+                let open = tx
+                    .optional(sql(LOCK_MIGRATING).bind(id.clone()), |row| {
+                        get::<String, _>(row, "id")
+                    })
+                    .await?
+                    .is_some();
+                let beside = tx
+                    .optional(
+                        sql(MIGRATION_BESIDE)
+                            .bind(id)
+                            .bind(&space)
+                            .bind(run.updated_at),
+                        |row| get::<bool, _>(row, "beside"),
+                    )
+                    .await?
+                    .unwrap_or(true);
+                if !open || beside {
+                    return Ok(End::Rollback(Taken::NoRoom));
+                }
+            }
             let taken = tx
                 .optional(
                     sql(TAKE_RUN)
@@ -829,23 +896,7 @@ impl RunRepo for PgStore {
 
     async fn put_stray_unit(&self, unit: &StrayUnit, now: Millis) -> StoreResult<()> {
         with_retry!(self, "put_stray_unit", |tx| {
-            tx.execute(sql("DELETE FROM stray_units WHERE until <= $1").bind(now))
-                .await?;
-            tx.execute(
-                sql(
-                    "INSERT INTO stray_units (run_id, space_id, instance_id, until)
-                     VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (run_id) DO UPDATE SET
-                        space_id = EXCLUDED.space_id,
-                        instance_id = EXCLUDED.instance_id,
-                        until = EXCLUDED.until",
-                )
-                .bind(unit.run_id.to_string())
-                .bind(unit.space_id.to_string())
-                .bind(unit.instance_id.to_string())
-                .bind(unit.until),
-            )
-            .await?;
+            put_stray(tx, unit, now).await?;
             Ok(End::Commit(()))
         })
     }
