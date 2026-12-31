@@ -403,7 +403,9 @@ any, and `BY`, `request` for a deployment a person asked for or `follow`
 for one that following a branch made. `BACKEND` is the backend the
 version was built on. A version built on another backend than the
 space's is marked with `*`: it cannot be activated (`backend.mismatch`),
-so deploy the space again instead.
+so deploy the space again instead. A version whose migration has not
+succeeded is not listed: no one can roll back to it
+([`deploy.migration_failed`](./troubleshooting.md#deploymigration_failed)).
 
 `PROGRAM` says where the program of a version without an interpreter came
 from, as in [`openseat status`](#openseat-status); the column is there when

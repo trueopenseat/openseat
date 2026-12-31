@@ -6,7 +6,7 @@ use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_store::model;
-use openseat_store::repo::{DeploymentRepo, IntegrationRepo};
+use openseat_store::repo::IntegrationRepo;
 use openseat_types::api::versions::{ActivateVersion, Program, Version};
 use openseat_types::api::{PageQuery, Timestamp};
 use openseat_types::plan::{EnvironmentPlan, VersionPlan};
@@ -87,7 +87,8 @@ pub async fn versions_of(
     space: &openseat_store::model::Space,
 ) -> ApiResult<Vec<Version>> {
     let active = space.active_version_id;
-    let mut versions = app.store.list_versions(space.id).await?;
+    // Without one that nobody can roll back to yet.
+    let mut versions = app.deployer.versions_of(space.id).await?;
     // Newest first.
     versions.sort_by_key(|v| std::cmp::Reverse(v.number));
     let mut items: Vec<Version> = Vec::with_capacity(versions.len());

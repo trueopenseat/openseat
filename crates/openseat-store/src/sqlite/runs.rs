@@ -342,6 +342,36 @@ impl SqliteStore {
     }
 }
 
+/// Records a unit that may still run, and forgets those whose time is over.
+pub(super) async fn put_stray(
+    tx: &mut sqlx::SqliteConnection,
+    unit: &StrayUnit,
+    now: Millis,
+) -> StoreResult<()> {
+    execute(
+        sqlx::query("DELETE FROM stray_units WHERE until <= ?").bind(now),
+        &mut *tx,
+    )
+    .await?;
+    execute(
+        sqlx::query(
+            "INSERT INTO stray_units (run_id, space_id, instance_id, until)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT (run_id) DO UPDATE SET
+                space_id = excluded.space_id,
+                instance_id = excluded.instance_id,
+                until = excluded.until",
+        )
+        .bind(unit.run_id.to_string())
+        .bind(unit.space_id.to_string())
+        .bind(unit.instance_id.to_string())
+        .bind(unit.until),
+        &mut *tx,
+    )
+    .await?;
+    Ok(())
+}
+
 impl RunRepo for SqliteStore {
     async fn insert_run(&self, run: &Run) -> StoreResult<()> {
         let changed = execute(insert_query(run), &self.writer).await?;
@@ -907,27 +937,7 @@ impl RunRepo for SqliteStore {
 
     async fn put_stray_unit(&self, unit: &StrayUnit, now: Millis) -> StoreResult<()> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        execute(
-            sqlx::query("DELETE FROM stray_units WHERE until <= ?").bind(now),
-            &mut *tx,
-        )
-        .await?;
-        execute(
-            sqlx::query(
-                "INSERT INTO stray_units (run_id, space_id, instance_id, until)
-                 VALUES (?, ?, ?, ?)
-                 ON CONFLICT (run_id) DO UPDATE SET
-                    space_id = excluded.space_id,
-                    instance_id = excluded.instance_id,
-                    until = excluded.until",
-            )
-            .bind(unit.run_id.to_string())
-            .bind(unit.space_id.to_string())
-            .bind(unit.instance_id.to_string())
-            .bind(unit.until),
-            &mut *tx,
-        )
-        .await?;
+        put_stray(&mut tx, unit, now).await?;
         tx.commit().await.map_err(map_error)
     }
 

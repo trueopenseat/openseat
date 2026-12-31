@@ -533,6 +533,7 @@ cases! {
     runs_a_request_passes_the_gate => conformance::runs::a_request_passes_the_gate,
     runs_a_waiting_run_is_taken_once => conformance::runs::a_waiting_run_is_taken_once,
     runs_a_migration_is_taken_for_its_deployment_and_alone => conformance::runs::a_migration_is_taken_for_its_deployment_and_alone,
+    runs_a_version_has_migrated_when_a_row_says_so => conformance::runs::a_version_has_migrated_when_a_row_says_so,
     runs_a_run_s_deadline_is_recorded_by_its_holder_only =>
         conformance::runs::a_run_s_deadline_is_recorded_by_its_holder_only,
     runs_a_run_is_ended_by_its_holder_only => conformance::runs::a_run_is_ended_by_its_holder_only,
@@ -1048,6 +1049,7 @@ async fn a_retry_refused_by_any_error_leaves_the_end_and_its_mail() {
             &failed,
             RunState::Queued,
             &EndWrites {
+                unit: None,
                 mail: Some(MailKind::Failure),
                 retry: Some(retry.clone()),
                 notify: None,

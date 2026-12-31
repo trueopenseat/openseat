@@ -198,7 +198,8 @@ impl<S: Store + 'static> Deployer<S> {
     /// The checks of a rollback to `version` by `user` (C29, C31): the
     /// version was built on the space's own backend, which is configured,
     /// not stopped, and admits the user. A version of another backend
-    /// fails with `backend.mismatch`. A version with an uploaded program is
+    /// fails with `backend.mismatch`, and one whose migration has not
+    /// succeeded with `deploy.migration_failed`. A version with an uploaded program is
     /// put into service again, so the gate for one is asked (RS-38).
     pub(crate) async fn check_rollback(
         &self,
@@ -212,6 +213,19 @@ impl<S: Store + 'static> Deployer<S> {
         }
         if version.not_understood.is_some() {
             return Err(not_understood(version, space.name.as_str()));
+        }
+        // Its first instance could find a database that is not ready for it.
+        if !self.has_migrated(version).await? {
+            return Err(Error::new(
+                ErrorCode::DeployMigrationFailed,
+                format!(
+                    "version {} of space `{}` cannot be activated: its migration has not \
+                     succeeded. The deployment that made it still runs the migration, or was \
+                     stopped before the migration ended. Deploy this version's files again: \
+                     that runs the migration again",
+                    version.number, space.name
+                ),
+            ));
         }
         self.check_uploaded(version).await?;
         if crate::uploaded::is_uploaded(&version.plan) {

@@ -3062,10 +3062,10 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> Result<Version> {
         let inner = &self.inner;
         let space_id = run.row.space_id;
-        // A version stored early, for the holder's run, is not an earlier one.
-        let first = inner
-            .store
-            .list_versions(space_id)
+        // A version stored early, for the holder's run, is not an earlier one,
+        // and nor is one whose migration has not succeeded.
+        let first = self
+            .versions_of(space_id)
             .await?
             .iter()
             .all(|v| v.id == started.version_id);
@@ -3112,7 +3112,7 @@ impl<S: Store + 'static> Deployer<S> {
         };
         if version.number != started.number {
             // The instances were told another number than was stored.
-            let _ = inner.store.delete_version(version.id, self.now()).await;
+            self.remove_early(version.id).await;
             return Err(internal(
                 "the version's number changed while it was started; deploy again",
             ));

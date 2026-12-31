@@ -395,6 +395,11 @@ where
     )
     .await;
     boxed(
+        runs::a_version_has_migrated_when_a_row_says_so,
+        &open().await,
+    )
+    .await;
+    boxed(
         runs::a_run_s_deadline_is_recorded_by_its_holder_only,
         &open().await,
     )

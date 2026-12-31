@@ -683,7 +683,8 @@ start. The message says for what: a free place for a run
 still be running, because two never run at the same time. Nothing was run and
 the database was not changed by it. Deploy again later. When the message
 names an earlier migration, that one ends at the latest a few minutes after
-`elixir.migrate_timeout`.
+`elixir.migrate_timeout`. The commit of a followed source is tried again
+without a request, up to three tries in all.
 
 An upload of a foreign bundle gets this code when the space already holds
 8 uploaded archives: one per person who uploaded, and those that
@@ -757,7 +758,7 @@ waits for the build, and has the deployment refused the same way.
 
 ### `deploy.migration_failed`
 
-HTTP none. Fault: bundle.
+HTTP 409 for a rollback, else none. Fault: bundle.
 
 The version has a function that changes the project's database, its
 migration, and that function did not succeed. The Hub runs it once in each
@@ -770,6 +771,13 @@ if this was its first deployment. A part of the changes may already be in the
 database, and the Hub does not undo them. Correct the migration and deploy
 again: the next deployment runs the function again, so it must be able
 to go on from there.
+
+A rollback is refused with this code (409) when the migration of the version
+it names has not succeeded. This happens when the Hub runs on several nodes: a
+version may be stored while its migration still runs, and stay stored for a
+time when the node that deployed it stops. `openseat versions` does not list
+such a version, and the Hub removes it. Deploy its files again: that runs the
+migration again.
 
 ### `deploy.migration_timeout`
 
@@ -1474,7 +1482,9 @@ Hub does not know how far the migration came. A part of the changes may
 already be in the database, and the Hub does not undo them. The migration is
 not tried again by itself, also when the deployment came from a followed
 source. Look at the database, then deploy again: that runs the migration
-again.
+again. When the message says "the migration was not started", nothing was run
+and the database was not changed by it; the commit of a followed source is
+then tried again, up to three tries in all.
 
 The message "the run was stopped by a signal, and the Hub did not stop
 it" means that the run's unit was ended by a terminating signal that

@@ -38,7 +38,9 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   deployment has the new state `migrating` and the new phase `migrate`, and
   the run has the new trigger `migrate`. A migration runs only while its
   deployment does, on every node, and two migrations of one space never run
-  at the same time. One that waits says so in the deployment's log.
+  at the same time. One that waits says so in the deployment's log. A version
+  whose migration has not succeeded is not listed, and a rollback to it is
+  refused (`deploy.migration_failed`, HTTP 409).
 - On the `process` backend, a run past its time limit is now asked to end
   (`SIGTERM`) and has 10 seconds before it is ended by force, as on the
   `systemd` backend. It was ended by force at once.

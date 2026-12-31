@@ -8,7 +8,7 @@ use crate::model::{
 use crate::repo::{Store, StoreError};
 use openseat_types::ErrorCode;
 use openseat_types::api::runs::{RunState, RunTrigger};
-use openseat_types::id::{InstanceId, OutputId, RunId};
+use openseat_types::id::{InstanceId, OutputId, RunId, VersionId};
 use openseat_types::plan::VersionPlan;
 use openseat_types::settings::Concurrency;
 
@@ -1333,6 +1333,52 @@ pub async fn a_migration_is_taken_for_its_deployment_and_alone<S: Store>(store: 
     assert!(matches!(take(&third, T0 + 100).await, Ok(Taken::Yes(_))));
 }
 
+/// [EL5] That the migration of a version succeeded is read from its run,
+/// from a deployment that succeeded with it, or from the space that has it
+/// active, so it holds when one of them was removed.
+pub async fn a_version_has_migrated_when_a_row_says_so<S: Store>(store: &S) {
+    let w = world(store).await;
+    let one = w.one.id;
+    let migrated = async || store.migration_succeeded(one).await.unwrap();
+    assert!(!migrated().await, "nothing names the version");
+    // The runs of another trigger say nothing.
+    finished(store, &w.one, &w.ada).await;
+    assert!(!migrated().await);
+
+    let migration = Run {
+        trigger: RunTrigger::Migrate,
+        ..run(&w.one, &w.ada)
+    };
+    store.insert_run(&migration).await.unwrap();
+    assert!(!migrated().await, "it waits");
+    for (state, says) in [(RunState::Failed, false), (RunState::Succeeded, true)] {
+        let migration = Run {
+            id: RunId::new(),
+            state,
+            finished_at: Some(T0 + 1),
+            ..migration.clone()
+        };
+        store.insert_run(&migration).await.unwrap();
+        assert_eq!(migrated().await, says, "{state:?}");
+        assert!(!store.migration_succeeded(VersionId::new()).await.unwrap());
+    }
+
+    // The deployment of another version.
+    let two = store.insert_version(&version(&w.files)).await.unwrap();
+    let other = two.id;
+    let mut of = super::deployment(&w.files, &w.ada);
+    of.version_id = Some(other);
+    store.lock_space(&of).await.unwrap();
+    assert!(!store.migration_succeeded(other).await.unwrap(), "not over");
+    of.state = DeploymentState::Succeeded;
+    of.finished_at = Some(T0 + 2);
+    store
+        .update_deployment(&of, DeploymentState::Queued)
+        .await
+        .unwrap();
+    assert!(store.migration_succeeded(other).await.unwrap());
+}
+
 /// [5.2d1] A request passes the gate in the store: `skip` refuses while
 /// a run of the same variant is not over and names it; a full queue is
 /// refused with the number waiting; `queue` and `allow` admit. Nothing
@@ -1709,7 +1755,15 @@ pub async fn a_run_is_ended_by_its_holder_only<S: Store>(store: &S) {
     let mut retry = run(&w.one, &w.ada);
     retry.retry_of = Some(going.id);
     retry.attempt = 2;
+    let unit = StrayUnit {
+        run_id: going.id,
+        space_id: w.report.id,
+        instance_id: InstanceId::new(),
+        until: T0 + 100,
+    };
+    let units = async || store.stray_units(w.report.id, T0 + 8).await.unwrap();
     let with_retry = EndWrites {
+        unit: Some(unit.clone()),
         mail: Some(MailKind::Failure),
         retry: Some(retry.clone()),
         notify: None,
@@ -1725,6 +1779,7 @@ pub async fn a_run_is_ended_by_its_holder_only<S: Store>(store: &S) {
     assert_eq!(store.run(going.id).await.unwrap().unwrap(), going);
     assert_eq!(store.run(retry.id).await.unwrap(), None);
     assert!(store.mail_of_run(going.id).await.unwrap().is_empty());
+    assert!(units().await.is_empty(), "no unit is recorded");
     // A stale revision is a conflict, as for any end.
     let mut stale = failed.clone();
     stale.revision += 1;
@@ -1735,7 +1790,8 @@ pub async fn a_run_is_ended_by_its_holder_only<S: Store>(store: &S) {
             .unwrap_err(),
         StoreError::Conflict
     );
-    // The holder: the end and the retry in one update.
+    assert!(units().await.is_empty(), "no unit is recorded");
+    // The holder: the end, the retry and the unit in one update.
     let ended = match store
         .end_run_as(&failed, &with_retry, &node("node-1"), None)
         .await
@@ -1747,6 +1803,7 @@ pub async fn a_run_is_ended_by_its_holder_only<S: Store>(store: &S) {
     assert_eq!(ended.run.state, RunState::Failed);
     assert_eq!(ended.retry, Some(retry.clone()));
     assert_eq!(store.run(retry.id).await.unwrap(), Some(retry));
+    assert_eq!(units().await, [unit]);
     // A run that is over is not ended again: a conflict for its holder,
     // and not the other member's either.
     assert_eq!(
@@ -1770,6 +1827,7 @@ pub async fn a_run_is_ended_by_its_holder_only<S: Store>(store: &S) {
     failed.reason = Some(ErrorCode::RunFailed);
     failed.finished_at = Some(T0 + 8);
     let mailing = EndWrites {
+        unit: None,
         mail: Some(MailKind::Failure),
         retry: None,
         notify: None,

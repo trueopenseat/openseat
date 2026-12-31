@@ -735,6 +735,7 @@ pub(super) fn facts(caps: NotifyCaps) -> NotifyFacts {
 
 fn notifying(caps: NotifyCaps) -> EndWrites {
     EndWrites {
+        unit: None,
         mail: None,
         retry: None,
         notify: Some(facts(caps)),
@@ -887,6 +888,7 @@ pub async fn a_run_s_end_writes_its_notification_row<S: Store>(store: &S) {
             &run_ended(first_try, RunState::Failed, T0 + 41),
             RunState::Queued,
             &EndWrites {
+                unit: None,
                 mail: None,
                 retry: Some(retry.clone()),
                 notify: Some(facts(caps)),

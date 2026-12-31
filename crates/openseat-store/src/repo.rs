@@ -1458,6 +1458,13 @@ pub trait DeploymentRepo: Send + Sync {
         &self,
         version: VersionId,
     ) -> impl Future<Output = StoreResult<Option<Deployment>>> + Send;
+    /// Whether the rows show that the migration of the version succeeded
+    /// (EL5): the version is the active one of its space, a deployment that
+    /// succeeded names it, or its run of the trigger `migrate` succeeded.
+    fn migration_succeeded(
+        &self,
+        version: VersionId,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// The versions of a space, newest first.
     fn list_versions(
         &self,

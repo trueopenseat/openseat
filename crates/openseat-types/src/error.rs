@@ -121,7 +121,7 @@ codes! {
     DeployBundleRejected => "deploy.bundle_rejected", Some(400), Bundle;
     DeployInterrupted => "deploy.interrupted", None, Hub;
     DeployCancelled => "deploy.cancelled", None, Caller;
-    DeployMigrationFailed => "deploy.migration_failed", None, Bundle;
+    DeployMigrationFailed => "deploy.migration_failed", Some(409), Bundle;
     DeployMigrationTimeout => "deploy.migration_timeout", None, Bundle;
     PlanUnknownType => "plan.unknown_type", None, Bundle;
     PlanInvalidProjectFile => "plan.invalid_project_file", None, Bundle;

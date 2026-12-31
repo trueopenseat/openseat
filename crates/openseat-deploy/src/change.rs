@@ -1544,7 +1544,8 @@ impl<S: Store + 'static> Deployer<S> {
     ///
     /// Errors: `request.not_found` for a number the space does not keep,
     /// `backend.mismatch`, `version.not_understood`, `backend.not_allowed`,
-    /// `binary.not_allowed`; `settings.invalid` for a version with an
+    /// `binary.not_allowed`, `deploy.migration_failed` for a version whose
+    /// migration has not succeeded; `settings.invalid` for a version with an
     /// uploaded program when the settings it would run with, the space's own
     /// with `keep_settings`, do not go with it.
     pub async fn rollback_target(

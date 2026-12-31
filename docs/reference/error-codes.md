@@ -143,7 +143,7 @@ Each code has an entry in [Troubleshooting](../troubleshooting.md) that says wha
 | [`deploy.bundle_rejected`](../troubleshooting.md#deploybundle_rejected) | 400 | bundle |
 | [`deploy.interrupted`](../troubleshooting.md#deployinterrupted) | none | hub |
 | [`deploy.cancelled`](../troubleshooting.md#deploycancelled) | none | caller |
-| [`deploy.migration_failed`](../troubleshooting.md#deploymigration_failed) | none | bundle |
+| [`deploy.migration_failed`](../troubleshooting.md#deploymigration_failed) | 409 | bundle |
 | [`deploy.migration_timeout`](../troubleshooting.md#deploymigration_timeout) | none | bundle |
 | [`deploy.unchecked_replace`](../troubleshooting.md#deployunchecked_replace) | none | hub |
 

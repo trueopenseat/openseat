@@ -437,6 +437,28 @@ impl PgStore {
     }
 }
 
+/// Records a unit that may still run, and forgets those whose time is over.
+pub(super) async fn put_stray(tx: &mut Tx<'_>, unit: &StrayUnit, now: Millis) -> TxResult<()> {
+    tx.execute(sql("DELETE FROM stray_units WHERE until <= $1").bind(now))
+        .await?;
+    tx.execute(
+        sql(
+            "INSERT INTO stray_units (run_id, space_id, instance_id, until)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (run_id) DO UPDATE SET
+                space_id = EXCLUDED.space_id,
+                instance_id = EXCLUDED.instance_id,
+                until = EXCLUDED.until",
+        )
+        .bind(unit.run_id.to_string())
+        .bind(unit.space_id.to_string())
+        .bind(unit.instance_id.to_string())
+        .bind(unit.until),
+    )
+    .await?;
+    Ok(())
+}
+
 impl RunRepo for PgStore {
     async fn insert_run(&self, run: &Run) -> StoreResult<()> {
         with_retry!(self, "insert_run", |tx| {
@@ -872,23 +894,7 @@ impl RunRepo for PgStore {
 
     async fn put_stray_unit(&self, unit: &StrayUnit, now: Millis) -> StoreResult<()> {
         with_retry!(self, "put_stray_unit", |tx| {
-            tx.execute(sql("DELETE FROM stray_units WHERE until <= $1").bind(now))
-                .await?;
-            tx.execute(
-                sql(
-                    "INSERT INTO stray_units (run_id, space_id, instance_id, until)
-                     VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (run_id) DO UPDATE SET
-                        space_id = EXCLUDED.space_id,
-                        instance_id = EXCLUDED.instance_id,
-                        until = EXCLUDED.until",
-                )
-                .bind(unit.run_id.to_string())
-                .bind(unit.space_id.to_string())
-                .bind(unit.instance_id.to_string())
-                .bind(unit.until),
-            )
-            .await?;
+            put_stray(tx, unit, now).await?;
             Ok(End::Commit(()))
         })
     }

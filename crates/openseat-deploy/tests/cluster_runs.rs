@@ -1163,6 +1163,40 @@ async fn migration_in(hubs: [&Hub; 2], space: &Space, state: RunState) -> Run {
     runs.remove(0)
 }
 
+/// How many versions of the space are stored, whatever is said of them.
+async fn stored(hub: &Hub, space: &Space) -> usize {
+    hub.store.inner.list_versions(space.id).await.unwrap().len()
+}
+
+/// The version is no target of a rollback: the refusal says why and what to
+/// do.
+async fn is_no_target(hub: &Hub, space: &Space, number: u32) {
+    let asked = openseat_deploy::Asked::by_the_hub;
+    let deployer = &hub.deployer;
+    let review = deployer
+        .rollback_target(space.id, hub.user, number, false, &asked())
+        .await
+        .err();
+    let request = deployer
+        .activate_version(space.id, hub.user, number, false, asked())
+        .await
+        .err();
+    for refused in [review, request] {
+        let refused = refused.expect("a version that has not migrated is refused");
+        assert_eq!(
+            refused.code,
+            ErrorCode::DeployMigrationFailed,
+            "{refused:?}"
+        );
+        assert!(
+            refused.message.contains("its migration has not succeeded")
+                && refused.message.contains("Deploy"),
+            "{}",
+            refused.message
+        );
+    }
+}
+
 /// `node-2` deploys the space, and migrates it.
 async fn the_other_deploys(two: &Hub, space: &Space) {
     let starts = two.fake.run_specs().len();
@@ -1242,6 +1276,75 @@ async fn a_migration_that_runs_is_stopped_when_its_deployment_is_over() {
         two.deployment(begun.id).await.error_code,
         Some(ErrorCode::DeployInterrupted)
     );
+    two.until("its version to be removed", || async {
+        tick(&two).await;
+        stored(&two, &space).await == 0
+    })
+    .await;
+    the_other_deploys(&two, &space).await;
+    assert_eq!(stored(&two, &space).await, 1);
+}
+
+/// [EL5] A version is stored for the node that runs its migration. Until the
+/// migration has succeeded, no node takes it as the target of a rollback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_whose_migration_runs_is_no_target_of_a_rollback() {
+    let Some((one, two, space)) = two_with_elixir().await else {
+        return;
+    };
+    two.deployer.start_runner();
+    one.fake.push_run_behaviour(RunBehaviour::Hangs);
+    let begun = migrates_on_the_other(&one, &space).await;
+    let run = migration_in([&one, &two], &space, RunState::Running).await;
+    assert_eq!(stored(&two, &space).await, 1, "stored for the holder");
+    is_no_target(&two, &space, 1).await;
+    is_no_target(&one, &space, 1).await;
+
+    assert!(one.fake.end_run(run.id, RunEnd::Success, Some(0)));
+    one.until("the deployment to end", || async {
+        tick(&one).await;
+        tick(&two).await;
+        one.deployment(begun.id).await.state.is_terminal()
+    })
+    .await;
+    assert_eq!(one.finish(begun.id).await.state, DeploymentState::Succeeded);
+    let asked = openseat_deploy::Asked::by_the_hub();
+    let target = two
+        .deployer
+        .rollback_target(space.id, two.user, 1, false, &asked)
+        .await
+        .unwrap();
+    assert_eq!(target.number, 1);
+}
+
+/// [EL5] The node that deploys goes away during the migration, and the
+/// version it stored cannot be removed: nobody rolls back to it, and the
+/// housekeeping removes it later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_whose_node_went_away_while_it_migrated_is_no_target_of_a_rollback() {
+    let Some((one, two, space)) = two_with_elixir().await else {
+        return;
+    };
+    two.deployer.start_runner();
+    one.fake.push_run_behaviour(RunBehaviour::Hangs);
+    migrates_on_the_other(&one, &space).await;
+    migration_in([&one, &two], &space, RunState::Running).await;
+    let keeps = ("keeps_versions", "no version is deleted");
+    two.refuse_writes(keeps, "DELETE", "versions", None, None)
+        .await;
+    goes_away(&one.store.inner, "node-1", "node-2").await;
+    one.deployer.release_runs();
+    migration_in([&one, &two], &space, RunState::Cancelled).await;
+    for _ in 0..20 {
+        tick(&two).await;
+    }
+    assert_eq!(stored(&two, &space).await, 1);
+    is_no_target(&two, &space, 1).await;
+
+    two.allow_writes("keeps_versions", "versions").await;
+    let report = two.deployer.run_once(two.now()).await;
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(stored(&two, &space).await, 0);
     the_other_deploys(&two, &space).await;
 }
 

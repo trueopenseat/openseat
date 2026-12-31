@@ -16,6 +16,7 @@ use openseat_store::repo::Store;
 use openseat_types::api::deployments::DeploymentTrigger;
 use openseat_types::api::runs::RunTrigger;
 use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::id::SpaceId;
 use openseat_types::plan::{
     JobMark, JobPlan, Placeholders, Plan, RunPlan, Tools, VersionPlan, Workdir,
 };
@@ -137,6 +138,37 @@ impl<S: Store + 'static> Deployer<S> {
         }
     }
 
+    /// Whether the migration of `version` succeeded, or it has none. A
+    /// version whose migration did not is not activated by anybody.
+    ///
+    /// A version is stored when its deployment makes it active, which is
+    /// after its migration. The one stored earlier is that of a deployment
+    /// whose space another node holds (`run_for`): it has no
+    /// `definition_version`, and only the rows of its run, its deployment or
+    /// its space show that its migration succeeded.
+    pub(crate) async fn has_migrated(&self, version: &Version) -> Result<bool> {
+        let migrates = version
+            .plan
+            .service()
+            .is_some_and(|plan| plan.before_start.is_some());
+        if !migrates || !version.definition_version.is_empty() {
+            return Ok(true);
+        }
+        Ok(self.inner.store.migration_succeeded(version.id).await?)
+    }
+
+    /// The versions of a space, newest first, without one whose migration
+    /// has not succeeded ([`Deployer::has_migrated`]).
+    pub async fn versions_of(&self, space: SpaceId) -> Result<Vec<Version>> {
+        let mut versions = Vec::new();
+        for version in self.inner.store.list_versions(space).await? {
+            if self.has_migrated(&version).await? {
+                versions.push(version);
+            }
+        }
+        Ok(versions)
+    }
+
     /// Whether the secrets of the space open, and what the Hub made for it
     /// ([`Deployer::generated_env`]).
     async fn values_open(&self, space: &Space, version: &Version) -> Result<()> {
@@ -200,7 +232,7 @@ fn failed(error: Error, began: bool, serves: bool) -> Error {
         ),
         // The Hub's fault and not the bundle's. The mark keeps following
         // from trying the commit again by itself.
-        ErrorCode::RunLost => {
+        ErrorCode::RunLost if began => {
             let detail = detail.get_or_insert_with(|| serde_json::json!({}));
             if let Some(detail) = detail.as_object_mut() {
                 detail.insert(OF_A_MIGRATION.to_owned(), true.into());
@@ -229,7 +261,8 @@ fn failed(error: Error, began: bool, serves: bool) -> Error {
             format!("the migration could not run: {why}. {active} {NOT_UNDONE} Deploy again."),
         ),
         code => (
-            if code.as_str().starts_with("run.") {
+            // A lost run is the Hub's fault, also when nothing was run.
+            if code != ErrorCode::RunLost && code.as_str().starts_with("run.") {
                 ErrorCode::DeployMigrationFailed
             } else {
                 code
@@ -267,7 +300,7 @@ mod tests {
     fn said(code: ErrorCode, began: bool, serves: bool) -> (ErrorCode, String) {
         let error = Error::new(code, "why").with_detail(serde_json::json!({ "run": "x" }));
         let error = failed(error, began, serves);
-        assert_eq!(was_lost(&error), code == ErrorCode::RunLost);
+        assert_eq!(was_lost(&error), code == ErrorCode::RunLost && began);
         (error.code, error.message)
     }
 
@@ -316,12 +349,17 @@ mod tests {
             assert!(message.contains(&format!(
                 "does not know how far it came: why. {active}{PART}"
             )));
-            let (code, message) = said(ErrorCode::DeployInProgress, false, serves);
-            assert_eq!(code, ErrorCode::DeployInProgress);
-            assert!(
-                message.contains("The database was not changed by it."),
-                "{message}"
-            );
+            for passes in [ErrorCode::DeployInProgress, ErrorCode::RunLost] {
+                let (code, message) = said(passes, false, serves);
+                assert_eq!(code, passes);
+                assert_eq!(
+                    message,
+                    format!(
+                        "the migration was not started: why. The database was not changed by \
+                         it. {active} Deploy again."
+                    )
+                );
+            }
         }
         assert_eq!(
             with_its_changes("it did not start; the previous version is still active"),
