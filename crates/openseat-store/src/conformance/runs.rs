@@ -2,13 +2,13 @@
 
 use super::{T0, bundle, deployment, space, user, version};
 use crate::model::{
-    Admitted, Bundle, EndWrites, Ended, MailKind, NodeId, Output, Run, RunGate, Space, SpaceKind,
-    StrayUnit, TakeGate, Taken, User, Version,
+    Admitted, Bundle, DeploymentState, EndWrites, Ended, MailKind, NodeId, Output, Run, RunGate,
+    Space, SpaceKind, StrayUnit, TakeGate, Taken, User, Version,
 };
 use crate::repo::{Store, StoreError};
 use openseat_types::ErrorCode;
 use openseat_types::api::runs::{RunState, RunTrigger};
-use openseat_types::id::{InstanceId, OutputId, RunId};
+use openseat_types::id::{InstanceId, OutputId, RunId, VersionId};
 use openseat_types::plan::VersionPlan;
 use openseat_types::settings::Concurrency;
 
@@ -1212,6 +1212,173 @@ async fn taken<S: Store>(store: &S, w: &World, by: &str) -> Run {
     }
 }
 
+/// [EL5] A migration is taken only while the deployment that names it is
+/// `migrating`, and only while no other migration of the space is under
+/// way: none that runs, none that waits for longer, and no unit of one that
+/// may still run. Another run's unit does not count.
+pub async fn a_migration_is_taken_for_its_deployment_and_alone<S: Store>(store: &S) {
+    let w = world(store).await;
+    let any = TakeGate {
+        one: false,
+        per_space: None,
+        concurrency: Concurrency::Allow,
+    };
+    let migration = || Run {
+        trigger: RunTrigger::Migrate,
+        ..run(&w.one, &w.ada)
+    };
+    let take = async |row: &Run, at| {
+        let next = started(row, at);
+        store.take_run(&next, &node("node-1"), any, false).await
+    };
+    let first = migration();
+    store.insert_run(&first).await.unwrap();
+    assert_eq!(
+        take(&first, T0 + 1).await,
+        Ok(Taken::NoRoom),
+        "no deployment"
+    );
+
+    let mut of = super::deployment(&w.files, &w.ada);
+    store.lock_space(&of).await.unwrap();
+    store.set_deployment_run(of.id, first.id).await.unwrap();
+    assert_eq!(take(&first, T0 + 1).await, Ok(Taken::NoRoom), "too early");
+    let was = std::mem::replace(&mut of.state, DeploymentState::Migrating);
+    of = store.update_deployment(&of, was).await.unwrap();
+
+    // One that waits for longer goes first; a later one does not count.
+    let second = migration();
+    store.insert_run(&second).await.unwrap();
+    assert!(first.id.to_string() < second.id.to_string());
+    let Ok(Taken::Yes(going)) = take(&first, T0 + 1).await else {
+        panic!("the migration of the deployment is taken");
+    };
+
+    // The deployment is over, and its migration still runs.
+    of.state = DeploymentState::Failed;
+    of.finished_at = Some(T0 + 2);
+    store
+        .update_deployment(&of, DeploymentState::Migrating)
+        .await
+        .unwrap();
+    let mut next = super::deployment(&w.files, &w.ada);
+    store.lock_space(&next).await.unwrap();
+    store.set_deployment_run(next.id, second.id).await.unwrap();
+    next.state = DeploymentState::Migrating;
+    let next = store
+        .update_deployment(&next, DeploymentState::Queued)
+        .await
+        .unwrap();
+    assert_eq!(take(&second, T0 + 3).await, Ok(Taken::NoRoom), "it runs");
+
+    let unit = |run_id| StrayUnit {
+        run_id,
+        space_id: w.report.id,
+        instance_id: InstanceId::new(),
+        until: T0 + 100,
+    };
+    store.put_stray_unit(&unit(first.id), T0).await.unwrap();
+    let ended = Run {
+        state: RunState::Lost,
+        updated_at: T0 + 4,
+        finished_at: Some(T0 + 4),
+        ..going
+    };
+    store.update_run(&ended, RunState::Running).await.unwrap();
+    assert_eq!(take(&second, T0 + 5).await, Ok(Taken::NoRoom), "its unit");
+
+    // A unit whose run is not known counts; one of another run does not.
+    store.delete_stray_unit(first.id).await.unwrap();
+    let unknown = unit(RunId::new());
+    store.put_stray_unit(&unknown, T0).await.unwrap();
+    assert_eq!(take(&second, T0 + 5).await, Ok(Taken::NoRoom), "unknown");
+    store.delete_stray_unit(unknown.run_id).await.unwrap();
+    let job = finished(store, &w.one, &w.ada).await;
+    store.put_stray_unit(&unit(job.id), T0).await.unwrap();
+
+    // The deployment ends while its migration waits.
+    let mut over = next.clone();
+    over.state = DeploymentState::Failed;
+    over.finished_at = Some(T0 + 6);
+    store
+        .update_deployment(&over, DeploymentState::Migrating)
+        .await
+        .unwrap();
+    assert_eq!(take(&second, T0 + 7).await, Ok(Taken::NoRoom), "over");
+
+    // The same for one that is not over, and with a unit whose time passed.
+    let mut last = super::deployment(&w.files, &w.ada);
+    store.lock_space(&last).await.unwrap();
+    let third = migration();
+    store.insert_run(&third).await.unwrap();
+    store.set_deployment_run(last.id, third.id).await.unwrap();
+    last.state = DeploymentState::Migrating;
+    store
+        .update_deployment(&last, DeploymentState::Queued)
+        .await
+        .unwrap();
+    assert_eq!(take(&third, T0 + 8).await, Ok(Taken::NoRoom), "one waits");
+    let cancelled = Run {
+        state: RunState::Cancelled,
+        updated_at: T0 + 8,
+        finished_at: Some(T0 + 8),
+        ..second
+    };
+    store
+        .update_run(&cancelled, RunState::Queued)
+        .await
+        .unwrap();
+    store.put_stray_unit(&unit(first.id), T0).await.unwrap();
+    assert_eq!(take(&third, T0 + 99).await, Ok(Taken::NoRoom), "its unit");
+    assert!(matches!(take(&third, T0 + 100).await, Ok(Taken::Yes(_))));
+}
+
+/// [EL5] That the migration of a version succeeded is read from its run,
+/// from a deployment that succeeded with it, or from the space that has it
+/// active, so it holds when one of them was removed.
+pub async fn a_version_has_migrated_when_a_row_says_so<S: Store>(store: &S) {
+    let w = world(store).await;
+    let one = w.one.id;
+    let migrated = async || store.migration_succeeded(one).await.unwrap();
+    assert!(!migrated().await, "nothing names the version");
+    // The runs of another trigger say nothing.
+    finished(store, &w.one, &w.ada).await;
+    assert!(!migrated().await);
+
+    let migration = Run {
+        trigger: RunTrigger::Migrate,
+        ..run(&w.one, &w.ada)
+    };
+    store.insert_run(&migration).await.unwrap();
+    assert!(!migrated().await, "it waits");
+    for (state, says) in [(RunState::Failed, false), (RunState::Succeeded, true)] {
+        let migration = Run {
+            id: RunId::new(),
+            state,
+            finished_at: Some(T0 + 1),
+            ..migration.clone()
+        };
+        store.insert_run(&migration).await.unwrap();
+        assert_eq!(migrated().await, says, "{state:?}");
+        assert!(!store.migration_succeeded(VersionId::new()).await.unwrap());
+    }
+
+    // The deployment of another version.
+    let two = store.insert_version(&version(&w.files)).await.unwrap();
+    let other = two.id;
+    let mut of = super::deployment(&w.files, &w.ada);
+    of.version_id = Some(other);
+    store.lock_space(&of).await.unwrap();
+    assert!(!store.migration_succeeded(other).await.unwrap(), "not over");
+    of.state = DeploymentState::Succeeded;
+    of.finished_at = Some(T0 + 2);
+    store
+        .update_deployment(&of, DeploymentState::Queued)
+        .await
+        .unwrap();
+    assert!(store.migration_succeeded(other).await.unwrap());
+}
+
 /// [5.2d1] A request passes the gate in the store: `skip` refuses while
 /// a run of the same variant is not over and names it; a full queue is
 /// refused with the number waiting; `queue` and `allow` admit. Nothing
@@ -1588,7 +1755,15 @@ pub async fn a_run_is_ended_by_its_holder_only<S: Store>(store: &S) {
     let mut retry = run(&w.one, &w.ada);
     retry.retry_of = Some(going.id);
     retry.attempt = 2;
+    let unit = StrayUnit {
+        run_id: going.id,
+        space_id: w.report.id,
+        instance_id: InstanceId::new(),
+        until: T0 + 100,
+    };
+    let units = async || store.stray_units(w.report.id, T0 + 8).await.unwrap();
     let with_retry = EndWrites {
+        unit: Some(unit.clone()),
         mail: Some(MailKind::Failure),
         retry: Some(retry.clone()),
         notify: None,
@@ -1604,6 +1779,7 @@ pub async fn a_run_is_ended_by_its_holder_only<S: Store>(store: &S) {
     assert_eq!(store.run(going.id).await.unwrap().unwrap(), going);
     assert_eq!(store.run(retry.id).await.unwrap(), None);
     assert!(store.mail_of_run(going.id).await.unwrap().is_empty());
+    assert!(units().await.is_empty(), "no unit is recorded");
     // A stale revision is a conflict, as for any end.
     let mut stale = failed.clone();
     stale.revision += 1;
@@ -1614,7 +1790,8 @@ pub async fn a_run_is_ended_by_its_holder_only<S: Store>(store: &S) {
             .unwrap_err(),
         StoreError::Conflict
     );
-    // The holder: the end and the retry in one update.
+    assert!(units().await.is_empty(), "no unit is recorded");
+    // The holder: the end, the retry and the unit in one update.
     let ended = match store
         .end_run_as(&failed, &with_retry, &node("node-1"), None)
         .await
@@ -1626,6 +1803,7 @@ pub async fn a_run_is_ended_by_its_holder_only<S: Store>(store: &S) {
     assert_eq!(ended.run.state, RunState::Failed);
     assert_eq!(ended.retry, Some(retry.clone()));
     assert_eq!(store.run(retry.id).await.unwrap(), Some(retry));
+    assert_eq!(units().await, [unit]);
     // A run that is over is not ended again: a conflict for its holder,
     // and not the other member's either.
     assert_eq!(
@@ -1649,6 +1827,7 @@ pub async fn a_run_is_ended_by_its_holder_only<S: Store>(store: &S) {
     failed.reason = Some(ErrorCode::RunFailed);
     failed.finished_at = Some(T0 + 8);
     let mailing = EndWrites {
+        unit: None,
         mail: Some(MailKind::Failure),
         retry: None,
         notify: None,

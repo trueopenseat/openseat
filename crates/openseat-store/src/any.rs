@@ -936,6 +936,7 @@ forward! {
         fn list_serving_uploaded() -> StoreResult<Vec<ServesUploaded>>;
         fn list_served_trees() -> StoreResult<Vec<ServedTree>>;
         fn deployment_of_version(version: VersionId) -> StoreResult<Option<Deployment>>;
+        fn migration_succeeded(version: VersionId) -> StoreResult<bool>;
         fn list_versions(space: SpaceId) -> StoreResult<Vec<Version>>;
         fn delete_version(id: VersionId, now: Millis) -> StoreResult<()>;
     }

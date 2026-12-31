@@ -973,6 +973,27 @@ async fn a_left_run_is_offered_for_a_take_over_before_it_is_lost() {
     let Taken::Yes(going) = store.take_run(&started, &left, gate, false).await.unwrap() else {
         panic!("the left member takes the run");
     };
+    // And a migration, which nobody else may start beside while it may
+    // still be going there (EL5).
+    let mut migration = openseat_store::model::Run {
+        id: openseat_types::id::RunId::new(),
+        trigger: openseat_types::api::runs::RunTrigger::Migrate,
+        ..queued.clone()
+    };
+    store.insert_run(&migration).await.unwrap();
+    migration.state = RunState::Running;
+    migration.started_at = started.started_at;
+    migration.instance_id = Some(openseat_types::id::InstanceId::new());
+    migration.time_limit = Some(24 * 60 * 60_000);
+    let migration = store
+        .update_run(&migration, RunState::Queued)
+        .await
+        .unwrap();
+    hub.on_the_database(&format!(
+        "UPDATE runs SET node_id = 'left-1' WHERE id = '{}'",
+        migration.id
+    ))
+    .await;
     // It leaves with the run going.
     assert!(store.leave_member(&left, true).await.unwrap());
 
@@ -985,6 +1006,9 @@ async fn a_left_run_is_offered_for_a_take_over_before_it_is_lost() {
         let (answer, asked) = (Arc::clone(&answer), Arc::clone(&asked));
         Arc::new(move |run| {
             assert_eq!(run.node_id, "left-1");
+            if run.trigger == openseat_types::api::runs::RunTrigger::Migrate {
+                return Box::pin(async { LeftRun::Lose });
+            }
             asked.fetch_add(1, Ordering::SeqCst);
             let said = *answer.lock().unwrap();
             Box::pin(async move { said })
@@ -1010,7 +1034,10 @@ async fn a_left_run_is_offered_for_a_take_over_before_it_is_lost() {
     // the run.
     for _ in 0..3 {
         let report = janitor.pass().await;
-        assert!(report.lost.is_empty(), "{report:?}");
+        assert!(
+            report.lost.iter().all(|run| *run == migration.id),
+            "{report:?}"
+        );
         if asked.load(Ordering::SeqCst) > 0 {
             break;
         }
@@ -1033,4 +1060,11 @@ async fn a_left_run_is_offered_for_a_take_over_before_it_is_lost() {
     let report = janitor.pass().await;
     assert_eq!(report.lost, vec![going.id], "{report:?}");
     assert_eq!(state().await, RunState::Lost);
+
+    let lost = store.run(migration.id).await.unwrap().unwrap();
+    assert_eq!(lost.state, RunState::Lost);
+    let units = store.stray_units(space.id, hub.now()).await.unwrap();
+    assert_eq!(units.len(), 1, "of the migration alone: {units:?}");
+    assert_eq!(units[0].run_id, migration.id);
+    assert!(units[0].until > hub.now() + 23 * 60 * 60_000);
 }

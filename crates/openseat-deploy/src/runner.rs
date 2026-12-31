@@ -20,8 +20,8 @@ use openseat_dispatch::RunReservation;
 use openseat_exec::RunRef;
 use openseat_exec::set::{BackendState, Budget};
 use openseat_store::model::{
-    Admitted, EndWrites, Ended, EndedRun, Firing, Millis, NodeId, Output, Run, RunGate, Space,
-    SpaceKind, StrayUnit, TakeGate, Taken, Version,
+    Admitted, DeploymentState, EndWrites, Ended, EndedRun, Firing, Millis, NodeId, Output, Run,
+    RunGate, Space, SpaceKind, StrayUnit, TakeGate, Taken, Version,
 };
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::LogStream;
@@ -30,9 +30,9 @@ use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::api::spaces::SpaceState;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::event::Event;
-use openseat_types::id::{DeploymentId, InstanceId, OutputId, RunId, SpaceId, UserId};
+use openseat_types::id::{DeploymentId, InstanceId, OutputId, RunId, SpaceId, UserId, VersionId};
 use openseat_types::params::ParamValues;
-use openseat_types::plan::JobPlan;
+use openseat_types::plan::{EnvironmentPlan, JobPlan, VersionPlan};
 use openseat_types::settings::{
     Concurrency, EffectiveSettings, SettingsFor, SpaceSettings, resolve_for,
 };
@@ -70,7 +70,7 @@ fn take_gate(run: &Run, settings: &EffectiveSettings, per_space: u32) -> TakeGat
     let one = settings.nodes == openseat_types::settings::Nodes::One;
     match run.trigger {
         // It belongs to its deployment, not to `concurrency`.
-        RunTrigger::Deploy | RunTrigger::Rollback => TakeGate {
+        RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Migrate => TakeGate {
             one,
             per_space: None,
             concurrency: Concurrency::Allow,
@@ -433,6 +433,12 @@ fn on_no_backend(error: &Error) -> bool {
 /// still waits for the backend to say how the run ended.
 const UNIT_END_MARGIN: Millis = 60_000;
 
+/// How long a migration waits before its deployment's log says so.
+const WAIT_IS_SAID: Millis = 1_000;
+
+/// After how long a migration that no deployment names is ended.
+const UNNAMED_IS_OVER: Millis = 60_000;
+
 /// The runs a space's status looks through, a page at a time, for the
 /// newest run of the default rendering.
 const JOB_STATUS_PAGE: u32 = 64;
@@ -527,9 +533,11 @@ fn will_retry(run: &Run, ending: &Ending, retries: Option<u32>) -> bool {
         // (C34).
         // `Unknown` is never stored; if it were met, nothing is repeated
         // on a guess.
-        RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Refresh | RunTrigger::Unknown => {
-            false
-        }
+        RunTrigger::Deploy
+        | RunTrigger::Rollback
+        | RunTrigger::Migrate
+        | RunTrigger::Refresh
+        | RunTrigger::Unknown => false,
     };
     let retried = match run.reason {
         Some(ErrorCode::RunFailed | ErrorCode::RunLost) => true,
@@ -783,14 +791,34 @@ impl<S: Store + 'static> Deployer<S> {
                 ),
             )));
         }
-        let job = version
-            .plan
-            .job()
-            .cloned()
-            .ok_or_else(|| ContextError::Definite(not_a_job(&space)))?;
-        let mut settings = self
-            .job_settings(&space, &version, &job)
-            .map_err(ContextError::Definite)?;
+        let no_job = || ContextError::Definite(not_a_job(&space));
+        let (job, mut settings) = match (run.trigger, &version.plan) {
+            // The one run of a service: the migration of the version a
+            // deployment is about to start, with that version's settings,
+            // as its first instance gets them.
+            (RunTrigger::Migrate, VersionPlan::Service(plan)) => {
+                let job = crate::migration::job_of(plan).ok_or_else(no_job)?;
+                let mut settings = crate::spec_builder::effective_settings(
+                    &version.settings,
+                    plan,
+                    &self.inner.config,
+                )
+                .map_err(ContextError::Definite)?;
+                settings.run_timeout = openseat_types::units::Duration::from_millis(
+                    u64::try_from(self.inner.config.runs.migrate_timeout.as_millis())
+                        .unwrap_or(u64::MAX),
+                );
+                (job, settings)
+            }
+            (RunTrigger::Migrate, VersionPlan::Job(_)) => return Err(no_job()),
+            _ => {
+                let job = version.plan.job().cloned().ok_or_else(no_job)?;
+                let settings = self
+                    .job_settings(&space, &version, &job)
+                    .map_err(ContextError::Definite)?;
+                (job, settings)
+            }
+        };
         // A run that started keeps the time limit it started with (L3 of
         // the third review): a later change of `run_timeout` neither moves
         // its unit's limit nor the Hub's bound on that unit.
@@ -851,7 +879,7 @@ impl<S: Store + 'static> Deployer<S> {
     /// error is then the answer: a run left for that would be watched by
     /// nothing until the next start.
     async fn leave_run(&self, run: &Run, tries: u32) -> Result<bool> {
-        let of_deployment = matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback);
+        let of_deployment = run.trigger.is_a_step();
         let leave = if of_deployment && locked(&self.inner.jobs.versions).contains_key(&run.id) {
             false
         } else {
@@ -1041,7 +1069,8 @@ impl<S: Store + 'static> Deployer<S> {
         let given = &request.params;
         let inner = &self.inner;
         let space = self.space_to_run(space_id).await?;
-        if space.kind != SpaceKind::Job {
+        // A migration is a step of a deployment, and nobody asks for one.
+        if space.kind != SpaceKind::Job || trigger == RunTrigger::Migrate {
             return Err(not_a_job(&space));
         }
         // A version this release cannot read is not run (C13, §7).
@@ -1320,6 +1349,7 @@ impl<S: Store + 'static> Deployer<S> {
                                 json!({ "run": id.to_string() }),
                             );
                             self.run_done(id);
+                            self.without_its_version(&stored).await;
                             return Ok(stored);
                         }
                         // It was started, or ended, just now.
@@ -1683,10 +1713,7 @@ impl<S: Store + 'static> Deployer<S> {
         };
         let mut failed = 0;
         for run in runs {
-            if run.state != RunState::Queued
-                || !matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
-                || run.node_id != me
-            {
+            if run.state != RunState::Queued || !run.trigger.is_a_step() || run.node_id != me {
                 continue;
             }
             let taken_elsewhere =
@@ -1791,8 +1818,8 @@ impl<S: Store + 'static> Deployer<S> {
                 }
             }
             let _ = self.track(run.id);
-            let of_deployment = matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
-                && !locked(&inner.jobs.versions).contains_key(&run.id);
+            let of_deployment =
+                run.trigger.is_a_step() && !locked(&inner.jobs.versions).contains_key(&run.id);
             if of_deployment {
                 of_deployments.push(run);
                 continue;
@@ -1871,7 +1898,7 @@ impl<S: Store + 'static> Deployer<S> {
                 Err(e) => {
                     tracing::warn!("{}", e.message);
                     tries = 1;
-                    if matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback) {
+                    if run.trigger.is_a_step() {
                         continue;
                     }
                 }
@@ -2037,6 +2064,20 @@ impl<S: Store + 'static> Deployer<S> {
         // may still be going on its node, and is never started again by
         // itself.
         let stopped = row.has_deadline;
+        // No other migration of the space may start beside one that may
+        // still be going: its unit is recorded with its end, and not when
+        // the end is refused because the node took the run back (EL5).
+        let unit = match &row.instance_id {
+            Some(instance_id) if row.trigger == RunTrigger::Migrate && !stopped => {
+                Some(StrayUnit {
+                    run_id: row.id,
+                    space_id: row.space_id,
+                    instance_id: instance_id.clone(),
+                    until: self.unit_ends_by(row, None, false),
+                })
+            }
+            _ => None,
+        };
         last.message = Some(if stopped {
             "the node that ran this run stopped answering and was declared gone. The run's \
              deadline came there, so it was stopped, and it is not going any more"
@@ -2071,6 +2112,7 @@ impl<S: Store + 'static> Deployer<S> {
             )
             .await;
         let writes = EndWrites {
+            unit,
             mail: if self.mail_on() {
                 crate::outbox::mail_kind(last.trigger, last.state)
             } else {
@@ -2124,6 +2166,7 @@ impl<S: Store + 'static> Deployer<S> {
         // Already stored with the end. The sink skips an id it has.
         self.inner.events.record(event);
         self.run_done(stored.id);
+        self.without_its_version(stored).await;
         if let Some(retry) = &ended.retry {
             let _ = self.track(retry.id);
             self.event(
@@ -2166,6 +2209,7 @@ impl<S: Store + 'static> Deployer<S> {
         last.updated_at = self.now();
         last.finished_at = Some(last.updated_at);
         let writes = EndWrites {
+            unit: None,
             mail: None,
             retry: None,
             notify: None,
@@ -2196,6 +2240,7 @@ impl<S: Store + 'static> Deployer<S> {
             }),
         );
         self.run_done(stored.id);
+        self.without_its_version(stored).await;
         self.inner.jobs.wake.notify_one();
         Ok(true)
     }
@@ -2298,7 +2343,7 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     async fn carry_now(&self, run: Run, report: &mut ResumeReport) {
-        if matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback) {
+        if run.trigger.is_a_step() {
             let id = run.id;
             if let Err(e) = self.abandon_runs(vec![run], report).await {
                 tracing::warn!(
@@ -2332,6 +2377,7 @@ impl<S: Store + 'static> Deployer<S> {
             run_id: run.id,
             instance_id,
         });
+        let mut unrecorded = None;
         if let Some(target) = &target {
             if inner
                 .backends
@@ -2344,13 +2390,26 @@ impl<S: Store + 'static> Deployer<S> {
                     .await
                     .ok()
                     .map(|context| context.settings.run_timeout.as_std());
-                self.stray(run, target, timeout, false).await;
+                if !self.stray(run, target, timeout, false).await {
+                    unrecorded = Some(self.stray_unit(run, target, timeout, false));
+                }
+            } else {
+                // Recorded when this node was declared gone (see
+                // `lose_run`): the next migration need not wait for it.
+                let _ = inner.store.delete_stray_unit(run.id).await;
             }
             let _ = inner.backends.finish_run(target, false).await;
         }
-        let (deployer, id) = (self.clone(), run.id);
+        let (deployer, id, trigger) = (self.clone(), run.id, run.trigger);
         tokio::spawn(async move {
             deployer.forget_task(id).await;
+            // What is left of it stays until the unit is stopped or counted.
+            if let Some(unit) = unrecorded
+                && trigger == RunTrigger::Migrate
+                && !deployer.hold_unit(&unit, false).await
+            {
+                return;
+            }
             if let Some(target) = target {
                 deployer.remove_run(&target).await;
             }
@@ -2490,7 +2549,19 @@ impl<S: Store + 'static> Deployer<S> {
                     .await
                     .ok()
                     .map(|context| context.settings.run_timeout.as_std());
-                self.stray(&run, target, timeout, false).await;
+                let recorded = self.stray(&run, target, timeout, false).await;
+                // Without the record the next migration of the space could
+                // start beside this one: the row stays as it is.
+                if !recorded && run.trigger == RunTrigger::Migrate {
+                    return Err(Error::new(
+                        ErrorCode::RunLost,
+                        format!(
+                            "the unit of the migration `{}` could not be stopped, and that \
+                             could not be recorded",
+                            run.id
+                        ),
+                    ));
+                }
             }
             // The end is stored before the run's traces are removed
             // (C128(5)): a Hub stopped between the two leaves an ended
@@ -2796,6 +2867,20 @@ impl<S: Store + 'static> Deployer<S> {
             }
             waiting.retain(|run| left.get(&run.space_id) == Some(&Some(false)));
         }
+        // A migration that waits though its deployment is over is ended: its
+        // node may be gone, and the store gives it to nobody (EL5).
+        {
+            let mut over: HashSet<RunId> = HashSet::new();
+            for run in waiting.iter().filter(|r| r.trigger == RunTrigger::Migrate) {
+                if self.migration_is_over(run).await {
+                    over.insert(run.id);
+                    if let Err(e) = self.cancel_run(run.id, None).await {
+                        tracing::warn!(run = %run.id, "the run was not ended: {}", e.message);
+                    }
+                }
+            }
+            waiting.retain(|run| !over.contains(&run.id));
+        }
         // The run of a deployment is taken by the node that builds it:
         // its version is in that process's memory alone until it is
         // made active (stage 5, C102, C124(5)). One that another member
@@ -2805,10 +2890,10 @@ impl<S: Store + 'static> Deployer<S> {
         // the run (C102).
         {
             let mut stored: HashSet<RunId> = HashSet::new();
-            for run in waiting.iter().filter(|run| {
-                matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
-                    && run.node_id != me.0
-            }) {
+            for run in waiting
+                .iter()
+                .filter(|run| run.trigger.is_a_step() && run.node_id != me.0)
+            {
                 // Only the holder of the space takes it: another node
                 // that finds the version in the database does not (a
                 // rollback's target always is there).
@@ -2822,7 +2907,7 @@ impl<S: Store + 'static> Deployer<S> {
             }
             let versions = locked(&inner.jobs.versions);
             waiting.retain(|run| {
-                !matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
+                !run.trigger.is_a_step()
                     || run.node_id == me.0
                     || versions.contains_key(&run.id)
                     || stored.contains(&run.id)
@@ -3007,7 +3092,7 @@ impl<S: Store + 'static> Deployer<S> {
                     // or of a rollback is not held: the kind refuses it,
                     // and its deployment fails at once (C149(4)).
                     let on = budget_of(&context.version);
-                    let render = matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback);
+                    let render = run.trigger.is_a_step();
                     let mut as_test = false;
                     if !render && let Ok(Some(why)) = inner.backends.runtime_refusal(on) {
                         as_test = room
@@ -3265,6 +3350,87 @@ impl<S: Store + 'static> Deployer<S> {
             .is_ok_and(|row| row.reason == Some(ErrorCode::RunCancelled))
     }
 
+    /// Whether the deployment that the migration `run` belongs to has left
+    /// the state `migrating`. `false` when that cannot be read, and for a
+    /// waiting run that no deployment names yet, for a minute.
+    async fn migration_is_over(&self, run: &Run) -> bool {
+        let store = &self.inner.store;
+        let Ok(unfinished) = store.list_unfinished_deployments().await else {
+            return false;
+        };
+        if let Some(of) = unfinished.iter().find(|of| of.run_id == Some(run.id)) {
+            return of.state != DeploymentState::Migrating;
+        }
+        // Only a run whose deployment was `migrating` is ever taken.
+        if run.state == RunState::Running {
+            return true;
+        }
+        let Ok(ended) = store.list_deployments(run.space_id, None, 100).await else {
+            return false;
+        };
+        // Read again with its state: it may have named the run just now.
+        match ended.iter().find(|of| of.run_id == Some(run.id)) {
+            Some(of) => of.state != DeploymentState::Migrating,
+            // The deployment names its run right after it is stored. Its
+            // node stopped in between, and nobody takes this run.
+            None => self.now().saturating_sub(run.created_at) > UNNAMED_IS_OVER,
+        }
+    }
+
+    /// Why the migration `run` waits: `true` for another migration of its
+    /// space that may still be running, `false` for a place.
+    async fn migration_waits_for_another(&self, run: &Run) -> bool {
+        let store = &self.inner.store;
+        let runs = store.list_unfinished_runs_of(run.space_id).await;
+        if runs.is_ok_and(|runs| {
+            runs.iter()
+                .any(|other| other.id != run.id && other.trigger == RunTrigger::Migrate)
+        }) {
+            return true;
+        }
+        for unit in store
+            .stray_units(run.space_id, self.now())
+            .await
+            .unwrap_or_default()
+        {
+            match store.run(unit.run_id).await {
+                Ok(Some(of)) if of.trigger != RunTrigger::Migrate => {}
+                Ok(_) | Err(_) => return true,
+            }
+        }
+        false
+    }
+
+    /// Ends a run that waits, and answers whether it did: `false` for one
+    /// that was taken or ended meanwhile.
+    async fn end_waiting(&self, run: &Run, why: &str) -> bool {
+        let mut last = run.clone();
+        last.state = RunState::Cancelled;
+        last.reason = Some(ErrorCode::RunCancelled);
+        last.message = Some(why.to_owned());
+        last.updated_at = self.now();
+        last.finished_at = Some(last.updated_at);
+        if self
+            .inner
+            .store
+            .update_run(&last, RunState::Queued)
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        self.event(
+            "run.cancelled",
+            run.space_id,
+            None,
+            last.reason,
+            json!({ "run": run.id.to_string(), "message": why }),
+        );
+        self.run_done(run.id);
+        self.without_its_version(&last).await;
+        true
+    }
+
     /// Puts a run back to `queued` whose start its backend's kind refused
     /// because it refuses its runtime, and that left nothing started
     /// (C149(1), C149(2)): the run keeps its attempt, and waits like the
@@ -3455,8 +3621,9 @@ impl<S: Store + 'static> Deployer<S> {
                     .stop_run(&target, Duration::ZERO)
                     .await
                     .is_err()
+                    && !self.stray_or_hold(&run, &target, None, false).await
                 {
-                    self.stray(&run, &target, None, false).await;
+                    return None;
                 }
                 let _ = inner.backends.finish_run(&target, false).await;
                 if self
@@ -3507,7 +3674,7 @@ impl<S: Store + 'static> Deployer<S> {
                 match &started {
                     Err((error, _))
                         if !asked_again
-                            && matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
+                            && run.trigger.is_a_step()
                             && openseat_exec::error::waited_at_gate(error)
                             && !inner.jobs.released() =>
                     {
@@ -3568,7 +3735,7 @@ impl<S: Store + 'static> Deployer<S> {
             // liveness saw (C149(1)), which is removed first. A render of
             // a deployment or of a rollback ends with the refusal
             // (C149(4)), below.
-            let render = matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback);
+            let render = run.trigger.is_a_step();
             let test = openseat_exec::error::test_start_refused(&error);
             if test && let Ok(on) = backend_of(&context.version) {
                 // Also a test the scheduler did not choose, of sources
@@ -3666,13 +3833,10 @@ impl<S: Store + 'static> Deployer<S> {
             let unknown = !made_nothing && !refused;
             if unknown {
                 let _ = inner.backends.stop_run(&target, Duration::ZERO).await;
-                self.stray(
-                    &run,
-                    &target,
-                    Some(context.settings.run_timeout.as_std()),
-                    true,
-                )
-                .await;
+                let timeout = Some(context.settings.run_timeout.as_std());
+                if !self.stray_or_hold(&run, &target, timeout, true).await {
+                    return None;
+                }
             }
             // What the Hub or the host got wrong is not the bundle's
             // failure. A refusal of the set keeps its own code, such as
@@ -3790,6 +3954,15 @@ impl<S: Store + 'static> Deployer<S> {
             if inner.jobs.released() {
                 return None;
             }
+            // A migration does not go on without its deployment, whose node
+            // may be another one that is gone (EL5).
+            if run.trigger == RunTrigger::Migrate
+                && !self.is_cancelled(run.id).await
+                && self.migration_is_over(&run).await
+                && let Err(e) = self.cancel_run(run.id, None).await
+            {
+                tracing::warn!(run = %run.id, "the run was not cancelled: {}", e.message);
+            }
             // A cancellation that arrived before the unit existed found
             // nothing to stop (M3 of the second review): the row says
             // cancelled, so the unit is stopped once it exists, here at the
@@ -3864,7 +4037,7 @@ impl<S: Store + 'static> Deployer<S> {
         // or after the run was stored as waiting again.
         if asked == Some(false)
             && !cancelled
-            && !matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
+            && !run.trigger.is_a_step()
             && matches!(inner.backends.start_record_lasts(&target).await, Ok(true))
             && let Some(clearing) = self.requeue(&run, true, None).await
         {
@@ -4201,14 +4374,9 @@ impl<S: Store + 'static> Deployer<S> {
             .backends
             .stop_run(target, inner.config.runs.stop_grace)
             .await;
-        if stopped.is_err() {
-            self.stray(
-                run,
-                target,
-                Some(context.settings.run_timeout.as_std()),
-                false,
-            )
-            .await;
+        let timeout = Some(context.settings.run_timeout.as_std());
+        if stopped.is_err() && !self.stray_or_hold(run, target, timeout, false).await {
+            return;
         }
         let _ = inner.backends.finish_run(target, false).await;
         let after = match stopped {
@@ -4244,42 +4412,18 @@ impl<S: Store + 'static> Deployer<S> {
     /// no unit was made, a stop that succeeds does not end the record: the
     /// unit may not exist yet, and a stop then finds nothing. It is
     /// stopped again at each try until the bound.
+    ///
+    /// Answers whether the record was written.
     async fn stray(
         &self,
         run: &Run,
         target: &RunRef,
         run_timeout: Option<Duration>,
         until_bound: bool,
-    ) {
-        let inner = &self.inner;
-        let timeout = run
-            .time_limit
-            .map(|limit| Duration::from_millis(u64::try_from(limit).unwrap_or(0)))
-            .or(run_timeout)
-            .unwrap_or_else(|| inner.config.operator_limits.run_timeout.as_std());
-        // A unit whose start failed may be made late, and its own time
-        // limit then counts from its own start: the bound counts from now
-        // and allows for the helper's call besides.
-        let from = match (run.started_at, until_bound) {
-            (Some(started), false) => started,
-            (started, _) => started
-                .unwrap_or(0)
-                .max(self.now())
-                .saturating_add(LATE_START_MARGIN),
-        };
-        let until = from
-            .saturating_add(millis(timeout))
-            .saturating_add(millis(inner.config.runs.stop_grace))
-            .saturating_add(UNIT_END_MARGIN);
-        let unit = StrayUnit {
-            run_id: run.id,
-            space_id: run.space_id,
-            instance_id: target.instance_id.clone(),
-            until,
-        };
-        if let Err(e) = inner.store.put_stray_unit(&unit, self.now()).await {
-            tracing::warn!(run = %run.id, "a unit that may still run was not recorded: {e}");
-        }
+    ) -> bool {
+        let unit = self.stray_unit(run, target, run_timeout, until_bound);
+        let until = unit.until;
+        let recorded = self.record_stray(&unit).await;
         // Tried again, each time after twice as long: once the unit is
         // stopped it no longer counts.
         let (deployer, target) = (self.clone(), target.clone());
@@ -4302,6 +4446,109 @@ impl<S: Store + 'static> Deployer<S> {
                 wait = wait.saturating_mul(2).min(Duration::from_secs(300));
             }
         });
+        recorded
+    }
+
+    fn stray_unit(
+        &self,
+        run: &Run,
+        target: &RunRef,
+        run_timeout: Option<Duration>,
+        until_bound: bool,
+    ) -> StrayUnit {
+        StrayUnit {
+            run_id: run.id,
+            space_id: run.space_id,
+            instance_id: target.instance_id.clone(),
+            until: self.unit_ends_by(run, run_timeout, until_bound),
+        }
+    }
+
+    /// Records the unit, and answers whether that worked.
+    async fn record_stray(&self, unit: &StrayUnit) -> bool {
+        for _ in 0..CAS_ATTEMPTS {
+            match self.inner.store.put_stray_unit(unit, self.now()).await {
+                Ok(()) => return true,
+                Err(e) => tracing::warn!(
+                    run = %unit.run_id,
+                    "a unit that may still run was not recorded: {e}"
+                ),
+            }
+        }
+        false
+    }
+
+    /// As [`Deployer::stray`]. The next migration of a space starts when
+    /// the one before is over and no unit of it is recorded: a migration
+    /// whose unit could be neither stopped nor recorded waits here, so that
+    /// its run does not end (EL5). `false` when this process no longer looks
+    /// after the run: the caller then ends nothing.
+    async fn stray_or_hold(
+        &self,
+        run: &Run,
+        target: &RunRef,
+        run_timeout: Option<Duration>,
+        until_bound: bool,
+    ) -> bool {
+        if self.stray(run, target, run_timeout, until_bound).await
+            || run.trigger != RunTrigger::Migrate
+        {
+            return true;
+        }
+        let unit = self.stray_unit(run, target, run_timeout, until_bound);
+        self.hold_unit(&unit, until_bound).await
+    }
+
+    /// Waits until the unit is stopped, recorded, or has surely ended.
+    /// `false` when this process let go of its runs, or is another member.
+    async fn hold_unit(&self, unit: &StrayUnit, until_bound: bool) -> bool {
+        let inner = &self.inner;
+        let target = RunRef {
+            run_id: unit.run_id,
+            instance_id: unit.instance_id.clone(),
+        };
+        let mut wait = inner.config.runs.remove_backoff.max(Duration::from_secs(1));
+        loop {
+            inner.clock.sleep(wait).await;
+            if inner.jobs.released() || inner.jobs.superseded() {
+                return false;
+            }
+            if self.now() >= unit.until {
+                return true;
+            }
+            let stopped = inner
+                .backends
+                .stop_run(&target, inner.config.runs.stop_grace)
+                .await;
+            if (stopped.is_ok() && !until_bound) || self.record_stray(unit).await {
+                return true;
+            }
+            wait = wait.saturating_mul(2).min(Duration::from_secs(60));
+        }
+    }
+
+    /// When the unit of a run that nobody looks after has surely ended (see
+    /// [`Deployer::stray`]).
+    fn unit_ends_by(&self, run: &Run, run_timeout: Option<Duration>, until_bound: bool) -> Millis {
+        let inner = &self.inner;
+        let timeout = run
+            .time_limit
+            .map(|limit| Duration::from_millis(u64::try_from(limit).unwrap_or(0)))
+            .or(run_timeout)
+            .unwrap_or_else(|| inner.config.operator_limits.run_timeout.as_std());
+        // A unit whose start failed may be made late, and its own time
+        // limit then counts from its own start: the bound counts from now
+        // and allows for the helper's call besides.
+        let from = match (run.started_at, until_bound) {
+            (Some(started), false) => started,
+            (started, _) => started
+                .unwrap_or(0)
+                .max(self.now())
+                .saturating_add(LATE_START_MARGIN),
+        };
+        from.saturating_add(millis(timeout))
+            .saturating_add(millis(inner.config.runs.stop_grace))
+            .saturating_add(UNIT_END_MARGIN)
     }
 
     /// The run as it starts after a move of its space (C114, C119): a
@@ -4314,7 +4561,9 @@ impl<S: Store + 'static> Deployer<S> {
     ///
     /// [`BackendRepo::move_queued_runs`]: openseat_store::repo::BackendRepo::move_queued_runs
     async fn after_move(&self, run: &Run) -> Option<Run> {
-        if run.trigger == RunTrigger::Deploy || run.state != RunState::Queued {
+        if matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Migrate)
+            || run.state != RunState::Queued
+        {
             return None;
         }
         let store = &self.inner.store;
@@ -4440,6 +4689,23 @@ impl<S: Store + 'static> Deployer<S> {
             }
             _ => context.version.params.defaults(),
         };
+        let service = match (run.trigger, context.version.plan.service()) {
+            (RunTrigger::Migrate, Some(plan)) => Some(crate::spec_builder::OfService {
+                workdir: plan.launch.workdir.clone(),
+            }),
+            _ => None,
+        };
+        let release_tmp = matches!(
+            context.job.environment,
+            Some(EnvironmentPlan::ElixirMix { .. })
+        )
+        .then(|| {
+            crate::spec_builder::release_tmp_of_run(
+                inner.config.kinds.get(on).map_or("", |kind| kind.as_str()),
+                &inner.layout,
+                &target.instance_id,
+            )
+        });
         let secrets = self.open_secrets(context.space.id).await?;
         let generated = match &context.job.environment {
             Some(environment) => {
@@ -4479,6 +4745,8 @@ impl<S: Store + 'static> Deployer<S> {
                 image: context.version.image_id.clone(),
                 image_tools,
                 volumes: self.mounts_of(context.space.id).await?,
+                service,
+                release_tmp,
             },
             &inner.config,
             &inner.layout,
@@ -4558,9 +4826,13 @@ impl<S: Store + 'static> Deployer<S> {
                         with_code(Ending::failed(
                             ErrorCode::RunTimedOut,
                             format!(
-                                "the run took longer than {} and was ended (`[job] \
-                                 run_timeout`)",
-                                context.settings.run_timeout
+                                "the run took longer than {} and was ended (`{}`)",
+                                context.settings.run_timeout,
+                                if run.trigger == RunTrigger::Migrate {
+                                    self.inner.config.runs.migrate_timeout_key
+                                } else {
+                                    "[job] run_timeout"
+                                }
                             ),
                         )),
                         None,
@@ -4790,6 +5062,7 @@ impl<S: Store + 'static> Deployer<S> {
                 if let Some((sent, writes)) = &sent
                     && is_the_end_sent(&row, sent)
                 {
+                    self.without_its_version(&row).await;
                     return Ok(Some(self.ended_by_own_write(row, writes).await));
                 }
                 return Ok(None);
@@ -4816,6 +5089,7 @@ impl<S: Store + 'static> Deployer<S> {
                 )
                 .await;
             let writes = EndWrites {
+                unit: None,
                 mail: if self.mail_on() {
                     // The store takes the lists of the run's variant, or
                     // for a variant without its own the default's
@@ -4879,6 +5153,7 @@ impl<S: Store + 'static> Deployer<S> {
                         detail,
                     );
                     self.run_done(id);
+                    self.without_its_version(stored).await;
                     if let Some(retry) = &ended.retry {
                         let _ = self.track(retry.id);
                         self.event(
@@ -5037,7 +5312,10 @@ impl<S: Store + 'static> Deployer<S> {
                 | RunTrigger::Refresh => true,
                 // A deployment's render is published by the deployment;
                 // `Unknown` is never stored.
-                RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Unknown => false,
+                RunTrigger::Deploy
+                | RunTrigger::Rollback
+                | RunTrigger::Migrate
+                | RunTrigger::Unknown => false,
             }
         {
             // The store does not publish the output of a run whose row says
@@ -5118,7 +5396,8 @@ impl<S: Store + 'static> Deployer<S> {
         // The holder of the space takes the run, and reads the version
         // from the database: while another member holds the space, the
         // version is stored before its run is queued, and removed again
-        // if the deployment does not succeed (C102, C124(6)).
+        // if the deployment does not succeed (C102, C124(6)). It has no
+        // `definition_version` yet (see `has_migrated`).
         let me = self.node_id();
         let held_elsewhere = matches!(
             inner.store.holder_of(space.id).await,
@@ -5136,7 +5415,7 @@ impl<S: Store + 'static> Deployer<S> {
         if let Err(error) = queued {
             self.run_done(run.id);
             if stored_early {
-                let _ = inner.store.delete_version(version.id, self.now()).await;
+                self.remove_early(version.id).await;
             }
             locked(&inner.jobs.versions).remove(&run.id);
             return Err(error);
@@ -5144,7 +5423,19 @@ impl<S: Store + 'static> Deployer<S> {
         if let Some(deployment) = deployment {
             // Recorded now, so that a render that fails can be found
             // from its deployment.
-            let _ = inner.store.set_deployment_run(deployment, run.id).await;
+            let named = inner.store.set_deployment_run(deployment, run.id).await;
+            // Nobody takes a migration that its deployment does not name.
+            if trigger == RunTrigger::Migrate
+                && let Err(error) = named
+            {
+                self.end_waiting(&run, "the deployment of the run could not be recorded")
+                    .await;
+                locked(&inner.jobs.versions).remove(&run.id);
+                if stored_early {
+                    self.remove_early(version.id).await;
+                }
+                return Err(error.into());
+            }
         }
         self.event(
             "run.queued",
@@ -5159,11 +5450,20 @@ impl<S: Store + 'static> Deployer<S> {
         );
         inner.jobs.wake.notify_one();
         if let Some(log) = log {
-            log.hub(&format!("run {} renders the new version", run.id));
+            log.hub(&match trigger {
+                RunTrigger::Migrate => {
+                    format!("run {} is the migration of the new version", run.id)
+                }
+                _ => format!("run {} renders the new version", run.id),
+            });
         }
 
         let mut cancel = cancel.cloned();
         let mut cancelled = false;
+        let asked_at = self.now();
+        // What the log says of the wait of a migration.
+        let mut waits_for: Option<bool> = None;
+        let mut gave_up: Option<String> = None;
         let mut pump = LogPump::new(openseat_exec::runs::run_log(&inner.layout, run.id));
         loop {
             let ended = async {
@@ -5192,29 +5492,73 @@ impl<S: Store + 'static> Deployer<S> {
                     // The row is read whoever may take the run: one that
                     // another member took is not ours to wait for on a
                     // local channel.
+                    let row = inner.store.run(run.id).await;
                     if matches!(
-                        inner.store.run(run.id).await,
+                        &row,
                         Ok(Some(row)) if row.node_id != me
                             && !matches!(row.state, RunState::Queued | RunState::Running)
                     ) {
                         break;
                     }
+                    // The space's gate is held meanwhile, so a migration
+                    // does not wait for ever.
+                    if trigger == RunTrigger::Migrate
+                        && !cancelled
+                        && let Ok(Some(row)) = &row
+                        && row.state == RunState::Queued
+                        && self.now().saturating_sub(asked_at) >= WAIT_IS_SAID
+                    {
+                        let another = self.migration_waits_for_another(row).await;
+                        if waits_for != Some(another) {
+                            waits_for = Some(another);
+                            if let Some(log) = log {
+                                log.hub(if another {
+                                    "the migration waits until an earlier migration of this \
+                                     space has ended"
+                                } else {
+                                    "the migration waits for a free place for a run"
+                                });
+                            }
+                        }
+                        let limit = inner.config.timeouts.queue;
+                        if self.now().saturating_sub(asked_at) >= millis(limit) {
+                            let limit = openseat_types::units::Duration::from_millis(
+                                u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+                            );
+                            let why = if another {
+                                format!(
+                                    "an earlier migration of this space may still be running, \
+                                     two never run at the same time, and it did not end in {limit}"
+                                )
+                            } else {
+                                format!("there was no free place for a run in {limit}")
+                            };
+                            if self.end_waiting(row, &why).await {
+                                gave_up = Some(why);
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
         if let Some(log) = log {
-            pump.pump(log);
+            pump.finish(log);
         }
         locked(&inner.jobs.versions).remove(&run.id);
         let ended = self.run(run.id).await?;
-        if stored_early && (cancelled || ended.state != RunState::Succeeded) {
-            let _ = inner.store.delete_version(version.id, self.now()).await;
+        // After a migration the version is stored again when it becomes
+        // active, which it does not if its first instance fails.
+        if stored_early
+            && (cancelled || ended.state != RunState::Succeeded || trigger == RunTrigger::Migrate)
+        {
+            self.remove_early(version.id).await;
         }
         if cancelled {
-            return Err(Error::new(
-                ErrorCode::DeployCancelled,
-                "the deployment was cancelled; the previous version is still active",
-            ));
+            return Err(crate::deployment::cancelled());
+        }
+        if let Some(why) = gave_up {
+            return Err(Error::new(ErrorCode::DeployInProgress, why));
         }
         if ended.state != RunState::Succeeded {
             let reason = ended.reason.unwrap_or(ErrorCode::RunFailed);
@@ -5222,17 +5566,71 @@ impl<S: Store + 'static> Deployer<S> {
                 .message
                 .clone()
                 .unwrap_or_else(|| format!("the run ended as {}", ended.state.as_str()));
-            return Err(Error::new(
-                reason,
-                format!("{message}. Nothing was activated; what the space served before, it still serves"),
-            )
-            .with_detail(json!({ "run": ended.id.to_string() })));
+            // The end of a migration is said by its deployment.
+            let message = if trigger == RunTrigger::Migrate {
+                message
+            } else {
+                format!(
+                    "{message}. Nothing was activated; what the space served before, it still serves"
+                )
+            };
+            return Err(
+                Error::new(reason, message).with_detail(json!({ "run": ended.id.to_string() }))
+            );
         }
         let output = match ended.id.to_string().parse::<OutputId>() {
             Ok(id) => inner.store.output(id).await?,
             Err(_) => None,
         };
         Ok((ended, output))
+    }
+
+    /// Removes a version that was stored for the run of another node and
+    /// that does not become active. A delete that fails is tried again, and
+    /// logged in the end; nobody can roll back to the version of a migration
+    /// that did not succeed, and the housekeeping removes it (EL5).
+    pub(crate) async fn remove_early(&self, version: VersionId) {
+        for attempt in 1..=CAS_ATTEMPTS {
+            let error = match self.inner.store.delete_version(version, self.now()).await {
+                Ok(()) => return,
+                Err(e) => e,
+            };
+            if attempt == CAS_ATTEMPTS || error == StoreError::InUse {
+                tracing::warn!(
+                    version = %version,
+                    "a version that did not become active could not be removed: {error}"
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50 * attempt as u64)).await;
+        }
+    }
+
+    /// Removes the version of a migration that ended without success, when
+    /// the node that deployed it is gone. While a deployment of the space is
+    /// not over the version stays: the deployment that made it removes it,
+    /// and one begun later has its number from the versions stored now. The
+    /// end of that one, or the housekeeping, removes the version then
+    /// ([`Deployer::prune_versions`]).
+    async fn without_its_version(&self, ended: &Run) {
+        if ended.trigger != RunTrigger::Migrate || ended.state == RunState::Succeeded {
+            return;
+        }
+        match self.deploys_now(ended.space_id).await {
+            Ok(true) => {}
+            Ok(false) => self.remove_early(ended.version_id).await,
+            Err(e) => tracing::warn!(
+                run = %ended.id,
+                "the version of a migration that did not succeed was not removed: {}",
+                e.message
+            ),
+        }
+    }
+
+    /// Whether a deployment of the space is not over.
+    pub(crate) async fn deploys_now(&self, space: SpaceId) -> Result<bool> {
+        let unfinished = self.inner.store.list_unfinished_deployments().await?;
+        Ok(unfinished.iter().any(|of| of.space_id == space))
     }
 
     /// Ends every run of a space, and answers how many were going. For
@@ -5359,6 +5757,22 @@ impl LogPump {
     fn pump(&mut self, log: &DeployLog) {
         for line in self.fresh_lines() {
             log.line(LogStream::Stdout, &line);
+        }
+    }
+
+    /// The rest of the output of a run that is over, its last line also
+    /// without a line end.
+    fn finish(&mut self, log: &DeployLog) {
+        loop {
+            let from = self.offset;
+            self.pump(log);
+            if self.offset == from {
+                break;
+            }
+        }
+        if !self.partial.is_empty() {
+            let last = String::from_utf8_lossy(&std::mem::take(&mut self.partial)).into_owned();
+            log.line(LogStream::Stdout, &last);
         }
     }
 

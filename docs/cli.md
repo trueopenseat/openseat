@@ -162,7 +162,9 @@ openseat deploy --galaxy analytics
 
 The first deployment creates the space. The phases are `upload`, `plan`,
 `restore`, `start` and `activate`. If a deployment fails, the version that
-was active stays active and the space keeps serving what it served.
+was active stays active and the space keeps serving what it served. A
+version that has a command to run before it starts, such as an Elixir
+project's migration, has the phase `migrate` before `start`.
 
 For a document the `start` phase is the render: its log is printed, and a
 render that fails makes the deployment fail with the run's reason, such as
@@ -405,7 +407,9 @@ any, and `BY`, `request` for a deployment a person asked for or `follow`
 for one that following a branch made. `BACKEND` is the backend the
 version was built on. A version built on another backend than the
 space's is marked with `*`: it cannot be activated (`backend.mismatch`),
-so deploy the space again instead.
+so deploy the space again instead. A version whose migration has not
+succeeded is not listed: no one can roll back to it
+([`deploy.migration_failed`](./troubleshooting.md#deploymigration_failed)).
 
 `PROGRAM` says where the program of a version without an interpreter came
 from, as in [`openseat status`](#openseat-status); the column is there when

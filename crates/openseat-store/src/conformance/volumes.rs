@@ -918,7 +918,7 @@ pub async fn a_mount_needs_its_galaxy_and_its_backend<S: Store>(store: &S) {
 /// hold the move for good.
 pub async fn a_space_with_work_under_way_gets_no_mount<S: Store>(store: &S) {
     use crate::model::DeploymentState::{
-        Activating, Converting, Planning, Queued, Restoring, Starting, Succeeded,
+        Activating, Converting, Migrating, Planning, Queued, Restoring, Starting, Succeeded,
     };
     let (ada, analytics) = storage(store, "analytics", 9, 1000).await;
     let data = ready(store, &volume(&analytics, "data", 10)).await;
@@ -955,7 +955,7 @@ pub async fn a_space_with_work_under_way_gets_no_mount<S: Store>(store: &S) {
     let mut now = super::deployment(&files, &ada);
     store.lock_space(&now).await.unwrap();
     for state in [
-        Queued, Converting, Planning, Restoring, Starting, Activating,
+        Queued, Converting, Planning, Restoring, Migrating, Starting, Activating,
     ] {
         let was = std::mem::replace(&mut now.state, state);
         if was != state {

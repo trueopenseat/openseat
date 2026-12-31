@@ -27,6 +27,7 @@ fn state_out(state: model::DeploymentState) -> DeploymentState {
         model::DeploymentState::Converting => DeploymentState::Converting,
         model::DeploymentState::Planning => DeploymentState::Planning,
         model::DeploymentState::Restoring => DeploymentState::Restoring,
+        model::DeploymentState::Migrating => DeploymentState::Migrating,
         model::DeploymentState::Starting => DeploymentState::Starting,
         model::DeploymentState::Activating => DeploymentState::Activating,
         model::DeploymentState::Succeeded => DeploymentState::Succeeded,

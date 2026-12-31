@@ -265,6 +265,21 @@ pub fn release_tmp(backend: &str, layout: &Layout, instance: &InstanceId) -> Pat
     }
 }
 
+/// `RELEASE_TMP` of a run in an environment of Elixir, a migration's or a
+/// job's: a directory that goes with the run, as [`release_tmp`] is for an
+/// instance. `backend` is the kind of the backend.
+///
+/// A run has a runtime directory of its own, which only the Hub's user can
+/// enter and which is removed with the run. A unit or a container has a
+/// `/tmp` of its own, and does not write to that directory.
+pub fn release_tmp_of_run(backend: &str, layout: &Layout, run: &InstanceId) -> PathBuf {
+    if matches!(backend, "systemd" | "podman" | "kubernetes") {
+        PathBuf::from("/tmp/openseat-release")
+    } else {
+        layout.run_run_dir(run).join("release")
+    }
+}
+
 /// The host of an address of a space, without the scheme, the port and the
 /// path. Where spaces share the Hub's own host, it is that host.
 fn host_of_url(url: &str) -> &str {
@@ -668,6 +683,20 @@ pub struct RunInputs {
     pub image_tools: Option<BTreeMap<String, PathBuf>>,
     /// The volumes the space mounts now, each by its name (GX-64).
     pub volumes: Vec<(VolumeName, VolumeMount)>,
+    /// For the run of a service (EL5), which is made as an instance is.
+    /// `None` for a job.
+    pub service: Option<OfService>,
+    /// `RELEASE_TMP`, for a run in an environment of Elixir
+    /// ([`release_tmp_of_run`]).
+    pub release_tmp: Option<PathBuf>,
+}
+
+/// What a run of a service has as an instance does, and a job's has not.
+/// Its `HOME` is the space's data directory.
+#[derive(Clone, Debug)]
+pub struct OfService {
+    /// The plan's working directory, with its placeholders.
+    pub workdir: String,
 }
 
 impl fmt::Debug for RunInputs {
@@ -695,6 +724,8 @@ impl fmt::Debug for RunInputs {
             image,
             image_tools,
             volumes,
+            service,
+            release_tmp,
         } = self;
         f.debug_struct("RunInputs")
             .field("run_id", run_id)
@@ -718,6 +749,8 @@ impl fmt::Debug for RunInputs {
             .field("image", image)
             .field("image_tools", image_tools)
             .field("volumes", volumes)
+            .field("service", service)
+            .field("release_tmp", release_tmp)
             .finish()
     }
 }
@@ -846,6 +879,12 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         provided.insert("OPENSEAT_OUTPUT_DIR".into(), text(output));
     }
     provided.insert("HOME".into(), RUN_HOME.to_owned());
+    if inputs.service.is_some() {
+        provided.insert("HOME".into(), text(&space_data_path));
+    }
+    if let Some(release_tmp) = &inputs.release_tmp {
+        provided.insert("RELEASE_TMP".into(), text(release_tmp));
+    }
     if job.params == Some(ParamDelivery::Env) {
         provided.extend(inputs.params.to_env());
     }
@@ -871,7 +910,10 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         version_id: inputs.version_id,
         command,
         env: sources.merge(),
-        workdir: project,
+        workdir: match &inputs.service {
+            Some(service) => PathBuf::from(values.substitute(&service.workdir)?),
+            None => project,
+        },
         bundle_path: inputs.bundle_path,
         env_path: inputs.env_path,
         interpreter_path: if job
@@ -1498,6 +1540,8 @@ mod tests {
             variant: String::new(),
             image: None,
             image_tools: None,
+            service: None,
+            release_tmp: None,
         }
     }
 
@@ -1634,6 +1678,24 @@ mod tests {
         let own = env_of(&[("PHX_HOST", "other"), ("RELEASE_DISTRIBUTION", "name")]);
         assert_eq!(own["PHX_HOST"], "other");
         assert_eq!(own["RELEASE_DISTRIBUTION"], "none");
+    }
+
+    /// The same for a run, whose directory is not an instance's.
+    #[test]
+    fn a_run_of_a_release_never_has_the_shared_tmp_or_the_directory_of_an_instance() {
+        let (layout, run) = (layout(), InstanceId::new());
+        let own = layout.run_run_dir(&run).join("release");
+        for kind in ["", "process"] {
+            assert_eq!(release_tmp_of_run(kind, &layout, &run), own);
+        }
+        // Their `/tmp` is the unit's or the container's.
+        for kind in ["systemd", "podman", "kubernetes"] {
+            assert_eq!(
+                release_tmp_of_run(kind, &layout, &run),
+                Path::new("/tmp/openseat-release")
+            );
+        }
+        assert_ne!(own, release_tmp("process", &layout, &run));
     }
 
     /// What a spec is made from can be printed: the names of the secrets
@@ -1935,6 +1997,8 @@ mod tests {
                 variant: String::new(),
                 image: None,
                 image_tools: None,
+                service: None,
+                release_tmp: None,
             },
             &with_quarto,
             &layout(),

@@ -247,7 +247,7 @@ pub struct DeployConfig {
     /// admits everyone who may deploy.
     pub publishers: BTreeMap<String, Vec<String>>,
     /// `[[backends]].kind`: the kind of each backend, by its name. It
-    /// decides where an instance has a directory of its own.
+    /// decides where an instance and a run have a directory of their own.
     pub kinds: BTreeMap<String, BackendKind>,
     /// The `[rust]` table: whether a publisher may bring a finished
     /// program, and the largest one that is accepted.
@@ -290,7 +290,17 @@ pub struct RunLimits {
     /// reached, are not counted and do not clear the count: it is asked
     /// until it answers.
     pub status_refusals: u32,
+    /// How long the migration of a deployment may run (EL5):
+    /// `elixir.migrate_timeout`, and never longer than the operator lets
+    /// any run go (`limits.run_timeout`), which the helper enforces.
+    pub migrate_timeout: Duration,
+    /// The key of the configuration that `migrate_timeout` has its value
+    /// from.
+    pub migrate_timeout_key: &'static str,
 }
+
+/// The key of the time a migration may take.
+const MIGRATE_TIMEOUT: &str = "elixir.migrate_timeout";
 
 impl Default for RunLimits {
     fn default() -> Self {
@@ -308,6 +318,8 @@ impl Default for RunLimits {
             sweep_batch: 100,
             // A quarter of a minute at the default interval.
             status_refusals: 30,
+            migrate_timeout: Duration::from_mins(10),
+            migrate_timeout_key: MIGRATE_TIMEOUT,
         }
     }
 }
@@ -437,6 +449,16 @@ impl DeployConfig {
                 concurrent: config.limits.concurrent_runs,
                 per_space: config.limits.runs_per_space,
                 queue: config.limits.run_queue,
+                migrate_timeout: config
+                    .elixir
+                    .migrate_timeout
+                    .min(config.limits.run_timeout)
+                    .as_std(),
+                migrate_timeout_key: if config.elixir.migrate_timeout > config.limits.run_timeout {
+                    "limits.run_timeout"
+                } else {
+                    MIGRATE_TIMEOUT
+                },
                 ..RunLimits::default()
             },
             aliases_per_space: config.limits.aliases_per_space,
@@ -687,6 +709,21 @@ mod tests {
         let mut table = HubConfig::default();
         table.builds.rust.timeout = "3h".parse().unwrap();
         assert_eq!(restore(&table), minutes(185));
+    }
+
+    #[test]
+    fn the_time_of_a_migration_names_the_key_it_comes_from() {
+        for (time, key) in [
+            ("10m", "elixir.migrate_timeout"),
+            ("30d", "limits.run_timeout"),
+        ] {
+            let mut hub = HubConfig::default();
+            hub.elixir.migrate_timeout = time.parse().unwrap();
+            let runs = DeployConfig::from_hub(&hub, "local").runs;
+            assert_eq!(runs.migrate_timeout_key, key);
+            let most = hub.limits.run_timeout.as_std();
+            assert!(runs.migrate_timeout <= most);
+        }
     }
 
     #[test]

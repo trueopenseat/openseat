@@ -161,6 +161,7 @@ mod tests {
             DeploymentState::Converting,
             DeploymentState::Planning,
             DeploymentState::Restoring,
+            DeploymentState::Migrating,
             DeploymentState::Starting,
             DeploymentState::Activating,
             DeploymentState::Cancelled,

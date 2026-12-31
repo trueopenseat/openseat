@@ -29,6 +29,24 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Elixir builds
 
+- A deployment can run a command of the new version once, before that
+  version's first instance starts. It is for the function that changes an
+  Elixir project's database. The version before serves meanwhile and stays
+  active when the command fails (`deploy.migration_failed`) or takes longer
+  than `elixir.migrate_timeout` (`deploy.migration_timeout`). A rollback, a
+  rebuild, a restart and a change of settings or secrets do not run it. The
+  deployment has the new state `migrating` and the new phase `migrate`, and
+  the run has the new trigger `migrate`. A migration runs only while its
+  deployment does, on every node, and two migrations of one space never run
+  at the same time. One that waits says so in the deployment's log. A version
+  whose migration has not succeeded is not listed, and a rollback to it is
+  refused (`deploy.migration_failed`, HTTP 409).
+- On the `process` backend, a run past its time limit is now asked to end
+  (`SIGTERM`) and has 10 seconds before it is ended by force, as on the
+  `systemd` backend. It was ended by force at once.
+- The last output of a run is no longer lost from a deployment's log when it
+  comes just before the end of the run or has no line end. This is so for the
+  render of a deployment too.
 - `openseat init` prints the lines an Elixir project needs to listen on the
   socket the Hub names, with the project's own names, and changes none of its
   files. A deployment whose Elixir instance is not ready in time shows the
@@ -77,9 +95,11 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   `openseat init` offers it for a project whose `mix.lock` names `phoenix`,
   `bandit` or `plug_cowboy`. It is built on a `systemd` or `process` backend.
   A slot is a session, and a space has one instance unless it sets
-  `max_instances`. `[runtime] migrate` is refused for now. See [docs/content-types.md](./docs/content-types.md#elixir).
+  `max_instances`. `[runtime] migrate` names the function that a deployment
+  runs once. See [docs/content-types.md](./docs/content-types.md#elixir).
 - An instance of a release gets `RELEASE_TMP`, a private directory that is
-  gone with the instance.
+  gone with the instance. A run in an Elixir environment gets one too, which
+  is gone with the run.
 - A content type of the operator can let a text setting be empty, with
   `setting(type = "string", allow_empty = True)`. This part is unstable.
 - An operator's own content type named `elixir` is no longer loaded, because

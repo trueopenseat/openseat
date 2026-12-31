@@ -137,6 +137,34 @@ fn tools_listed(subject: &str, plan: &VersionPlan, platform: &Platform) -> Resul
     Ok(())
 }
 
+/// The built-in type whose plan may have a `before_start` (EL5).
+const ELIXIR_TYPE: &str = "elixir";
+
+/// Refuses a `before_start` in the plan of any type but the built-in
+/// `elixir`. What it does to the space's data is not undone by a rollback,
+/// so it is not a part of the interface that an operator's definition has.
+fn before_start_of_ours(
+    subject: &str,
+    content_type: &str,
+    origin: Origin,
+    plan: &VersionPlan,
+) -> Result<()> {
+    let given = match plan {
+        VersionPlan::Service(plan) => plan.before_start.is_some(),
+        VersionPlan::Job(_) => false,
+    };
+    if given && !(origin == Origin::Builtin && content_type == ELIXIR_TYPE) {
+        return Err(Error::new(
+            ErrorCode::PlanScriptError,
+            format!(
+                "{subject}: before_start in service_plan() is only for the built-in type \
+                 `{ELIXIR_TYPE}`"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// What `convert.rs` holds a plan made in this process to about its
 /// program, asked again of a plan that another process made: only the Hub
 /// says that an uploaded program was checked, its path is a plain one of the
@@ -690,6 +718,7 @@ impl Registry {
                         error
                     })?;
                     program_as_declared(&subject, &plan)?;
+                    before_start_of_ours(&subject, content_type, definition.origin, &plan)?;
                     tools_listed(&subject, &plan, platform)?;
                     params_fit(&subject, &plan, space)?;
                     let unstable = unstable
@@ -741,6 +770,7 @@ impl Registry {
                 error
             },
         )?;
+        before_start_of_ours(&subject, content_type, definition.origin, &plan)?;
         tools_listed(&subject, &plan, platform)?;
         params_fit(&subject, &plan, space)?;
         Ok((plan, unstable))

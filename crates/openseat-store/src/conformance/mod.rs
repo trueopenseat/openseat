@@ -390,6 +390,16 @@ where
     boxed(runs::a_request_passes_the_gate, &open().await).await;
     boxed(runs::a_waiting_run_is_taken_once, &open().await).await;
     boxed(
+        runs::a_migration_is_taken_for_its_deployment_and_alone,
+        &open().await,
+    )
+    .await;
+    boxed(
+        runs::a_version_has_migrated_when_a_row_says_so,
+        &open().await,
+    )
+    .await;
+    boxed(
         runs::a_run_s_deadline_is_recorded_by_its_holder_only,
         &open().await,
     )

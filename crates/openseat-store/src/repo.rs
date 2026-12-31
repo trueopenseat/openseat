@@ -1458,6 +1458,13 @@ pub trait DeploymentRepo: Send + Sync {
         &self,
         version: VersionId,
     ) -> impl Future<Output = StoreResult<Option<Deployment>>> + Send;
+    /// Whether the rows show that the migration of the version succeeded
+    /// (EL5): the version is the active one of its space, a deployment that
+    /// succeeded names it, or its run of the trigger `migrate` succeeded.
+    fn migration_succeeded(
+        &self,
+        version: VersionId,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// The versions of a space, newest first.
     fn list_versions(
         &self,
@@ -2353,6 +2360,11 @@ pub trait RunRepo: Send + Sync {
     /// `queued` at `run`'s revision. One transaction under the space's
     /// placement row: the space is not held by another member, and
     /// `gate` allows one more over the space's running runs.
+    ///
+    /// A run with the trigger `migrate` is taken only while a deployment
+    /// that names it (`run_id`) is `migrating`, and only while no other
+    /// migration of the space runs, waits for longer, or may still run as a
+    /// stray unit at `run.updated_at` (EL5). Otherwise: `Taken::NoRoom`.
     ///
     /// A take that finds the row `running` under `node` with the
     /// instance that `run` holds is the same take, made before and

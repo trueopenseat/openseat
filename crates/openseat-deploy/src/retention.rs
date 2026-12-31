@@ -287,9 +287,24 @@ impl<S: Store + 'static> Deployer<S> {
         let Some(kept) = self.versions_kept(&space).await? else {
             return Ok(0);
         };
-        let versions = inner.store.list_versions(space.id).await?;
+        // One whose migration has not succeeded takes the place of none, and
+        // goes once no deployment of the space can still need it (EL5). The
+        // deployments are read after the versions: that of a version read
+        // here is among them until it is over.
+        let mut left = Vec::new();
+        let mut versions = Vec::new();
+        for version in inner.store.list_versions(space.id).await? {
+            if self.has_migrated(&version).await? {
+                versions.push(version);
+            } else {
+                left.push(version);
+            }
+        }
+        if !left.is_empty() && self.deploys_now(space.id).await? {
+            left.clear();
+        }
         let mut deleted = 0;
-        for version in versions.into_iter().skip(kept) {
+        for version in versions.into_iter().skip(kept).chain(left) {
             if space.active_version_id == Some(version.id) {
                 continue;
             }

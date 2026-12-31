@@ -12,7 +12,7 @@ mod common;
 use common::*;
 use openseat_deploy::{DeployConfig, RunLimits};
 use openseat_exec::fake::{Call, RunBehaviour};
-use openseat_store::model::{NodeId, Run, Space};
+use openseat_store::model::{Deployment, DeploymentState, NodeId, Run, Space};
 use openseat_store::repo::{DeploymentRepo, MemberRepo, PlacementRepo, RunRepo};
 use openseat_types::api::runs::RunState;
 use openseat_types::error::ErrorCode;
@@ -1107,5 +1107,332 @@ async fn a_run_that_waits_for_a_draining_node_fails_with_node_draining() {
             assert_eq!(run.state, RunState::Failed, "{run:?}");
             assert_eq!(run.reason, Some(ErrorCode::NodeDraining), "{run:?}");
         }
+    }
+}
+
+/// Two members, and a space `shop` of the stand-in for `elixir`. The runner
+/// of the second member is not started. `None` on SQLite.
+async fn two_with_elixir() -> Option<(Hub, Hub, Space)> {
+    let host = Hub::host(elixir::registry()).await;
+    let settings = elixir::settings(host.dir.path());
+    let runs = RunLimits::default;
+    let one = Hub::on_with_settings(host, member("node-1", runs()), settings.clone());
+    if matches!(
+        *one.host.at,
+        openseat_store::testing_postgres::StoreAt::Sqlite(_)
+    ) {
+        eprintln!("skipped: SQLite admits one member; the test needs OPENSEAT_TEST_POSTGRES");
+        return None;
+    }
+    let two = Hub::on_with_settings(one.host.clone(), member("node-2", runs()), settings);
+    one.deployer.start_runner();
+    join_beside(&one, "node-2", 2).await;
+    one.fake.set_run_behaviour(RunBehaviour::succeeds(&[]));
+    let space = one
+        .deployer
+        .ensure_space(&"shop".parse().unwrap(), "elixir", None, None, one.user)
+        .await
+        .unwrap()
+        .0;
+    Some((one, two, space))
+}
+
+/// `node-1` deploys the space that `node-2` holds.
+async fn migrates_on_the_other(one: &Hub, space: &Space) -> Deployment {
+    let holder = NodeId("node-2".to_owned());
+    let held = one.store.hold_space(space.id, &holder).await.unwrap();
+    assert_eq!(held, Some(holder));
+    let project = elixir::project("shop", "[capacity]\nnodes = \"one\"\n");
+    one.begin(space.id, &elixir::files(&project, "first", "migrate"))
+        .await
+}
+
+/// The only run of the space, once it is in this state.
+async fn migration_in(hubs: [&Hub; 2], space: &Space, state: RunState) -> Run {
+    let store = &hubs[0].store;
+    hubs[0]
+        .until("the state of the migration", || async {
+            tick(hubs[0]).await;
+            tick(hubs[1]).await;
+            let runs = store.list_runs(space.id, None, 5).await.unwrap();
+            runs.first().is_some_and(|run| run.state == state)
+        })
+        .await;
+    let mut runs = store.list_runs(space.id, None, 5).await.unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    runs.remove(0)
+}
+
+/// How many versions of the space are stored, whatever is said of them.
+async fn stored(hub: &Hub, space: &Space) -> usize {
+    hub.store.inner.list_versions(space.id).await.unwrap().len()
+}
+
+/// The version is no target of a rollback: the refusal says why and what to
+/// do.
+async fn is_no_target(hub: &Hub, space: &Space, number: u32) {
+    let asked = openseat_deploy::Asked::by_the_hub;
+    let deployer = &hub.deployer;
+    let review = deployer
+        .rollback_target(space.id, hub.user, number, false, &asked())
+        .await
+        .err();
+    let request = deployer
+        .activate_version(space.id, hub.user, number, false, asked())
+        .await
+        .err();
+    for refused in [review, request] {
+        let refused = refused.expect("a version that has not migrated is refused");
+        assert_eq!(
+            refused.code,
+            ErrorCode::DeployMigrationFailed,
+            "{refused:?}"
+        );
+        assert!(
+            refused.message.contains("its migration has not succeeded")
+                && refused.message.contains("Deploy"),
+            "{}",
+            refused.message
+        );
+    }
+}
+
+/// `node-2` deploys the space, and migrates it.
+async fn the_other_deploys(two: &Hub, space: &Space) {
+    let starts = two.fake.run_specs().len();
+    let project = elixir::project("shop", "[capacity]\nnodes = \"one\"\n");
+    let begun = two
+        .begin(space.id, &elixir::files(&project, "second", "migrate"))
+        .await;
+    two.until("the next deployment to end", || async {
+        tick(two).await;
+        two.deployment(begun.id).await.state.is_terminal()
+    })
+    .await;
+    let ended = two.finish(begun.id).await;
+    assert_eq!(
+        ended.state,
+        DeploymentState::Succeeded,
+        "{:?}",
+        two.deployer.deployment_error(&ended)
+    );
+    assert_eq!(two.fake.run_specs().len(), starts + 1);
+}
+
+/// [EL5] The node that deploys goes away while its migration waits for the
+/// holder: nobody runs it, and the next deployment migrates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_that_waits_ends_with_its_deployment() {
+    let Some((one, two, space)) = two_with_elixir().await else {
+        return;
+    };
+    let begun = migrates_on_the_other(&one, &space).await;
+    let run = migration_in([&one, &two], &space, RunState::Queued).await;
+    one.until("the deployment to name its migration", || async {
+        one.deployment(begun.id).await.run_id == Some(run.id)
+    })
+    .await;
+    goes_away(&one.store.inner, "node-1", "node-2").await;
+    one.deployer.release_runs();
+    two.deployer.start_runner();
+    let ended = migration_in([&one, &two], &space, RunState::Cancelled).await;
+    assert_eq!((ended.id, ended.started_at), (run.id, None));
+    assert_eq!(ends_seen(&[&two], run.id), 1, "ended by the other node");
+    assert!(one.fake.run_specs().is_empty(), "nothing was run");
+    assert_eq!(
+        two.deployment(begun.id).await.error_code,
+        Some(ErrorCode::DeployInterrupted)
+    );
+    the_other_deploys(&two, &space).await;
+}
+
+/// [EL5] The node that deploys goes away while the holder runs its
+/// migration: the holder stops it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_that_runs_is_stopped_when_its_deployment_is_over() {
+    let Some((one, two, space)) = two_with_elixir().await else {
+        return;
+    };
+    two.deployer.start_runner();
+    one.fake.push_run_behaviour(RunBehaviour::Hangs);
+    let begun = migrates_on_the_other(&one, &space).await;
+    let run = migration_in([&one, &two], &space, RunState::Running).await;
+    assert_eq!(run.node_id, "node-2");
+    one.until("the unit", || async {
+        one.fake.running_runs() == vec![run.id]
+    })
+    .await;
+    for _ in 0..5 {
+        tick(&two).await;
+    }
+    assert_eq!(one.fake.running_runs(), vec![run.id], "it goes on");
+
+    goes_away(&one.store.inner, "node-1", "node-2").await;
+    one.deployer.release_runs();
+    let ended = migration_in([&one, &two], &space, RunState::Cancelled).await;
+    assert_eq!(ended.id, run.id);
+    assert!(one.fake.running_runs().is_empty(), "its unit is gone");
+    assert_eq!(
+        two.deployment(begun.id).await.error_code,
+        Some(ErrorCode::DeployInterrupted)
+    );
+    two.until("its version to be removed", || async {
+        tick(&two).await;
+        stored(&two, &space).await == 0
+    })
+    .await;
+    the_other_deploys(&two, &space).await;
+    assert_eq!(stored(&two, &space).await, 1);
+}
+
+/// [EL5] A version is stored for the node that runs its migration. Until the
+/// migration has succeeded, no node takes it as the target of a rollback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_whose_migration_runs_is_no_target_of_a_rollback() {
+    let Some((one, two, space)) = two_with_elixir().await else {
+        return;
+    };
+    two.deployer.start_runner();
+    one.fake.push_run_behaviour(RunBehaviour::Hangs);
+    let begun = migrates_on_the_other(&one, &space).await;
+    let run = migration_in([&one, &two], &space, RunState::Running).await;
+    assert_eq!(stored(&two, &space).await, 1, "stored for the holder");
+    is_no_target(&two, &space, 1).await;
+    is_no_target(&one, &space, 1).await;
+
+    assert!(one.fake.end_run(run.id, RunEnd::Success, Some(0)));
+    one.until("the deployment to end", || async {
+        tick(&one).await;
+        tick(&two).await;
+        one.deployment(begun.id).await.state.is_terminal()
+    })
+    .await;
+    assert_eq!(one.finish(begun.id).await.state, DeploymentState::Succeeded);
+    let asked = openseat_deploy::Asked::by_the_hub();
+    let target = two
+        .deployer
+        .rollback_target(space.id, two.user, 1, false, &asked)
+        .await
+        .unwrap();
+    assert_eq!(target.number, 1);
+}
+
+/// [EL5] The node that deploys goes away during the migration, and the
+/// version it stored cannot be removed: nobody rolls back to it, and the
+/// housekeeping removes it later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_whose_node_went_away_while_it_migrated_is_no_target_of_a_rollback() {
+    let Some((one, two, space)) = two_with_elixir().await else {
+        return;
+    };
+    two.deployer.start_runner();
+    one.fake.push_run_behaviour(RunBehaviour::Hangs);
+    migrates_on_the_other(&one, &space).await;
+    migration_in([&one, &two], &space, RunState::Running).await;
+    let keeps = ("keeps_versions", "no version is deleted");
+    two.refuse_writes(keeps, "DELETE", "versions", None, None)
+        .await;
+    goes_away(&one.store.inner, "node-1", "node-2").await;
+    one.deployer.release_runs();
+    migration_in([&one, &two], &space, RunState::Cancelled).await;
+    for _ in 0..20 {
+        tick(&two).await;
+    }
+    assert_eq!(stored(&two, &space).await, 1);
+    is_no_target(&two, &space, 1).await;
+
+    two.allow_writes("keeps_versions", "versions").await;
+    let report = two.deployer.run_once(two.now()).await;
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(stored(&two, &space).await, 0);
+    the_other_deploys(&two, &space).await;
+}
+
+/// [EL5] A cancel at the node that deploys stops the migration at the node
+/// that holds the space, and the deployment ends after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_stops_the_migration_on_the_other_node() {
+    let Some((one, two, space)) = two_with_elixir().await else {
+        return;
+    };
+    two.deployer.start_runner();
+    one.fake.push_run_behaviour(RunBehaviour::Hangs);
+    let begun = migrates_on_the_other(&one, &space).await;
+    let run = migration_in([&one, &two], &space, RunState::Running).await;
+    assert_eq!(run.node_id, "node-2");
+    one.deployer.cancel_deployment(begun.id).await.unwrap();
+    one.until("the deployment to end", || async {
+        tick(&one).await;
+        tick(&two).await;
+        one.deployment(begun.id).await.state.is_terminal()
+    })
+    .await;
+    let row = one.deployer.run(run.id).await.unwrap();
+    assert_eq!(row.state, RunState::Cancelled);
+    assert!(one.fake.running_runs().is_empty(), "its unit is gone");
+    let ended = one.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Cancelled);
+    let error = one.deployer.deployment_error(&ended).unwrap();
+    assert!(
+        error.message.contains("cancelled during its migration"),
+        "{}",
+        error.message
+    );
+    the_other_deploys(&two, &space).await;
+}
+
+/// [EL5] A deployment among two nodes migrates once: when the node that
+/// deploys holds the space, and when the other one does, which then takes
+/// the run (C102).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_runs_once_with_two_nodes() {
+    use openseat_types::api::runs::RunTrigger;
+    let Some((one, two, space)) = two_with_elixir().await else {
+        return;
+    };
+    two.deployer.start_runner();
+    let project = elixir::project("shop", "[capacity]\nnodes = \"one\"\n");
+    for (n, holder) in ["node-1", "node-2"].into_iter().enumerate() {
+        let holder = NodeId(holder.to_owned());
+        if let Some(named) = one.store.holder_of(space.id).await.unwrap() {
+            one.store.free_space(space.id, &named).await.unwrap();
+        }
+        assert_eq!(
+            one.store.hold_space(space.id, &holder).await.unwrap(),
+            Some(holder.clone())
+        );
+        let text = format!("version {n}");
+        let begun = one
+            .begin(space.id, &elixir::files(&project, &text, "migrate"))
+            .await;
+        one.until("the migration to end", || async {
+            tick(&one).await;
+            tick(&two).await;
+            let of_space = one.store.list_runs(space.id, None, 50).await.unwrap();
+            of_space.len() > n && of_space.iter().all(|run| run.state.is_terminal())
+        })
+        .await;
+        one.until("the deployment to end", || async {
+            tick(&one).await;
+            tick(&two).await;
+            one.deployment(begun.id).await.state.is_terminal()
+        })
+        .await;
+        let of_space = one.store.list_runs(space.id, None, 50).await.unwrap();
+        assert_eq!(of_space.len(), n + 1, "{of_space:?}");
+        let run = &of_space[0];
+        assert_eq!(
+            (run.trigger, run.state, run.node_id.as_str()),
+            (RunTrigger::Migrate, RunState::Succeeded, holder.as_str())
+        );
+        assert_eq!(one.fake.run_specs().len(), n + 1, "one start for each");
+        let ended = one.finish(begun.id).await;
+        assert_eq!(
+            ended.state,
+            openseat_store::model::DeploymentState::Succeeded,
+            "{:?}",
+            one.deployer.deployment_error(&ended)
+        );
+        assert_eq!(ended.run_id, Some(run.id));
     }
 }

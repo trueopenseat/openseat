@@ -14,7 +14,8 @@
 //! the stand-in's certificate, are given to the `process` backend here; all
 //! else is made from the configuration.
 //!
-//! Builds are slow, so one test goes the whole way of one application.
+//! Builds are slow, so one test goes the whole way of one application, and
+//! another that of its migration.
 
 mod common;
 #[path = "../../openseat-exec/tests/support/elixir.rs"]
@@ -31,6 +32,7 @@ use elixir::{TestElixir, elixir_toolchain};
 use elixir_project::{lockfile, packages};
 use openseat_exec::process::ProcessBackend;
 use openseat_types::api::instances::{Instance, InstanceState};
+use openseat_types::id::{InstanceId, SpaceId};
 use openseat_types::paths::Layout;
 use plain_hub::PlainHub;
 use stand_in::{Package, Repository};
@@ -203,6 +205,42 @@ impl World {
         format!("{SPACE}.{CONTENT_DOMAIN}")
     }
 
+    /// The id the Hub gave the space.
+    fn space(&self) -> SpaceId {
+        let path = format!("/api/v1/spaces/{SPACE}");
+        let answer = self.hub.api("GET", &path, Some(&self.hub.admin), None);
+        assert_eq!(answer.status, 200, "{}", answer.text());
+        serde_json::from_value(answer.json()["id"].take()).unwrap()
+    }
+
+    /// `openseat deploy` of a version that does not become active.
+    fn refused(&self, project: &Path) -> String {
+        let mut command = common::cli_command(&self.hub.dir.path().join("cli"), &["deploy"]);
+        command
+            .current_dir(project)
+            .env("OPENSEAT_SERVER", self.hub.origin())
+            .env("OPENSEAT_TOKEN", &self.hub.admin);
+        let ran = common::run(command, None);
+        assert_ne!(ran.code, 0, "{}", ran.all());
+        ran.all()
+    }
+
+    /// Nothing is left of a migration that had this `RELEASE_TMP`: no
+    /// process, whatever its group, and no directory of any run.
+    fn nothing_is_left_of(&self, release_tmp: &str) {
+        within(Duration::from_secs(20), "the end of the migration", || {
+            let left = processes_with("RELEASE_TMP", release_tmp);
+            left.is_empty().then_some(())
+        });
+        let runs = self.layout.run_run_dir(&InstanceId::new());
+        let runs = runs.parent().unwrap();
+        assert!(Path::new(release_tmp).starts_with(runs), "{release_tmp}");
+        within(Duration::from_secs(20), "the directory of the run", || {
+            let left = std::fs::read_dir(runs).map_or(0, Iterator::count);
+            (left == 0).then_some(())
+        });
+    }
+
     /// What the application answers through the Hub's proxy.
     fn get(&self, path: &str) -> String {
         let bearer = format!("Bearer {}", self.hub.admin);
@@ -295,14 +333,15 @@ fn variables(pid: u32) -> BTreeMap<String, String> {
 /// Every process that was started with the variables of this instance,
 /// whatever its group or session: Erlang gives its helpers their own.
 fn processes(instance: &str) -> Vec<u32> {
+    processes_with("OPENSEAT_INSTANCE", instance)
+}
+
+/// Every process that was started with this value of the variable.
+fn processes_with(name: &str, value: &str) -> Vec<u32> {
     std::fs::read_dir("/proc")
         .unwrap()
         .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-        .filter(|pid| {
-            variables(*pid)
-                .get("OPENSEAT_INSTANCE")
-                .is_some_and(|id| id == instance)
-        })
+        .filter(|pid| variables(*pid).get(name).is_some_and(|is| is == value))
         .collect()
 }
 
@@ -521,6 +560,198 @@ fn a_plug_application_is_deployed_and_served() {
         Vec::<PathBuf>::new()
     );
     assert_eq!(left_in_shared_tmp(&shared, &secret), Vec::<PathBuf>::new());
+}
+
+/// The start of a migration: the variables it has, for the test, and a line
+/// in the file that says who ran.
+const NOTES: &str = r##"
+    data = System.fetch_env!("OPENSEAT_DATA_DIR")
+    names = for {name, value} <- System.get_env(), do: "#{name}=#{value}\0"
+    File.write!(Path.join(data, "variables.new"), names)
+    File.rename!(Path.join(data, "variables.new"), Path.join(data, "variables"))
+    File.write!(Path.join(data, "order"), "migrate\n", [:append])
+    table = Path.join(data, "table")
+"##;
+
+/// Gives the project this migration.
+fn migrates(project: &Path, body: &str) {
+    let code = format!("defmodule Hello.Release do\n  def migrate do\n{NOTES}{body}\n  end\nend\n");
+    elixir_project::put(project, "lib/release.ex", &code);
+}
+
+/// The variables the last migration had. The note is taken away: secrets
+/// are in it.
+fn its_variables(data: &Path) -> BTreeMap<String, String> {
+    let note = data.join("variables");
+    let all = text(&note);
+    std::fs::remove_file(note).unwrap();
+    all.split('\0')
+        .filter_map(|line| line.split_once('='))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect()
+}
+
+/// `[runtime] migrate`: a function of the real release, through
+/// `openseat-release eval` (EL5).
+#[test]
+fn a_plug_application_migrates_its_data() {
+    let Some(found) = elixir_toolchain("a_plug_application_migrates_its_data") else {
+        return;
+    };
+    let shared = shared_tmp();
+    let world = World::start(&found);
+    let project = world.project();
+    let file = project.join("openseat.toml");
+    let more = "\n[runtime]\nmigrate = \"Hello.Release.migrate\"\n\n\
+                [launch]\nenv = { COLOUR = \"red\" }\n";
+    std::fs::write(&file, text(&file) + more).unwrap();
+    // An instance says that it started: an application that `eval` starts
+    // would say it too.
+    let application = project.join("lib/application.ex");
+    let start = "  def start(_type, _arguments) do\n";
+    let says = format!(
+        "{start}    order = Path.join(System.fetch_env!(\"OPENSEAT_DATA_DIR\"), \"order\")\n    \
+         File.write!(order, \"instance\\n\", [:append])\n"
+    );
+    std::fs::write(&application, replaced(&text(&application), start, &says)).unwrap();
+
+    // The first deployment: it runs once, before the first instance.
+    migrates(
+        &project,
+        "    File.write!(table, \"one\\n\")\n    IO.puts(\"migration 1 made the table\")",
+    );
+    let first = world.cli(&project, &["deploy"], None);
+    let said = "migration 1 made the table";
+    assert_eq!(first.all().matches(said).count(), 1, "{}", first.all());
+    let data = world.layout.space_data(world.space());
+    assert_eq!(text(&data.join("order")), "migrate\ninstance\n");
+    assert_eq!(text(&data.join("table")), "one\n");
+    let had = its_variables(&data);
+    let one = world.serving();
+    let pids = processes(one.id.as_str());
+    let instance = variables(pids[0]);
+    assert_eq!(had["COLOUR"], "red");
+    assert_eq!(had["SECRET_KEY_BASE"].len(), 64);
+    assert!(had["SECRET_KEY_BASE"] == instance["SECRET_KEY_BASE"]);
+    assert_eq!(had["RELEASE_COMMAND"], "eval");
+    assert!(!had.contains_key("OPENSEAT_SOCKET"));
+    world.nothing_is_left_of(&had["RELEASE_TMP"]);
+
+    // With a secret, which the next migrations have too.
+    let secret = format!("not-a-real-key-{}", one.id);
+    let set = ["secrets", "set", "API_KEY", "--space", SPACE];
+    let asked = Instant::now();
+    world.cli(&project, &set, Some(&secret));
+    world.ended_in_order(&one, asked);
+    let two = world.serving();
+    let run_dir = world.run_dir(&two);
+
+    // The second version's migration raises.
+    migrates(
+        &project,
+        "    IO.puts(\"migration 2 begins\")\n    raise \"no such column: colour\"",
+    );
+    let refused = world.refused(&project);
+    for part in [
+        "deploy.migration_failed",
+        "migration 2 begins",
+        "no such column: colour",
+        "The previous version is still active.",
+    ] {
+        assert!(refused.contains(part), "no `{part}` in\n{refused}");
+    }
+    let had = its_variables(&data);
+    assert!(had["API_KEY"] == secret);
+    world.nothing_is_left_of(&had["RELEASE_TMP"]);
+    assert_eq!(world.get("/"), "hello");
+    assert_eq!(world.serving().id, two.id);
+
+    // The third finds what the first one wrote. It goes on when the test
+    // has looked at it, while the version before serves.
+    migrates(
+        &project,
+        r#"    IO.puts("migration 3 found #{File.read!(table)}")
+    File.write!(table, "three\n", [:append])
+    go = Path.join(data, "go")
+    Enum.find(1..1200, fn _ -> File.exists?(go) || (Process.sleep(50) && false) end) || raise "no go""#,
+    );
+    let hello = project.join("lib/hello.ex");
+    let code = replaced(&text(&hello), "Greeting.hello()}", "\"hello three\"}");
+    std::fs::write(&hello, code).unwrap();
+    let settings = || tree(&run_dir.join("release"));
+    let untouched = settings();
+    assert_eq!(settings_in(&run_dir.join("release")).len(), 1);
+    let before = processes(two.id.as_str());
+    let (third, had, asked) = std::thread::scope(|scope| {
+        let deploy = scope.spawn(|| world.cli(&project, &["deploy"], None));
+        within(Duration::from_secs(180), "the third migration", || {
+            assert!(!deploy.is_finished(), "the deployment ended before it");
+            data.join("variables").exists().then_some(())
+        });
+        let had = its_variables(&data);
+        both_run_apart(&world, &two, &before, &had);
+        assert_eq!(settings(), untouched, "the instance's own settings");
+        let asked = Instant::now();
+        std::fs::write(data.join("go"), "").unwrap();
+        (deploy.join().unwrap(), had, asked)
+    });
+    assert!(
+        third.all().contains("migration 3 found one"),
+        "{}",
+        third.all()
+    );
+    world.nothing_is_left_of(&had["RELEASE_TMP"]);
+    world.ended_in_order(&two, asked);
+    assert_eq!(world.get("/"), "hello three");
+    let three = world.serving();
+    assert_eq!(text(&data.join("table")), "one\nthree\n");
+    assert_eq!(
+        text(&data.join("order")),
+        "migrate\ninstance\ninstance\nmigrate\nmigrate\ninstance\n"
+    );
+    // The secret is in the settings of the instance alone.
+    let release_tmp = world.run_dir(&three).join("release");
+    let settings = settings_in(&release_tmp);
+    assert_eq!(files_with(world.hub.dir.path(), &secret), settings);
+    assert_eq!(left_in_shared_tmp(&shared, &secret), Vec::<PathBuf>::new());
+
+    let asked = Instant::now();
+    let delete = ["delete", "--space", SPACE, "--yes"];
+    world.cli(&project, &delete, None);
+    world.ended_in_order(&three, asked);
+}
+
+/// A migration with the variables `had` runs beside `instance`, whose
+/// processes were `before`: each has its own directory and cookie, no node
+/// of Erlang is there to reach the other, and the instance answers.
+fn both_run_apart(
+    world: &World,
+    instance: &Instance,
+    before: &[u32],
+    had: &BTreeMap<String, String>,
+) {
+    let release_tmp = &had["RELEASE_TMP"];
+    let migration = processes_with("RELEASE_TMP", release_tmp);
+    assert!(!migration.is_empty());
+    assert_eq!(processes(instance.id.as_str()), before);
+    assert!(migration.iter().all(|pid| !before.contains(pid)));
+    let its = variables(before[0]);
+    for name in ["RELEASE_TMP", "RELEASE_COOKIE", "RELEASE_ROOT"] {
+        assert!(!had[name].is_empty(), "{name}");
+        assert!(had[name] != its[name], "both have one {name}");
+    }
+    assert_eq!(mode(Path::new(release_tmp)), 0o700);
+    assert_eq!(had["RELEASE_DISTRIBUTION"], "none");
+    let inodes = sockets(&migration);
+    for table in ["tcp", "tcp6", "udp", "udp6"] {
+        let open = lines_of(table, 9, &inodes);
+        assert!(open.is_empty(), "{table}: {open:?}");
+    }
+    for _ in 0..5 {
+        assert_eq!(world.get("/"), "hello");
+    }
+    let now = world.serving();
+    assert_eq!((&now.id, now.version), (&instance.id, 1));
 }
 
 /// The files with settings a release wrote, which are all that is in its

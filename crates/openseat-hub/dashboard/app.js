@@ -1718,7 +1718,7 @@ function valueText(value) {
     return visible(cut(text === undefined ? "" : text, 200));
 }
 function mayCancel(run) {
-    return (run.state === "queued" || run.state === "running") && run.trigger !== "deploy" && run.trigger !== "rollback";
+    return (run.state === "queued" || run.state === "running") && run.trigger !== "deploy" && run.trigger !== "rollback" && run.trigger !== "migrate";
 }
 function runPath(id) {
     return "/api/v1/runs/" + encodeURIComponent(id);

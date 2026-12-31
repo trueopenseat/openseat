@@ -192,6 +192,9 @@ impl PgStore {
                 }
                 return Err(unmatched(stored).into());
             };
+            if let Some(unit) = &writes.unit {
+                super::runs::put_stray(tx, unit, stored.updated_at).await?;
+            }
             // The retry, under a savepoint: if it cannot be stored, the end
             // and the mail are all the same, as on SQLite. Every answer of
             // the store is swallowed, a refused key as much as any other:

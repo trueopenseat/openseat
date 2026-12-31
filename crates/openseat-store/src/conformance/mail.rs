@@ -38,6 +38,7 @@ fn counted(sent: i64, dropped: i64, exempt: i64) -> MailCount {
 
 fn mailing(kind: MailKind) -> EndWrites {
     EndWrites {
+        unit: None,
         mail: Some(kind),
         retry: None,
         notify: None,
@@ -184,6 +185,7 @@ pub async fn settings_and_the_outbox_written_with_a_run_s_end<S: Store>(store: &
             &ended(first_try.clone(), RunState::Failed, T0 + 7),
             RunState::Queued,
             &EndWrites {
+                unit: None,
                 mail: Some(MailKind::Failure),
                 retry: Some(retry.clone()),
                 notify: None,
@@ -205,6 +207,7 @@ pub async fn settings_and_the_outbox_written_with_a_run_s_end<S: Store>(store: &
             &succeeded,
             RunState::Queued,
             &EndWrites {
+                unit: None,
                 mail: Some(MailKind::Success),
                 retry: Some(retry.clone()),
                 notify: None,

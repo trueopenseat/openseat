@@ -101,11 +101,7 @@ async fn has_something(app: &App) -> bool {
                 run.node_id == me.as_str()
                     && !app.deployer.leaves_run(run.id)
                     && (run.state != openseat_types::api::runs::RunState::Queued
-                        || matches!(
-                            run.trigger,
-                            openseat_types::api::runs::RunTrigger::Deploy
-                                | openseat_types::api::runs::RunTrigger::Rollback
-                        ))
+                        || run.trigger.is_a_step())
             }) || deployments.iter().any(|row| row.node_id == me.as_str())
         }
         _ => true,

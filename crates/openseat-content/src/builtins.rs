@@ -128,6 +128,12 @@ fn is_steps(value: Value<'_>) -> bool {
             .is_some_and(|list| list.iter().all(|v| kind_of(v).as_deref() == Some("step")))
 }
 
+/// Whether the value is a list of texts, or None.
+fn is_texts(value: Value<'_>) -> bool {
+    value.is_none()
+        || ListRef::from_value(value).is_some_and(|list| list.iter().all(|v| is_text(v)))
+}
+
 /// Marks the unstable arguments of a plan that are given and not None.
 fn mark_given(kwargs: &SmallMap<String, Value<'_>>, parts: &[(&str, &str)]) {
     for (name, part) in parts {
@@ -333,6 +339,13 @@ fn interface(builder: &mut GlobalsBuilder) {
             "a list of step(...)",
             is_steps,
         )?;
+        want(
+            "service_plan",
+            &kwargs,
+            "before_start",
+            "a list of strings",
+            is_texts,
+        )?;
         mark_given(
             &kwargs,
             &[
@@ -346,7 +359,7 @@ fn interface(builder: &mut GlobalsBuilder) {
             "service_plan",
             &kwargs,
             &["environment", "launch", "readiness", "routing"],
-            &["defaults", "health", "warmup", "build"],
+            &["defaults", "health", "warmup", "build", "before_start"],
         )
     }
 

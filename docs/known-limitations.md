@@ -10,6 +10,10 @@ Isolation and the host:
     instance that is running when the Hub stops keeps running, and a
     restarted Hub adopts it, but nothing guarantees that it outlives the
     Hub.
+*   With the `process` backend a run past its time limit is asked to end and
+    has 10 seconds before it is ended by force. A run that was going when the
+    Hub stopped has no such time after the Hub starts again: it is ended by
+    force as soon as the Hub sees that its limit has passed.
 *   The `systemd` backend reports every protection as missing until the
     helper's probe has run. The probe starts short-lived units in the
     sandbox of an instance and of a build and attempts each forbidden
