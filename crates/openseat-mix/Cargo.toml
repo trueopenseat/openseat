@@ -1,0 +1,31 @@
+[package]
+name = "openseat-mix"
+description = "The program that fetches and unpacks the packages of an Elixir build, and names the release at its end."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# It opens what strangers wrote, so it is apart from the Hub and from the
+# helper (EL-23), and depends on no other crate of the workspace;
+# `cargo xtask check-deps` keeps it so.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+flate2.workspace = true
+ureq.workspace = true
+rustls.workspace = true
+# `git` in a process group of its own, and files opened beneath a handle.
+rustix.workspace = true
+
+[dev-dependencies]
+# The certificates of the stand-in repository.
+rcgen.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

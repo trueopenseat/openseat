@@ -5,7 +5,8 @@
 #       The Debian package for Ubuntu 24.04, x86_64: the Hub, the helper,
 #       the client, openseat-pam (host-account sign-in), the units, the
 #       sysusers and tmpfiles entries, the PAM service file, the example
-#       configurations, a pinned uv binary, and the shim of the `podman`
+#       configurations, a pinned uv binary, openseat-mix (which fetches
+#       the packages of Elixir builds), and the shim of the `podman`
 #       kind (/usr/lib/openseat/shim, static, for musl) with its
 #       system-call filter (/usr/lib/openseat/seccomp.json).
 #   openseat-<version>-x86_64-unknown-linux-gnu.tar.gz
@@ -74,7 +75,7 @@ while [ $# -gt 0 ]; do
         shift
         ;;
     -h | --help)
-        sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
     *) die "unknown argument '$1'; see --help" ;;
@@ -135,7 +136,7 @@ epoch="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || date +%s)}"
 
 # --- 1. binaries -----------------------------------------------------------
 if [ "$skip_build" -eq 0 ]; then
-    cargo build --release --locked -p openseat-hub -p openseat-helper -p openseat-cli -p openseat-pam
+    cargo build --release --locked -p openseat-hub -p openseat-helper -p openseat-cli -p openseat-pam -p openseat-mix
     if command -v rustup >/dev/null; then
         rustup target list --installed | grep -qx "$SHIM_TARGET" ||
             die "the Rust target $SHIM_TARGET is not installed; run: rustup target add $SHIM_TARGET"
@@ -156,7 +157,7 @@ if readelf -dW "$shim" | grep -q '(NEEDED)'; then
 fi
 "$shim" selftest >/dev/null || die "$shim selftest does not run on this machine"
 bin="$root/target/release"
-for name in openseat-hub openseat-helper openseat openseat-pam; do
+for name in openseat-hub openseat-helper openseat openseat-pam openseat-mix; do
     [ -x "$bin/$name" ] || die "$bin/$name is missing; build without --skip-build"
 done
 reported="$("$bin/openseat" --version | awk '{print $NF}')"
@@ -168,7 +169,7 @@ reported="$("$bin/openseat-hub" --version | awk '{print $NF}')"
 # Test-only hooks (openseat-auth's `testing` feature, which fixes SAML
 # request ids) compile in this marker. A release build refuses the feature;
 # this is the check that it did.
-for path in "$bin/openseat-hub" "$bin/openseat-helper" "$bin/openseat" "$bin/openseat-pam" "$shim"; do
+for path in "$bin/openseat-hub" "$bin/openseat-helper" "$bin/openseat" "$bin/openseat-pam" "$bin/openseat-mix" "$shim"; do
     if grep -qa 'OPENSEAT-TESTING-HOOKS-PRESENT' "$path"; then
         die "$path contains test-only hooks (the marker OPENSEAT-TESTING-HOOKS-PRESENT)"
     fi
@@ -231,6 +232,8 @@ put 0711 "$bin/openseat-helper" usr/lib/openseat/openseat-helper
 put 0755 "$work/uv/uv" usr/lib/openseat/uv
 # The program that checks host-account passwords; its unit names it here.
 put 0755 "$bin/openseat-pam" usr/lib/openseat/openseat-pam
+# The program of an Elixir build's fetch phase; it runs in build units only.
+put 0755 "$bin/openseat-mix" usr/lib/openseat/openseat-mix
 # The shim of the `podman` kind, mounted read-only into its containers.
 put 0755 "$shim" usr/lib/openseat/shim
 # The system-call filter of every container of the `podman` kind (C101),
@@ -243,6 +246,7 @@ seccomp_pin=$(sed -n 's/^SECCOMP_SHA256="\([0-9a-f]*\)"$/\1/p' scripts/verify-re
 put 0644 packaging/seccomp.json usr/lib/openseat/seccomp.json
 strip --strip-unneeded "$pkg/usr/bin/openseat-hub" "$pkg/usr/bin/openseat" \
     "$pkg/usr/lib/openseat/openseat-helper" "$pkg/usr/lib/openseat/openseat-pam" \
+    "$pkg/usr/lib/openseat/openseat-mix" \
     "$pkg/usr/lib/openseat/shim"
 put 0644 packaging/openseat-hub.service usr/lib/systemd/system/openseat-hub.service
 put 0644 packaging/openseat-helper.service usr/lib/systemd/system/openseat-helper.service
