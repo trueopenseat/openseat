@@ -1092,18 +1092,16 @@ pub(super) async fn build(
         build_dir,
         log_path,
         sink,
+        lease,
     };
     phases
-        .prepare(
-            &[
-                &dirs.project,
-                &dirs.cargo_home,
-                &dirs.target,
-                &dirs.home(),
-                &dirs.tmp(),
-            ],
-            lease,
-        )
+        .prepare(&[
+            &dirs.project,
+            &dirs.cargo_home,
+            &dirs.target,
+            &dirs.home(),
+            &dirs.tmp(),
+        ])
         .await?;
 
     let log = |line: &str| phases.log(line);
@@ -1132,7 +1130,7 @@ pub(super) async fn build(
         ));
     }
     let probe = bundle.to_path_buf();
-    let (asks_more, dot_cargo) = blocking(move || {
+    let (asks_more, dot_cargo) = two_phase::long(lease, move || {
         (
             toolchain_file_asks_for_more(&probe),
             has_dot_cargo(&probe, true),
@@ -1214,6 +1212,7 @@ pub(super) async fn build(
         );
         let (git_sources, used_registries) = (git_sources.clone(), used_registries.clone());
         let vendored = rust.vendor.is_some();
+        let lease = lease.clone();
         Box::pin(async move {
             // The compile has no proxy and no network: the configuration is
             // written again without the one and with the other closed.
@@ -1236,13 +1235,17 @@ pub(super) async fn build(
                 // The build user's Cargo home is not the Hub's to read: its
                 // unit's watch wrote the figures into the log.
                 let from = log_path.clone();
-                let counted = blocking(move || {
-                    reported_fetch(&std::fs::read_to_string(from).unwrap_or_default())
+                let counted = two_phase::long(&lease, move || {
+                    let mut counted = None;
+                    let _ = two_phase::for_each_line(&from, 0, |line| {
+                        counted = reported_fetch(line).or(counted);
+                    });
+                    counted
                 })
                 .await;
                 (Ok(()), counted)
             } else {
-                let both = blocking(move || {
+                let both = two_phase::long(&lease, move || {
                     (
                         rewrite_config(&home, &again).map_err(|e| e.kind().to_string()),
                         fetched(&home),
@@ -1307,13 +1310,11 @@ pub(super) async fn build(
     }
 
     // The compile's own line.
-    let compile = phases.compiled(runner, &ended).await?;
-    let compiled = compile
-        .text
-        .lines()
-        .filter(|l| l.trim_start().starts_with("Compiling "))
-        .count();
-    phases.say(&format!("compile  {compiled} crates in {}", compile.took))?;
+    let compile = phases.compiled(runner, &ended, Some("Compiling ")).await?;
+    phases.say(&format!(
+        "compile  {} crates in {}",
+        compile.lines, compile.took
+    ))?;
 
     // The hand-over: one regular file, copied.
     let selection = &rust.selection;
@@ -1328,7 +1329,7 @@ pub(super) async fn build(
     let handed = if sandboxed {
         true
     } else {
-        blocking(move || hand_over(&from, &env_path, &to))
+        two_phase::long(lease, move || hand_over(&from, &env_path, &to))
             .await?
             .map_err(|e| fs_error("cannot hand over the program", e))?
     };
@@ -1492,6 +1493,31 @@ mod tests {
 
     const SPACE: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a70";
     const LOCK: &str = "version = 3\n\n[[package]]\nname = \"rust-std\"\nversion = \"0.1.0\"\n";
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rust_build_that_is_cut_off_leaves_no_scratch_directory() {
+        use crate::env::two_phase::tests::{Cut, leaves_no_scratch};
+        for at in [
+            Cut::Copy,
+            Cut::Fetch,
+            Cut::Between,
+            Cut::Compile,
+            Cut::Panic,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = bundle(tmp.path());
+            if at == Cut::Copy {
+                for n in 0..5000 {
+                    let dir = root.join(format!("src/{n}"));
+                    std::fs::create_dir(&dir).unwrap();
+                    std::fs::write(dir.join("a.rs"), "").unwrap();
+                }
+            }
+            let b = builder(tmp.path(), &[("1.97.0", "1.97.0")], "2.39");
+            let spec = b.plan(&plan(), &root, space()).unwrap();
+            leaves_no_scratch(b, spec, at).await;
+        }
+    }
 
     fn space() -> SpaceId {
         SPACE.parse().unwrap()

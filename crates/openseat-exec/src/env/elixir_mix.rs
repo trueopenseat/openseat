@@ -10,7 +10,7 @@
 use super::elixir_toolchain::{self, ElixirToolchain, PlacedTool};
 use super::mix_lock::MixLock;
 use super::rust_cargo::{LeftOut, source_digest, walk_source};
-use super::two_phase::{self, Kind, Limits, TwoPhase, blocking, last_lines, mib};
+use super::two_phase::{self, Kind, Limits, TwoPhase, last_lines, long, mib};
 use super::{
     BuildJob, BuildOutcome, BuildStep, CacheScope, ElixirKey, EnvBuilder, KeyInput,
     PROCEDURE_VERSION, environment_key, hex, mix_lock,
@@ -136,6 +136,7 @@ impl EnvBuilder {
             ))
         })?;
 
+        refuse_in_place_of_directory(bundle_dir)?;
         let source = source_digest(&walk_source(bundle_dir, &MIX_LEFT_OUT)?);
         // As for Rust, where packages come from is a part of the key when the
         // lockfile takes some from there. Git addresses are in the lockfile.
@@ -208,6 +209,39 @@ impl EnvBuilder {
     }
 }
 
+/// Refuses a file or a link at the root of the bundle that has the name of a
+/// directory the build makes itself.
+fn refuse_in_place_of_directory(bundle: &Path) -> Result<()> {
+    for name in MIX_LEFT_OUT.at_root {
+        if std::fs::symlink_metadata(bundle.join(name)).is_ok_and(|meta| !meta.is_dir()) {
+            return Err(Error::new(
+                ErrorCode::PlanInvalidProjectFile,
+                format!(
+                    "the bundle holds `{name}`, which is not a directory. An Elixir build makes a directory of that name itself: rename the file, or leave it out with `.openseatignore`"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The error of `openseat-mix` that could not be started because it is not
+/// there: it comes with the Hub. `None` for every other program and error.
+pub(super) fn not_installed(program: &Path, e: &std::io::Error) -> Option<Error> {
+    (e.kind() == std::io::ErrorKind::NotFound
+        && program.file_name()? == "openseat-mix"
+        && !program.exists())
+    .then(|| {
+        Error::new(
+            ErrorCode::PlanToolUnavailable,
+            format!(
+                "the installation of the Hub is not complete: its program `{}` is not there. The operator installs the release again",
+                program.display()
+            ),
+        )
+    })
+}
+
 /// What the messages say of an Elixir build.
 const ELIXIR: Kind = Kind {
     name: "Elixir",
@@ -257,18 +291,65 @@ fn fetch_plan(repository: &str, lock: &MixLock) -> Result<Vec<u8>> {
     .map_err(|e| super::io_error("cannot write what is fetched", &std::io::Error::other(e)))
 }
 
-/// The name under which the packages `esbuild` and `tailwind` look for their
-/// program in `_build/`. `None` on a machine they have no program for.
-fn tool_file(tool: &PlacedTool, arch: &str) -> Option<String> {
+/// The names under which the package `esbuild` or `tailwind` looks for its
+/// program in `_build/`, the newest package's name first. None on a machine
+/// they have no program for. With `older`, also the name for `tailwind`
+/// before 0.5, which has no version in it.
+///
+/// `esbuild` is at `esbuild-linux-x64` since 0.6. In 0.4 and 0.5 the name was
+/// `esbuild-linux-64` (on arm64 it was as now), and before 0.4 `esbuild`.
+fn tool_files(tool: &PlacedTool, arch: &str, older: bool) -> Vec<String> {
     let cpu = match arch {
         "x86_64" => "x64",
         "aarch64" => "arm64",
-        _ => return None,
+        _ => return Vec::new(),
     };
-    Some(match tool.name {
-        ElixirToolName::Esbuild => format!("esbuild-linux-{cpu}"),
-        ElixirToolName::Tailwind => format!("tailwind-linux-{cpu}-{}", tool.version),
-    })
+    match tool.name {
+        ElixirToolName::Esbuild => {
+            let mut names = vec![format!("esbuild-linux-{cpu}")];
+            if cpu == "x64" {
+                names.push("esbuild-linux-64".to_owned());
+            }
+            names.push("esbuild".to_owned());
+            names
+        }
+        ElixirToolName::Tailwind => {
+            let mut names = vec![format!("tailwind-linux-{cpu}-{}", tool.version)];
+            if older {
+                names.push(format!("tailwind-linux-{cpu}"));
+            }
+            names
+        }
+    }
+}
+
+/// How much of `config/config.exs` is looked at.
+const CONFIG_READ: u64 = 1 << 20;
+
+/// The version of the `tailwind` that a package before 0.5 is given: the only
+/// one that is listed, or else the only one whose version `config/config.exs`
+/// has as a quoted text. That file is a source, so it is in the key.
+fn older_tailwind<'a>(tools: &'a [PlacedTool], project: &Path) -> Option<&'a str> {
+    use std::io::Read;
+    let listed: Vec<&str> = tools
+        .iter()
+        .filter(|tool| tool.name == ElixirToolName::Tailwind)
+        .map(|tool| tool.version.as_str())
+        .collect();
+    if let [only] = listed.as_slice() {
+        return Some(only);
+    }
+    let mut config = Vec::new();
+    std::fs::File::open(project.join("config/config.exs"))
+        .ok()?
+        .take(CONFIG_READ)
+        .read_to_end(&mut config)
+        .ok()?;
+    let config = String::from_utf8_lossy(&config);
+    let mut named = listed
+        .into_iter()
+        .filter(|version| config.contains(&format!("\"{version}\"")));
+    named.next().filter(|_| named.next().is_none())
 }
 
 /// Copies the asset tools into `_build/` of the project. Each must still be
@@ -277,10 +358,13 @@ fn place_tools(tools: &[PlacedTool], arch: &str, project: &Path) -> Result<()> {
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
     let build = project.join("_build");
+    let older = older_tailwind(tools, project);
     for tool in tools {
-        let Some(name) = tool_file(tool, arch) else {
+        let names = tool_files(tool, arch, older == Some(tool.version.as_str()));
+        let Some((name, others)) = names.split_first() else {
             continue;
         };
+        let placed = build.join(name);
         let failed = |e: std::io::Error| {
             unusable(format!(
                 "the asset tool {} {} cannot be copied: {e}. The operator corrects `[[elixir.tools]]`",
@@ -289,7 +373,7 @@ fn place_tools(tools: &[PlacedTool], arch: &str, project: &Path) -> Result<()> {
         };
         std::fs::create_dir_all(&build).map_err(failed)?;
         let mut from = std::fs::File::open(&tool.path).map_err(failed)?;
-        let mut to = std::fs::File::create_new(build.join(name)).map_err(failed)?;
+        let mut to = std::fs::File::create_new(&placed).map_err(failed)?;
         let mut hasher = Sha256::new();
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
@@ -308,6 +392,9 @@ fn place_tools(tools: &[PlacedTool], arch: &str, project: &Path) -> Result<()> {
         }
         to.set_permissions(std::fs::Permissions::from_mode(0o755))
             .map_err(failed)?;
+        for other in others {
+            std::fs::copy(&placed, build.join(other)).map_err(failed)?;
+        }
     }
     Ok(())
 }
@@ -569,25 +656,44 @@ fn word_after<'a>(text: &'a str, before: &str) -> Option<&'a str> {
     (!word.is_empty() && word.len() <= 200).then_some(word)
 }
 
-/// The C compiler, or `make`, that a line of a shell or of `make` says is
-/// not there.
-fn missing_compiler(tail: &str) -> Option<&'static str> {
-    const PROGRAMS: [&str; 6] = ["cc", "gcc", "g++", "c++", "clang", "make"];
+/// The program that a line of a shell, of `make` or of the package
+/// `elixir_make` says is not there. A compiler that does not find a file of
+/// the project is there itself, and is not named.
+fn missing_program(tail: &str) -> Option<&str> {
+    let is_shell = |word: &str| {
+        let name = word.rsplit('/').next().unwrap_or("");
+        matches!(name, "sh" | "bash" | "dash" | "ash" | "zsh")
+    };
+    let is_make = |word: &str| {
+        let name = word.split('[').next().unwrap_or("");
+        matches!(name, "make" | "gmake") && !word.contains(' ')
+    };
+    let is_program = |word: &str| {
+        !word.is_empty()
+            && word.len() <= 64
+            && !word.eq_ignore_ascii_case("makefile")
+            && word
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'_'))
+    };
     tail.lines().find_map(|line| {
-        let missing = ["not found", "No such file or directory", "enoent"]
-            .iter()
-            .any(|says| line.contains(says));
-        if !missing {
-            return None;
-        }
-        let is_sign = |c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '_' | '.' | '/'));
-        // `make: cc: No such file`: the last one is the one that is missing.
-        let words: Vec<&str> = line.split(is_sign).collect();
-        PROGRAMS
-            .into_iter()
-            .filter_map(|p| Some((words.iter().rposition(|w| *w == p)?, p)))
-            .max()
-            .map(|(_, program)| program)
+        let line = line.trim();
+        let named = if let Some(rest) = line.strip_suffix(": command not found") {
+            match rest.rsplit_once(": ") {
+                Some((before, name)) => is_shell(before.split(':').next()?).then_some(name),
+                None => Some(rest),
+            }
+        } else if let Some(rest) = line.strip_suffix(": not found") {
+            let (before, name) = rest.rsplit_once(": ")?;
+            is_shell(before.split(':').next()?).then_some(name)
+        } else if let Some(rest) = line.strip_suffix(": No such file or directory") {
+            let (before, name) = rest.split_once(": ")?;
+            is_make(before).then_some(name)
+        } else {
+            let (before, _) = line.split_once("\" not found in the path")?;
+            before.rsplit_once('"').map(|(_, name)| name)
+        };
+        named.filter(|name| is_program(name))
     })
 }
 
@@ -616,7 +722,7 @@ fn advice(step: Step, elixir: &ElixirSpec, tail: &str) -> Option<String> {
     if let Some(version) = word_after(tail, tailwind) {
         return Some(if lists(ElixirToolName::Tailwind).contains(&version) {
             format!(
-                "`tailwind` {version} is on the server, but the package `tailwind` of this project looks for it under an older name. Update the package to 0.5 or newer"
+                "`tailwind` {version} is on the server beside others, and the package `tailwind` of this project, which is older than 0.5, does not say which one it wants. Write the version in `config/config.exs` as `version: \"{version}\"`, or update the package to 0.5 or newer"
             )
         } else {
             format!(
@@ -632,10 +738,17 @@ fn advice(step: Step, elixir: &ElixirSpec, tail: &str) -> Option<String> {
             "the project wants `esbuild` {version}, and the server has none; a build downloads no program. The operator installs it and lists it in `[[elixir.tools]]`"
         ));
     }
-    if let Some(program) = missing_compiler(tail) {
-        return Some(format!(
-            "C code{of_package} could not be compiled: the server has no `{program}`. The operator installs a C compiler and `make`"
-        ));
+    if let Some(program) = missing_program(tail) {
+        let compiles = ["cc", "gcc", "g++", "c++", "clang", "clang++", "make"].contains(&program);
+        return Some(if compiles {
+            format!(
+                "C code{of_package} could not be compiled: the server has no `{program}`. The operator installs a C compiler and `make`"
+            )
+        } else {
+            format!(
+                "the server has no program `{program}`, which the build{of_package} started. The operator installs it"
+            )
+        });
     }
     if tail.contains("there are multiple releases") {
         return Some(
@@ -777,10 +890,11 @@ pub(super) async fn build(
         build_dir,
         log_path,
         sink,
+        lease,
     };
     let made = ["home", "tmp", "hex"].map(|name| dirs.dir(name));
     phases
-        .prepare(&[&dirs.project, &made[0], &made[1], &made[2]], lease)
+        .prepare(&[&dirs.project, &made[0], &made[1], &made[2]])
         .await?;
     let toolchain = &elixir.toolchain;
     phases.log(&format!(
@@ -797,7 +911,7 @@ pub(super) async fn build(
     let (project, asked) = (dirs.project.clone(), elixir.asked.clone());
     let plan = fetch_plan(&settings.hex_repository, &lock)?;
     let plan_file = dirs.fetch_plan();
-    let erlang = blocking(move || {
+    let erlang = long(lease, move || {
         std::fs::write(plan_file, plan)
             .map_err(|e| super::io_error("cannot write what is fetched", &e))?;
         place_tools(&tools, &arch, &project)?;
@@ -870,10 +984,10 @@ pub(super) async fn build(
         }
     }
 
-    let compiled = phases.compiled(runner, &ended).await?;
+    let compiled = phases.compiled(runner, &ended, None).await?;
     phases.say(&format!("compile  done in {}", compiled.took))?;
     let release = env_dir.to_path_buf();
-    let size = blocking(move || super::measure_tree(&release)).await?;
+    let size = long(lease, move || super::measure_tree(&release)).await?;
     phases.say(&format!("release  {} MiB, with Erlang", mib(size)))?;
     phases.finish(&builder.platform)
 }
@@ -1492,9 +1606,9 @@ mod tests {
             let mode = std::fs::metadata(&file).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o755);
         }
-        let of = |arch: &str| tool_file(&tools[1], arch);
-        assert_eq!(of("aarch64").as_deref(), Some("tailwind-linux-arm64-4.3.3"));
-        assert_eq!(of("riscv64"), None);
+        let of = |arch: &str| tool_files(&tools[1], arch, false);
+        assert_eq!(of("aarch64"), ["tailwind-linux-arm64-4.3.3"]);
+        assert!(of("riscv64").is_empty());
         // One that is another file than when it was planned.
         put(tmp.path(), "tools/tailwind", "another");
         let e = place_tools(&tools, "aarch64", &project).unwrap_err();
@@ -1528,7 +1642,7 @@ mod tests {
             (
                 Step::Assets,
                 "Couldn't fetch https://github.com/tailwindlabs/tailwindcss/releases/download/v4.3.3/tailwindcss-linux-x64: x",
-                "Update the package to 0.5 or newer",
+                "update the package to 0.5 or newer",
             ),
             (
                 Step::Assets,
@@ -1539,6 +1653,11 @@ mod tests {
                 Step::Deps,
                 "Downloading precompiled NIF to /x\nmake: cc: No such file or directory\ncould not compile dependency :bcrypt_elixir, \"mix compile\" failed.",
                 "C code of the package `bcrypt_elixir` could not be compiled: the server has no `cc`",
+            ),
+            (
+                Step::Deps,
+                "make: pkg-config: No such file or directory",
+                "the server has no program `pkg-config`",
             ),
             (
                 Step::Deps,
@@ -1604,6 +1723,145 @@ mod tests {
         let e = elixir_failure(Step::Fetch, Some(1), &elixir, forged, &refused);
         assert_eq!(e.code, ErrorCode::RestoreRepositoryDenied);
         assert!(e.message.contains("`files.example`"), "{e}");
+    }
+
+    /// A cancel, the deployment's time limit and a panic all drop the build.
+    /// Its scratch directory, which may hold 10 GiB, goes with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_build_that_is_cut_off_leaves_no_scratch_directory() {
+        use super::two_phase::tests::{Cut, leaves_no_scratch};
+        for at in [
+            Cut::Copy,
+            Cut::Fetch,
+            Cut::Between,
+            Cut::Compile,
+            Cut::Panic,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = bundle(tmp.path());
+            if at == Cut::Copy {
+                for n in 0..5000 {
+                    put(&root, &format!("lib/{n}/a.ex"), "x");
+                }
+            }
+            let b = builder(tmp.path(), settings(tmp.path()));
+            let spec = b.plan(&plan(), &root, space()).unwrap();
+            leaves_no_scratch(b, spec, at).await;
+        }
+    }
+
+    #[test]
+    fn a_file_in_the_place_of_a_directory_that_is_left_out_is_refused() {
+        for name in ["_build", "deps"] {
+            for link in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let root = bundle(tmp.path());
+                if link {
+                    std::os::unix::fs::symlink("lib", root.join(name)).unwrap();
+                } else {
+                    put(&root, name, "x");
+                }
+                let b = builder(tmp.path(), settings(tmp.path()));
+                let e = b.plan(&plan(), &root, space()).unwrap_err();
+                assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile, "{e}");
+                assert!(e.message.contains(&format!("`{name}`")), "{e}");
+                assert!(!e.message.contains("elixir.tools"), "{e}");
+            }
+        }
+    }
+
+    /// The packages `tailwind` before 0.5 and `esbuild` before 0.6 look for
+    /// their program under other names.
+    #[test]
+    fn an_older_package_finds_its_tool_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = |name, version: &str| {
+            let file = format!("tools/{name}-{version}");
+            put(tmp.path(), &file, &format!("{name} {version}"));
+            ElixirTool {
+                name,
+                version: version.into(),
+                path: tmp.path().join(file),
+            }
+        };
+        let (three, four) = (
+            tool(ElixirToolName::Tailwind, "3.4.17"),
+            tool(ElixirToolName::Tailwind, "4.3.3"),
+        );
+        let esbuild = tool(ElixirToolName::Esbuild, "0.25.4");
+        // The tools and `config/config.exs`, and what the old name holds.
+        let both = [three.clone(), four.clone()];
+        for (n, (listed, config, found)) in [
+            (&both[1..], None, Some("tailwind 4.3.3")),
+            (
+                &both[1..],
+                Some("version: \"9.9.9\""),
+                Some("tailwind 4.3.3"),
+            ),
+            (
+                &both[..],
+                Some("version: \"3.4.17\""),
+                Some("tailwind 3.4.17"),
+            ),
+            (&both[..], Some("\"3.4.17\" \"4.3.3\""), None),
+            (&both[..], Some("# 4.3.3 without quotes"), None),
+            (&both[..], None, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut listed = listed.to_vec();
+            listed.push(esbuild.clone());
+            let project = tmp.path().join(format!("project-{n}"));
+            put(&project, "mix.exs", "");
+            if let Some(config) = config {
+                put(&project, "config/config.exs", config);
+            }
+            let tools = elixir_toolchain::placed(&listed).unwrap();
+            place_tools(&tools, "x86_64", &project).unwrap();
+            let read = |name: &str| std::fs::read_to_string(project.join("_build").join(name)).ok();
+            assert_eq!(read("tailwind-linux-x64").as_deref(), found, "case {n}");
+            assert!(read("tailwind-linux-x64-4.3.3").is_some());
+            for name in ["esbuild-linux-x64", "esbuild-linux-64", "esbuild"] {
+                assert_eq!(read(name).as_deref(), Some("esbuild 0.25.4"), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_program_that_is_not_there_is_named() {
+        for (line, program) in [
+            ("make: cc: No such file or directory", Some("cc")),
+            ("make[1]: g++: No such file or directory", Some("g++")),
+            (
+                "make: pkg-config: No such file or directory",
+                Some("pkg-config"),
+            ),
+            ("sh: 1: gcc: not found", Some("gcc")),
+            (
+                "/bin/sh: 1: x86_64-linux-gnu-gcc: not found",
+                Some("x86_64-linux-gnu-gcc"),
+            ),
+            ("sh: line 1: cc: command not found", Some("cc")),
+            ("cc: command not found", Some("cc")),
+            (
+                "** (Mix) \"make\" not found in the path. If you have set",
+                Some("make"),
+            ),
+            ("gcc: error: c_src/x.c: No such file or directory", None),
+            (
+                "c_src/x.c:1:10: fatal error: erl_nif.h: No such file or directory",
+                None,
+            ),
+            ("make: *** No rule to make target `cc'.  Stop.", None),
+            ("make: Makefile: No such file or directory", None),
+            ("make: *** c_src: No such file or directory.  Stop.", None),
+            ("cat: cc: No such file or directory", None),
+            ("module cc: not found", None),
+            ("the function cc: not found", None),
+        ] {
+            assert_eq!(missing_program(line), program, "{line}");
+        }
     }
 
     #[test]

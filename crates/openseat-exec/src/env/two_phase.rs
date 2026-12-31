@@ -7,7 +7,7 @@
 //! each kind's own.
 
 use super::rust_cargo::{LeftOut, copy_source, walk_source};
-use super::{BuildJob, BuildOutcome, BuildRunner, BuildSettings, Peak};
+use super::{BuildJob, BuildOutcome, BuildRunner, BuildSettings, Lease, Peak};
 use crate::backend::{BoxFuture, EnvironmentSpec, LogSink};
 use crate::build_proxy::{BuildProxy, BuildProxyConfig, ProxyReport};
 use crate::logs;
@@ -46,6 +46,8 @@ pub(super) struct TwoPhase<'a> {
     pub build_dir: &'a Path,
     pub log_path: &'a Path,
     pub sink: &'a LogSink,
+    /// The key's lock, which this build holds.
+    pub lease: &'a Lease,
 }
 
 /// How the phases ended.
@@ -62,8 +64,8 @@ pub(super) struct Ended {
 
 /// What is known of a compile that succeeded.
 pub(super) struct Compiled {
-    /// What it wrote to the log.
-    pub text: String,
+    /// How many lines of its log began as asked.
+    pub lines: usize,
     /// `1 min 12 s; peak scratch 1.5 GiB`.
     pub took: String,
 }
@@ -80,7 +82,8 @@ impl TwoPhase<'_> {
 
     /// Removes what an earlier build left, and makes the directories `dirs`
     /// of the scratch. Refuses a disk that is nearly full.
-    pub(super) async fn prepare(&self, dirs: &[&Path], lease: &super::Lease) -> Result<()> {
+    pub(super) async fn prepare(&self, dirs: &[&Path]) -> Result<()> {
+        let lease = self.lease;
         let (unfinished, old) = (self.env_dir.to_path_buf(), self.build_dir.to_path_buf());
         super::off_runtime(Some(lease), move || super::remove_tree(&unfinished))
             .await
@@ -119,7 +122,7 @@ impl TwoPhase<'_> {
         planned: &str,
     ) -> Result<()> {
         let (from, into) = (bundle.to_path_buf(), into.to_path_buf());
-        let copied = blocking(move || {
+        let copied = long(self.lease, move || {
             let files = walk_source(&from, &left_out)?;
             copy_source(&from, &files, &into)
         })
@@ -262,22 +265,28 @@ impl TwoPhase<'_> {
     }
 
     /// What the log and the scratch say of a compile that has succeeded.
+    /// `counted` is the beginning of the lines of its log to count; without
+    /// it, the log is read only for a figure that a sandbox wrote there.
     pub(super) async fn compiled(
         &self,
         runner: &impl BuildRunner,
         ended: &Ended,
+        counted: Option<&'static str>,
     ) -> Result<Compiled> {
         let (path, mark) = (self.log_path.to_path_buf(), ended.mark);
-        let whole = blocking(move || std::fs::read_to_string(path).unwrap_or_default()).await?;
-        let text = whole
-            .get(usize::try_from(mark).unwrap_or(0)..)
-            .unwrap_or_default()
-            .to_owned();
+        let seen = if counted.is_some() || runner.sandboxed() {
+            long(self.lease, move || {
+                look_through(&path, mark, counted.unwrap_or("\n")).unwrap_or_default()
+            })
+            .await?
+        } else {
+            Seen::default()
+        };
         let secs = ended.since.elapsed().as_secs();
         // A sandboxed build's scratch is gone: its unit's helper removed it
         // with the hand-over.
         let scratch = if runner.sandboxed() {
-            match reported_peak(&text) {
+            match seen.peak {
                 Some(u64::MAX) => "; peak scratch unknown".to_owned(),
                 Some(bytes) => format!("; peak scratch {}", gib(bytes)),
                 None => String::new(),
@@ -298,7 +307,7 @@ impl TwoPhase<'_> {
             format!("; peak scratch {shown}")
         };
         Ok(Compiled {
-            text,
+            lines: seen.lines,
             took: format!("{} min {} s{scratch}", secs / 60, secs % 60),
         })
     }
@@ -403,13 +412,95 @@ pub(super) fn last_lines(tail: &str) -> String {
 }
 
 /// Runs a small blocking job of the build off the runtime, as a call of the
-/// Hub's file gate.
+/// Hub's file gate: it is given up after a few seconds, so what copies,
+/// walks a tree or reads a file of any size is [`long`].
 pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T> {
     openseat_types::shared::files::call(move || Ok(work()))
         .await
         .map_err(|e| super::io_error("a file call of the build failed", &e))
+}
+
+/// Runs long work of the build off the runtime: a tree copied or walked, a
+/// large file read. It has no limit of time, as a call of the gate has.
+///
+/// The work holds the key's lock until it ends, also when the build is
+/// dropped meanwhile: what it still writes is there before the scratch
+/// directory is removed, and none of it after.
+pub(super) async fn long<T: Send + 'static>(
+    lease: &Lease,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
+    let lease = lease.clone();
+    openseat_types::shared::files::long(move || {
+        let done = work();
+        drop(lease);
+        Ok(done)
+    })
+    .await
+    .map_err(|e| super::io_error("a file call of the build failed", &e))
+}
+
+/// How much of a line of a build's log is looked at, in bytes. The project
+/// writes the log: neither the file nor a line of it has a largest size.
+const LOOKED_AT: usize = 4096;
+
+/// Calls `see` with the beginning of each line of a log after `from` bytes,
+/// without the line's end. It holds no more than one such beginning.
+pub(super) fn for_each_line(
+    path: &Path,
+    from: u64,
+    mut see: impl FnMut(&str),
+) -> std::io::Result<()> {
+    use std::io::{BufRead, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(from))?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut line: Vec<u8> = Vec::with_capacity(LOOKED_AT);
+    let mut begun = false;
+    let mut end = |line: &mut Vec<u8>| {
+        see(String::from_utf8_lossy(line).trim_end_matches('\r'));
+        line.clear();
+    };
+    loop {
+        let piece = reader.fill_buf()?;
+        if piece.is_empty() {
+            if begun {
+                end(&mut line);
+            }
+            return Ok(());
+        }
+        let at = piece.iter().position(|b| *b == b'\n');
+        let part = &piece[..at.unwrap_or(piece.len())];
+        line.extend_from_slice(&part[..part.len().min(LOOKED_AT - line.len())]);
+        let used = part.len() + usize::from(at.is_some());
+        reader.consume(used);
+        begun = at.is_none();
+        if at.is_some() {
+            end(&mut line);
+        }
+    }
+}
+
+/// What a compile's log says.
+#[derive(Debug, Default)]
+struct Seen {
+    lines: usize,
+    peak: Option<u64>,
+}
+
+/// Counts the lines after `from` bytes that begin with `counted`, spaces
+/// aside, and finds the largest size of the scratch that was written there.
+fn look_through(path: &Path, from: u64, counted: &str) -> std::io::Result<Seen> {
+    let mut seen = Seen::default();
+    for_each_line(path, from, |line| {
+        if line.trim_start().starts_with(counted) {
+            seen.lines += 1;
+        }
+        seen.peak = reported_peak(line).or(seen.peak);
+    })?;
+    Ok(seen)
 }
 
 /// The largest size of the scratch, which the helper's watch writes into the
@@ -468,5 +559,192 @@ fn minutes(limit: Duration) -> String {
         format!("{} minutes", secs / 60)
     } else {
         format!("{secs} seconds")
+    }
+}
+
+/// A build that is cut off, for the tests of both kinds.
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::env::{BuildStep, EnvBuilder, LocalRunner};
+    use std::path::PathBuf;
+
+    /// Where a build is cut off.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::env) enum Cut {
+        Copy,
+        Fetch,
+        Between,
+        Compile,
+        /// Not a cancel: the runner itself panics.
+        Panic,
+    }
+
+    /// A runner that gets as far as `at` and no further.
+    struct Stops {
+        at: Cut,
+        reached: Arc<tokio::sync::Notify>,
+    }
+
+    impl Stops {
+        /// A command that writes into the scratch until it is killed.
+        async fn write_on(&self, job: &BuildJob) -> Result<BuildOutcome> {
+            let mut job = job.clone();
+            job.steps = vec![BuildStep {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "i=0; while :; do i=$((i+1)); mkdir -p d/$i; : > d/$i/f; done".into(),
+                ],
+            }];
+            let first = job.workdir.join("d/20/f");
+            tokio::select! {
+                ended = LocalRunner.run(&job) => ended,
+                () = async {
+                    while !first.exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    self.reached.notify_one();
+                    std::future::pending().await
+                } => unreachable!(),
+            }
+        }
+    }
+
+    impl BuildRunner for Stops {
+        async fn run(&self, _: &BuildJob) -> Result<BuildOutcome> {
+            panic!("a build in two phases calls the other method")
+        }
+
+        async fn run_two_phases(
+            &self,
+            fetch: Option<&BuildJob>,
+            compile: &BuildJob,
+            close: BoxFuture<'_, Result<()>>,
+        ) -> Result<BuildOutcome> {
+            if self.at == Cut::Fetch {
+                return self.write_on(fetch.expect("a fetch")).await;
+            }
+            close.await?;
+            match self.at {
+                Cut::Compile => self.write_on(compile).await,
+                Cut::Panic => panic!("the runner's own fault"),
+                _ => {
+                    self.reached.notify_one();
+                    std::future::pending().await
+                }
+            }
+        }
+    }
+
+    fn holds_something(dir: &Path) -> bool {
+        std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
+    }
+
+    /// Starts the build of `spec`, cuts it off at `at`, and checks that its
+    /// scratch directory goes and does not come back.
+    pub(in crate::env) async fn leaves_no_scratch(
+        builder: EnvBuilder,
+        spec: EnvironmentSpec,
+        at: Cut,
+    ) {
+        let scratch: PathBuf = builder.layout.build(spec.build_id);
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let runner = Stops {
+            at,
+            reached: Arc::clone(&reached),
+        };
+        let build =
+            tokio::spawn(async move { builder.prepare(spec, LogSink::discard(), &runner).await });
+        let limit = Duration::from_secs(20);
+        match at {
+            Cut::Panic => {}
+            Cut::Copy => {
+                let project = scratch.join("project");
+                let since = Instant::now();
+                while !holds_something(&project) {
+                    assert!(since.elapsed() < limit, "no copy was begun");
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            _ => tokio::time::timeout(limit, reached.notified())
+                .await
+                .expect("the build did not get there"),
+        }
+        if at != Cut::Panic {
+            assert!(scratch.exists());
+            build.abort();
+        }
+        let ended = build.await.unwrap_err();
+        assert_eq!(ended.is_panic(), at == Cut::Panic, "{at:?}: {ended}");
+        let since = Instant::now();
+        while scratch.exists() {
+            assert!(since.elapsed() < limit, "{at:?}: the scratch was left");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(!scratch.exists(), "{at:?}: the scratch came back");
+        }
+    }
+
+    /// A copy goes on after its build was dropped. Until it ends, nobody has
+    /// the key's lock, under which the scratch directory is removed.
+    #[tokio::test]
+    async fn work_of_a_dropped_build_keeps_the_keys_lock_to_its_end() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let (begun, has_begun) = std::sync::mpsc::channel();
+        let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+        {
+            let lease = Lease::take(&lock).await;
+            let mut work = std::pin::pin!(long(&lease, move || {
+                begun.send(()).unwrap();
+                let _ = may_go_on.recv();
+            }));
+            let waited = tokio::time::timeout(Duration::from_millis(50), work.as_mut()).await;
+            assert!(waited.is_err());
+            has_begun.recv_timeout(Duration::from_secs(20)).unwrap();
+        }
+        assert!(lock.try_lock().is_err(), "the work goes on");
+        go_on.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), lock.lock())
+            .await
+            .expect("the lock is let go at the end of the work");
+    }
+
+    /// A project's log may have any size and lines of any length.
+    #[test]
+    fn a_log_is_looked_through_in_pieces() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let mut log = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        let before = b"   Compiling not counted\nopenseat: peak scratch 9\n";
+        log.write_all(before).unwrap();
+        log.write_all(b"   Compiling a v1\r\nCompiling b v1\nCompilingc\n")
+            .unwrap();
+        // One line of 64 MiB, with the words in the middle of it, and bytes
+        // that are no text.
+        let piece = vec![b'x'; 1 << 20];
+        for n in 0..64 {
+            log.write_all(&piece).unwrap();
+            if n == 30 {
+                log.write_all(b"Compiling d \xff\xfe").unwrap();
+            }
+        }
+        log.write_all(b"\nopenseat: peak scratch 77 \nopenseat: peak scratch no\n")
+            .unwrap();
+        for _ in 0..300_000 {
+            log.write_all(b"  Compiling e v1\n").unwrap();
+        }
+        log.write_all(b"Compiling f, with no end").unwrap();
+        log.flush().unwrap();
+        let mark = before.len() as u64;
+        let mut longest = 0;
+        for_each_line(&path, mark, |line| longest = longest.max(line.len())).unwrap();
+        assert_eq!(longest, LOOKED_AT);
+        let seen = look_through(&path, mark, "Compiling ").unwrap();
+        assert_eq!(seen.lines, 300_003);
+        assert_eq!(seen.peak, Some(77));
     }
 }

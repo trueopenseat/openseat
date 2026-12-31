@@ -1250,6 +1250,9 @@ impl BuildRunner for LocalRunner {
                 .process_group(0)
                 .spawn()
                 .map_err(|e| {
+                    if elixir && let Some(error) = elixir_mix::not_installed(&step.program, &e) {
+                        return error;
+                    }
                     Error::new(
                         ErrorCode::RestorePackageBuildFailed,
                         format!(
@@ -2128,9 +2131,11 @@ impl EnvBuilder {
         // From here on, what lies at the key's place is not believed to be
         // finished until the Hub has finished it.
         let note = building_path(&env_dir, &spec.key);
+        let build_dir = self.layout.build(spec.build_id);
         let mut cut_off = CutOff {
             key: spec.key.clone(),
             env_dir: env_dir.clone(),
+            build_dir: build_dir.clone(),
             aside: aside.clone(),
             build: spec.build_id,
             discard: Some(discard(spec.build_id)),
@@ -2141,7 +2146,6 @@ impl EnvBuilder {
         write_note(&note, spec.build_id)
             .map_err(|e| io_error("cannot write the note of a build", &e))?;
 
-        let build_dir = self.layout.build(spec.build_id);
         let log_path = logs::build_log(&self.layout, spec.build_id);
         let result = self
             .build(&spec, &env_dir, &build_dir, &log_path, &log, runner, &lease)
@@ -2823,7 +2827,8 @@ pub(crate) fn log_tail(path: &Path, bytes: u64) -> String {
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let _ = file.seek(SeekFrom::Start(len.saturating_sub(bytes)));
     let mut data = Vec::new();
-    let _ = file.read_to_end(&mut data);
+    // The build may still be writing.
+    let _ = file.take(bytes).read_to_end(&mut data);
     String::from_utf8_lossy(&data).into_owned()
 }
 
@@ -3272,9 +3277,14 @@ async fn small<T: Send + 'static>(
 /// ([`crate::backend::EnvironmentHold::keep_failed`]): the Hub tries
 /// again at each use of the key and in its housekeeping, until the key is
 /// put right or removed (C129(1)).
+///
+/// The build's scratch directory goes too, whatever became of the rest: it
+/// is the build's own and may be large.
 struct CutOff {
     key: String,
     env_dir: PathBuf,
+    /// The scratch directory.
+    build_dir: PathBuf,
     aside: PathBuf,
     build: BuildId,
     /// The runner's discard of this build: it stops the build first.
@@ -3457,11 +3467,19 @@ impl Drop for CutOff {
             if let Err(e) = healed {
                 self.failed(&e);
             }
+            // Under the key's lock, which this build and what it still has
+            // in other threads hold until they have ended.
+            let (lock, scratch) = (Arc::clone(&self.lock), std::mem::take(&mut self.build_dir));
+            runtime.spawn(async move {
+                let lease = Lease::take(&lock).await;
+                remove_scratch(&scratch, &lease).await;
+            });
             return;
         }
         let mut cut_off = CutOff {
             key: std::mem::take(&mut self.key),
             env_dir: std::mem::take(&mut self.env_dir),
+            build_dir: std::mem::take(&mut self.build_dir),
             aside: std::mem::take(&mut self.aside),
             build: self.build,
             discard: self.discard.take(),
@@ -3496,7 +3514,31 @@ impl Drop for CutOff {
                     }
                 }
             }
+            // Last: the runner's discard has stopped the build.
+            remove_scratch(&cut_off.build_dir, &lease).await;
         });
+    }
+}
+
+/// Removes the scratch directory of a build that was dropped. Its processes
+/// were killed and nobody waited for them, so one may still end a write: it
+/// is tried again for a short time. What stays is removed when the Hub
+/// starts.
+async fn remove_scratch(scratch: &Path, lease: &Lease) {
+    let mut last = None;
+    for wait in [0, 50, 250, 1000, 3000] {
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        let doomed = scratch.to_path_buf();
+        match off_runtime(Some(lease), move || remove_tree(&doomed)).await {
+            Ok(()) => return,
+            Err(e) => last = Some(e),
+        }
+    }
+    if let Some(e) = last {
+        tracing::warn!(
+            "the scratch directory {} of a build that was cut off could not be removed: {e}",
+            scratch.display()
+        );
     }
 }
 
@@ -5361,6 +5403,7 @@ mod tests {
         let cut_off = CutOff {
             key: key.clone(),
             env_dir: env.clone(),
+            build_dir: dir.path().join("scratch"),
             aside: replaced_path(&env, &key),
             build: BuildId::new(),
             discard: Some(Box::pin(std::future::pending())),

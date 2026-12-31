@@ -850,7 +850,10 @@ environments yet, or that a Rust environment is not built in an image.
 
 Elixir content is refused with this code on a `podman` or `kubernetes`
 backend too, when the deployment is planned. On a `systemd` backend the code
-says that this release does not build Elixir environments there yet.
+says that this release does not build Elixir environments there yet. If the
+message says that the installation of the Hub is not complete, the program
+`openseat-mix` of the Hub's own package is missing: the operator installs the
+release again.
 
 "This release does not run an uploaded program here" means that the version
 brings a finished program instead of source, and one of these:
@@ -999,17 +1002,20 @@ or ask the operator to raise the key.
 The message of an Elixir build names the command that failed and has the last
 lines it wrote. Before them it says what to change, where that is known:
 *   **`tailwind` or `esbuild`**: the project wants a version that the server
-    does not have. The operator lists it in `[[elixir.tools]]`. A `tailwind`
-    that is listed is not found by the package `tailwind` before 0.5.
+    does not have. The operator lists it in `[[elixir.tools]]`. If the
+    server has several versions of `tailwind`, a project with the package
+    `tailwind` before 0.5 names one in `config/config.exs`.
 *   **`rustler_precompiled`**: a package that downloads compiled code during
     the compile is not supported. Use another package.
-*   **C code**: the server has no C compiler or no `make`. The operator
-    installs them.
+*   **C code**: the server has no C compiler or no `make`, or not another
+    program that the message names. The operator installs it.
 *   **Several releases**: name one with `[runtime] release` in
     `openseat.toml`. An umbrella project lists its release in the `mix.exs`
     at its root.
 *   **An application that is not there**: `mix.lock` does not have a
-    dependency of `mix.exs`. Run `mix deps.get` and commit `mix.lock`.
+    dependency of `mix.exs`. Run `mix deps.get` and commit `mix.lock`. The
+    build does not compare the two files: a version in `mix.lock` that
+    `mix.exs` no longer allows is used without a message.
 
 ### `restore.unsupported_source`
 

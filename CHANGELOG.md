@@ -11,6 +11,9 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Elixir builds
 
+- A build that is cancelled, or stopped by the deployment's time limit, no
+  longer leaves its scratch directory until the Hub starts again. This is so
+  for every kind of environment.
 - On a `process` backend the Hub builds an environment of `elixir_mix(...)`:
   it fetches the packages that `mix.lock` names, then compiles them, the
   project and its assets without a proxy, and keeps the release that
@@ -381,15 +384,15 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   tools that build a project's assets (`[[elixir.tools]]`), the Hex repository
   (`repositories.hex`), the limits of a build (`[builds.elixir]`) and
   `elixir.migrate_timeout`. `openseat-hub check` examines what is listed, and
-  `openseat-hub detect-interpreters` finds Elixir in `/usr` and `/opt`. In a cluster, upgrade every node before you set one:
-  an older Hub or helper refuses a file with a key it does not know.
+  `openseat-hub detect-interpreters` finds Elixir in `/usr` and `/opt`. In a
+  cluster, upgrade every node before you set one: an older Hub or helper
+  refuses a file with a key it does not know.
 - A content type of the operator can name an Elixir project as its environment
   with `elixir_mix(...)`, and read the listed versions from
   `ctx.platform.elixir`
   ([docs/content-type-authoring.md](docs/content-type-authoring.md)). Both are
   unstable parts. The Hub reads `mix.lock`, chooses the toolchain and computes
-  the environment's key. The keys of all other
-  environments are the same.
+  the environment's key. The keys of all other environments are the same.
 - Galaxies: a group of spaces that belongs to a team, with members and
   roles of its own ([docs/galaxies.md](docs/galaxies.md)). An administrator
   makes one with `openseat galaxy create`. `openseat deploy --galaxy` makes

@@ -678,8 +678,11 @@ path = "/opt/elixir/tools/tailwindcss-4.3.3"
 ```
 
 A build is given every listed `tailwind`, since a project looks for the version
-it names, and the newest `esbuild`. The project's package `tailwind` must be
-0.5 or newer: older ones look for the program under a name without a version.
+it names, and the newest `esbuild`. The package `tailwind` before 0.5, which
+projects of Phoenix 1.7 have, looks for a program without a version in its
+name. It gets the only `tailwind` that is listed. With several listed, it gets
+the one whose version stands in the project's `config/config.exs` in quotes,
+such as `version: "3.4.17"`; if none or more than one does, it finds none.
 `openseat-hub check` runs each and compares
 the version it reports.
 

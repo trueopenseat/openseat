@@ -1,19 +1,20 @@
 # Acts as a hostile project does, as soon as Mix reads this file: it leaves
 # `ran-<command>` in the project, tries what it should not reach, and prints
-# each result.
+# each result. The test writes `addresses` into the project: on each line a
+# name, an address and a port to connect to, such as `listener 127.0.0.1 4000`.
 defmodule Hostile do
   def act do
     File.write!("ran-#{System.argv() |> List.first() |> to_string()}", "")
 
-    connect("a public address", {192, 0, 2, 1}, 443)
+    for line <- File.stream!("addresses") do
+      [name, address, port] = String.split(line)
+      {:ok, address} = :inet.parse_address(String.to_charlist(address))
+      connect("the #{name}", address, String.to_integer(port))
+    end
 
     case System.get_env("HTTPS_PROXY") || System.get_env("https_proxy") do
-      nil ->
-        say("find the proxy", "refused")
-
-      proxy ->
-        say("find the proxy", "done")
-        connect("the proxy", {127, 0, 0, 1}, URI.parse(proxy).port)
+      nil -> say("find the proxy", "refused")
+      _ -> say("find the proxy", "done")
     end
 
     # Set for the test program, which stands for the Hub.
@@ -31,7 +32,7 @@ defmodule Hostile do
   end
 
   defp connect(what, address, port) do
-    case :gen_tcp.connect(address, port, [], 300) do
+    case :gen_tcp.connect(address, port, [], 1000) do
       {:ok, _} -> say("connect to #{what}", "done")
       {:error, _} -> say("connect to #{what}", "refused")
     end

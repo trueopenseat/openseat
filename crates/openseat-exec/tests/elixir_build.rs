@@ -566,6 +566,12 @@ impl BuildRunner for Looking<'_> {
         assert_eq!(LocalRunner.run(fetch).await?, BuildOutcome::Succeeded);
         let config = fetch.workdir.join("deps/icons/.git/config");
         replace(&config, &real, named);
+        // The hostile project is told where the proxy was.
+        let addresses = fetch.workdir.join("addresses");
+        if let Ok(text) = std::fs::read_to_string(&addresses) {
+            let proxy = format!("{text}proxy 127.0.0.1 {}\n", fetch.proxy_port);
+            std::fs::write(&addresses, proxy).unwrap();
+        }
         let mut seen = Seen {
             ran_in_fetch: names(&fetch.workdir, "ran-"),
             deps: names(&fetch.workdir.join("deps"), ""),
@@ -590,6 +596,7 @@ async fn no_project_code_runs_before_the_network_is_closed() {
     };
     let server = Server::new(&found);
     let bundle = server.bundle("elixir-hostile", &["greeting"]);
+    put(&bundle, "addresses", "");
     let runner = Looking::at(&server.repository);
     let (built, log) = server.build(&plan(None, None), &bundle, &runner).await;
     built.unwrap_or_else(|e| panic!("{e}\n{log}"));
@@ -631,15 +638,31 @@ async fn a_hostile_project_reaches_nothing() {
         server.settings.extra_env.insert(name.to_owned(), wrong);
     }
     let bundle = server.bundle("elixir-hostile", &["greeting"]);
-    let (_, log) = server.built(&plan(None, None), &bundle).await;
+    // Something that does answer, so that a refusal means something.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    put(
+        &bundle,
+        "addresses",
+        &format!("listener 127.0.0.1 {port}\n"),
+    );
+    let runner = Looking::at(&server.repository);
+    let (built, log) = server.build(&plan(None, None), &bundle, &runner).await;
+    built.unwrap_or_else(|e| panic!("{e}\n{log}"));
     let count = |line: &str| log.lines().filter(|l| *l == line).count();
-    for what in ["find the proxy", "read a variable of the Hub"] {
+    for what in [
+        "find the proxy",
+        "connect to the proxy",
+        "read a variable of the Hub",
+    ] {
         assert_eq!(count(&format!("hostile: {what}: refused")), 3, "{log}");
         assert_eq!(count(&format!("hostile: {what}: done")), 0, "{log}");
     }
+    // Without a sandbox the project does connect to what listens: the refusal
+    // above is the proxy's end, not the end of the network.
+    assert_eq!(count("hostile: connect to the listener: done"), 3, "{log}");
     // The other attempts were made, and nothing is said here of their end.
     for what in [
-        "connect to a public address",
         "read the Hub's secrets",
         "read the Hub's spaces",
         "write the home of Mix",
@@ -812,9 +835,13 @@ async fn an_elixir_build_passes_its_limits_and_is_stopped() {
     // Erlang starts a program in a session of its own; it must end as well.
     let marked = format!("{}.77", 600 + std::process::id());
     let waits = format!("System.cmd(\"sleep\", [\"{marked}\"])\n");
-    let slow = server.small("slow", "", &[("lib/small.ex", &waits)]);
+    // The marker says that the limit came while the project's code ran. The
+    // limit leaves a loaded machine time to get there.
+    let marker = server.tmp.path().join("waits");
+    let marks = format!("File.write!({:?}, \"\")\n", marker.to_str().unwrap());
+    let slow = server.small("slow", "", &[("lib/small.ex", &format!("{marks}{waits}"))]);
     server.settings.elixir_limits = ElixirLimits {
-        timeout: Duration::from_secs(12),
+        timeout: Duration::from_secs(30),
         ..ElixirLimits::default()
     };
     let writes = "File.write!(\"large\", :binary.copy(<<1>>, 64 * 1024 * 1024))\n";
@@ -836,7 +863,7 @@ async fn an_elixir_build_passes_its_limits_and_is_stopped() {
     let e = slow.unwrap_err();
     assert_eq!(e.code, ErrorCode::RestoreTimeout, "{e}");
     assert!(e.message.contains("builds.elixir.timeout"), "{e}");
-    assert!(slow_log.contains("$ elixir -S mix compile"), "{slow_log}");
+    assert!(marker.exists(), "the compile was not reached\n{slow_log}");
     let e = large.unwrap_err();
     assert_eq!(e.code, ErrorCode::RestoreDiskLimit, "{e}");
     assert!(e.message.contains("builds.elixir.disk"), "{e}");
@@ -849,4 +876,66 @@ async fn an_elixir_build_passes_its_limits_and_is_stopped() {
         assert!(since.elapsed() < Duration::from_secs(5), "one was left");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// The deployment was cancelled while the project compiled: neither its
+/// processes nor its scratch directory stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_build_leaves_nothing() {
+    let Some(found) = elixir_toolchain("a_cancelled_build_leaves_nothing") else {
+        return;
+    };
+    let server = Server::new(&found);
+    let marker = server.tmp.path().join("waits");
+    let marked = format!("{}.78", 600 + std::process::id());
+    let code = format!(
+        "File.write!({:?}, \"\")\nSystem.cmd(\"sleep\", [\"{marked}\"])\n",
+        marker.to_str().unwrap()
+    );
+    let bundle = server.small("cancelled", "", &[("lib/small.ex", &code)]);
+    let builder = server.builder();
+    let spec = builder
+        .plan(&plan(None, None), &bundle, SpaceId::new())
+        .unwrap();
+    let build = tokio::spawn(async move {
+        builder
+            .prepare(spec, LogSink::discard(), &LocalRunner)
+            .await
+            .map(|_| ())
+    });
+    let since = Instant::now();
+    while !marker.exists() || processes_with(&marked) == 0 {
+        assert!(!build.is_finished() && since.elapsed() < Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let builds = server.tmp.path().join("data/builds");
+    assert_eq!(names(&builds, "").len(), 1);
+    build.abort();
+    assert!(build.await.unwrap_err().is_cancelled());
+    let since = Instant::now();
+    while processes_with(&marked) > 0 || !names(&builds, "").is_empty() {
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "left: {:?}",
+            names(&builds, "")
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hub_without_its_own_program_says_so() {
+    let Some(found) = elixir_toolchain("a_hub_without_its_own_program_says_so") else {
+        return;
+    };
+    let mut server = Server::new(&found);
+    server.settings.mix_program = server.tmp.path().join("openseat-mix");
+    let bundle = server.bundle("elixir-hostile", &["greeting"]);
+    let e = server.failed(&plan(None, None), &bundle).await;
+    assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{e}");
+    assert!(
+        e.message
+            .contains("installation of the Hub is not complete"),
+        "{e}"
+    );
 }
