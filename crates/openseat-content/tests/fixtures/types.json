@@ -2,6 +2,56 @@
   {
     "api_version": 1,
     "definition_version": "1.0.0",
+    "file": "elixir.star",
+    "kind": "service",
+    "load_error": null,
+    "name": "elixir",
+    "origin": "builtin",
+    "settings": [
+      {
+        "allow_empty": true,
+        "default": "assets.deploy",
+        "doc": "the Mix task that builds the assets, used when mix.exs names it; empty for none",
+        "name": "assets",
+        "type": "string"
+      },
+      {
+        "default": null,
+        "doc": "the Elixir version; wins over .tool-versions",
+        "name": "elixir",
+        "type": "version"
+      },
+      {
+        "default": null,
+        "doc": "a path the instance answers 200 to, checked while it runs",
+        "name": "health",
+        "type": "string"
+      },
+      {
+        "default": null,
+        "doc": "the function that changes the database, such as Hello.Release.migrate; not supported yet",
+        "name": "migrate",
+        "type": "string"
+      },
+      {
+        "default": null,
+        "doc": "the release to build, when mix.exs defines more than one",
+        "name": "release",
+        "type": "string"
+      }
+    ],
+    "slot_unit": "session",
+    "unstable": [
+      "ctx.settings_given",
+      "elixir_mix(...)",
+      "health = http_get(...)",
+      "setting(allow_empty = ...)"
+    ],
+    "verified": true
+  },
+  {
+    "api_version": 1,
+    "definition_version": "1.0.0",
     "file": "fastapi.star",
     "kind": "service",
     "load_error": null,

@@ -1793,3 +1793,55 @@ fn ctx_settings_given_names_what_the_project_sets_and_is_an_unstable_part() {
         ["ctx.settings_given"]
     );
 }
+
+#[test]
+fn a_setting_that_may_be_empty_says_so_and_is_an_unstable_part() {
+    let typed = |argument: &str| {
+        let text = HEAD.replace(
+            "setting(type = \"string\", default = \"main:app\")",
+            &format!("setting({argument})"),
+        );
+        assert_ne!(text, HEAD);
+        let body = GOOD_PLAN.replace(
+            "listen = unix_socket()",
+            "listen = unix_socket(), env = {\"value\": repr(ctx.settings[\"entrypoint\"])}",
+        );
+        try_registry(
+            &[&format!(
+                "{text}def detect(bundle):\n    return None\n\ndef plan(ctx):\n    return {body}\n"
+            )],
+            Limits::default(),
+        )
+    };
+    let value = |registry: &Registry, settings: &[(&str, &str)]| {
+        plan(registry, "probe", &small_bundle(), settings).map(|p| p.launch.env["value"].clone())
+    };
+    let may = typed("type = \"string\", default = \"x\", allow_empty = True").unwrap();
+    assert_eq!(value(&may, &[("entrypoint", "")]).unwrap(), "\"\"");
+    assert_eq!(value(&may, &[]).unwrap(), "\"x\"");
+    // Its other rules stay.
+    let e = value(&may, &[("entrypoint", "a\nb")]).unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
+    let info = may.get("probe").unwrap();
+    assert_eq!(info.unstable, ["setting(allow_empty = ...)"]);
+    assert!(info.settings[0].allow_empty);
+    typed("type = \"string\", default = \"\", allow_empty = True").unwrap();
+
+    // Without it a setting is refused as before, and nothing is noted.
+    let plain = typed("type = \"string\", default = \"x\"").unwrap();
+    let e = value(&plain, &[("entrypoint", "")]).unwrap_err();
+    assert!(e.message.contains("must not be empty"), "{}", e.message);
+    assert!(plain.get("probe").unwrap().unstable.is_empty());
+    let off = typed("type = \"string\", default = \"x\", allow_empty = False").unwrap();
+    value(&off, &[("entrypoint", "")]).unwrap_err();
+    // Only a text can be empty.
+    for bad in [
+        "type = \"version\", allow_empty = True",
+        "type = \"path\", allow_empty = True",
+        "type = \"string\", allow_empty = \"yes\"",
+        "type = \"string\", default = \"\"",
+    ] {
+        let e = typed(bad).expect_err(bad);
+        assert_eq!(e.code, ErrorCode::PlanScriptError, "{bad}");
+    }
+}

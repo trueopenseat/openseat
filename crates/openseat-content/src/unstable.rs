@@ -14,6 +14,7 @@ const ARGUMENTS: &[(&str, &str)] = &[
     ("health", "health = http_get(...)"),
     ("warmup", "warmup = http_get(...)"),
     ("base_path_header", "routing(base_path_header = ...)"),
+    ("allow_empty", "setting(allow_empty = ...)"),
 ];
 
 /// The functions that are unstable parts.

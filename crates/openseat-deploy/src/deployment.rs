@@ -233,6 +233,7 @@ pub(crate) async fn step<T>(
 fn build_time_key(environment: Option<&EnvironmentPlan>) -> &'static str {
     match environment {
         Some(EnvironmentPlan::RustCargo { .. }) => "builds.rust.timeout",
+        Some(EnvironmentPlan::ElixirMix { .. }) => "builds.elixir.timeout",
         Some(
             EnvironmentPlan::PythonUv { .. }
             | EnvironmentPlan::RRenv { .. }

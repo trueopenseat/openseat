@@ -140,6 +140,20 @@ pub struct SettingInfo {
     /// then unset, and the definition decides.
     pub default: Option<String>,
     pub doc: Option<String>,
+    /// Whether `[runtime]` may set the text to nothing, which a `string`
+    /// otherwise refuses. Unstable part of the interface.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_empty: bool,
+}
+
+impl SettingInfo {
+    /// Why `value` is not a value of this setting, or `None` if it is one.
+    fn refuses(&self, value: &str) -> Option<&'static str> {
+        if self.allow_empty && value.is_empty() {
+            return None;
+        }
+        self.kind.refuses(value)
+    }
 }
 
 /// What `content_type(...)` declared.
@@ -330,17 +344,24 @@ impl Declaration {
             }
             _ => optional_text(object, "setting", "default")?.map(str::to_owned),
         };
-        let default = written.as_deref();
-        if let Some(reason) = default.and_then(|d| kind.refuses(d)) {
-            return Err(format!("the default of the setting `{name}` {reason}"));
+        let allow_empty = object.get("allow_empty") == Some(&Json::Bool(true));
+        if allow_empty && kind != SettingType::String {
+            return Err(format!(
+                "the setting `{name}` cannot have `allow_empty`: only a `string` may be empty"
+            ));
         }
         let doc = optional_text(object, "setting", "doc")?;
-        Ok(SettingInfo {
+        let setting = SettingInfo {
             name: name.to_owned(),
             kind,
-            default: default.map(str::to_owned),
+            default: written,
             doc: doc.map(str::to_owned),
-        })
+            allow_empty,
+        };
+        if let Some(reason) = setting.default.as_deref().and_then(|d| setting.refuses(d)) {
+            return Err(format!("the default of the setting `{name}` {reason}"));
+        }
+        Ok(setting)
     }
 
     /// The type settings of a project: `[runtime]` checked against what the
@@ -370,7 +391,7 @@ impl Declaration {
         for setting in &self.settings {
             let value = match runtime.get(&setting.name) {
                 Some(value) => {
-                    if let Some(reason) = setting.kind.refuses(value) {
+                    if let Some(reason) = setting.refuses(value) {
                         return Err(invalid(format!(
                             "`[runtime] {} = \"{}\"` {reason}",
                             setting.name,
