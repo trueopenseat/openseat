@@ -707,7 +707,7 @@ pub(super) mod tests {
         }
         assert!(lock.try_lock().is_err(), "the work goes on");
         go_on.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(20), lock.lock())
+        let _held = tokio::time::timeout(Duration::from_secs(20), lock.lock())
             .await
             .expect("the lock is let go at the end of the work");
     }
