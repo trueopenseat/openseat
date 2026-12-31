@@ -429,7 +429,10 @@ fn a_plug_application_is_deployed_and_served() {
 
     // The first deployment builds, and the application answers.
     let first = world.cli(&project, &["deploy"], None);
-    for expected in ["compile  network closed", "release  "] {
+    for expected in [
+        "compile  this backend does not close the network",
+        "release  ",
+    ] {
         assert!(first.all().contains(expected), "{}", first.all());
     }
     assert_eq!(world.get("/"), "hello");
@@ -497,7 +500,9 @@ fn a_plug_application_is_deployed_and_served() {
     std::fs::write(&hello, code).unwrap();
     let third = world.cli(&project, &["deploy"], None);
     assert!(
-        third.all().contains("compile  network closed"),
+        third
+            .all()
+            .contains("compile  this backend does not close the network"),
         "{}",
         third.all()
     );

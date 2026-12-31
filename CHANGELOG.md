@@ -34,6 +34,13 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   files. A deployment whose Elixir instance is not ready in time shows the
   lines in its message. See
   [docs/content-types.md](./docs/content-types.md#elixir).
+- For a project with SQLite that reads `DATABASE_PATH`, as Phoenix generates it,
+  `openseat init` also prints the lines that put the database's file into the
+  space's data directory. With `--json` they are in `database_lines`.
+- The log of a Rust or Elixir build says `compile  network closed` on a
+  `systemd` backend only. On a `process` backend, which does not close the
+  network to the compile, it says so: `compile  this backend does not close the
+  network`.
 - `openseat deploy` leaves `deps/`, `_build/` and `.elixir_ls/` at the top, and
   `erl_crash.dump` in any directory, out of the bundle of a space of the type
   `elixir`. For other types they are sent as before.

@@ -466,6 +466,33 @@ your machine needs, such as `node_modules/`, in `.gitignore` or
 `assets = ""` and brings finished ones adds `!/priv/static/assets/` and
 `!/priv/static/cache_manifest.json` to `.openseatignore`.
 
+**A database in a file.** What `mix phx.new --database sqlite3` generates
+stops at start when `DATABASE_PATH` is not set. Give it a file in the space's
+data directory, which every version of the space keeps, in
+`config/runtime.exs`:
+
+```elixir
+database_path =
+  System.get_env("DATABASE_PATH") ||
+    Path.join(System.fetch_env!("OPENSEAT_DATA_DIR"), "app.db")
+```
+
+`openseat init` prints these lines for such a project.
+
+The project changes its tables by itself: its `application.ex` runs the
+migrations whenever a release starts. At its very first start the log may hold
+one `[error]` line of `Exqlite.Connection` that ends with `database is locked`:
+the application's own connections met on the new file, and the one that failed
+connects again.
+
+**HTTPS.** What Phoenix generates in `config/prod.exs` (`force_ssl`) sends a
+visitor of plain HTTP to `https`. The Hub tells the application how the visitor
+came. Behind a proxy that ends TLS, the proxy must send
+`X-Forwarded-Proto: https` and be listed in the Hub's
+[`server.trusted_proxies`](./configuration.md#server); else the browser is sent
+from `https` to `https` without end. On a Hub that serves plain HTTP only, take
+`force_ssl` out.
+
 **Variables.** Besides the [common ones](./project-file.md#launch), an
 instance gets:
 

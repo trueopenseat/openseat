@@ -1,5 +1,6 @@
 //! What `openseat init` tells the publisher of an Elixir project: how the
-//! application listens on the socket the Hub names (EL-12). The project's
+//! application listens on the socket the Hub names (EL-12), and where the file
+//! of its database goes. The project's
 //! files are read as text and never changed; `mix.exs` and the others are
 //! programs, and nothing here runs or evaluates them.
 
@@ -17,6 +18,13 @@ const MAX_FILE: u64 = 1024 * 1024;
 /// The names in [`ELIXIR_SOCKET_LINES`].
 const EXAMPLE_APP: &str = ":hello";
 const EXAMPLE_ENDPOINT: &str = "HelloWeb.Endpoint";
+
+/// In place of the lines with which a project that Phoenix generated for SQLite
+/// stops when `DATABASE_PATH` is not set.
+const DATABASE_LINES: &str = "  database_path =
+    System.get_env(\"DATABASE_PATH\") ||
+      Path.join(System.fetch_env!(\"OPENSEAT_DATA_DIR\"), \"app.db\")
+";
 
 /// The longest name taken from a project.
 const MAX_NAME: usize = 100;
@@ -56,17 +64,21 @@ impl Settings {
             Settings::Missing
         }
     }
+
+    fn text(&self, dir: &Path, tree: &Tree) -> Option<String> {
+        match self {
+            Settings::Sent(name) => code(tree, name),
+            Settings::LeftOut => text_of(&dir.join(RUNTIME)),
+            Settings::Missing => None,
+        }
+    }
 }
 
 /// What to tell a project of the type `elixir`. `None` when its settings read
 /// `OPENSEAT_SOCKET` already.
 pub fn advice(dir: &Path, tree: &Tree) -> Option<Advice> {
     let settings = Settings::of(dir, tree);
-    let text = match &settings {
-        Settings::Sent(name) => code(tree, name),
-        Settings::LeftOut => text_of(&dir.join(RUNTIME)),
-        Settings::Missing => None,
-    };
+    let text = settings.text(dir, tree);
     let names_socket = |text: &str| text.contains("\"OPENSEAT_SOCKET\"");
     if matches!(settings, Settings::Sent(_)) && text.as_deref().is_some_and(names_socket) {
         return None;
@@ -89,6 +101,33 @@ pub fn advice(dir: &Path, tree: &Tree) -> Option<Advice> {
         );
     }
     Some(advice)
+}
+
+/// What to tell a project with SQLite whose settings read `DATABASE_PATH`,
+/// which the Hub does not set. `None` when they name `OPENSEAT_DATA_DIR`.
+pub fn database_advice(dir: &Path, tree: &Tree) -> Option<Advice> {
+    let settings = Settings::of(dir, tree);
+    let text = settings.text(dir, tree)?;
+    let lock = code(tree, MIX_LOCKFILE)?;
+    if !has_entry(&lock, "ecto_sqlite3")
+        || !text.contains("\"DATABASE_PATH\"")
+        || text.contains("OPENSEAT_DATA_DIR")
+    {
+        return None;
+    }
+    let file = match settings {
+        Settings::Sent(name) => name,
+        Settings::LeftOut | Settings::Missing => RUNTIME,
+    };
+    Some(Advice {
+        before: format!(
+            "The file of the database belongs in the space's data directory, which every version of the \
+             space keeps. In {file}, write these lines in place of those that read `DATABASE_PATH` and \
+             stop without it:"
+        ),
+        lines: DATABASE_LINES.to_owned(),
+        after: String::new(),
+    })
 }
 
 fn for_phoenix(tree: &Tree, settings: &Settings, text: Option<&str>) -> Advice {

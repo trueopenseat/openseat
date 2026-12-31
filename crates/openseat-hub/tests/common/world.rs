@@ -123,12 +123,16 @@ pub fn add_user(w: &World, name: &str, role: &str, password: &str) {
 }
 
 pub fn start(extra: &str) -> World {
+    start_with(|config| config + extra)
+}
+
+/// As [`start`], with the whole configuration changed by `edit`.
+pub fn start_with(edit: impl FnOnce(String) -> String) -> World {
     let mut hub = Hub::new();
     let si = StandIn::start(hub.dir.path());
     let mut config = std::fs::read_to_string(hub.config_path()).unwrap();
     config.push_str(&si.hub_config());
-    config.push_str(extra);
-    std::fs::write(hub.config_path(), config).unwrap();
+    std::fs::write(hub.config_path(), edit(config)).unwrap();
     let otp = hub.operator(&["init-admin"]).ok().stdout.trim().to_owned();
     hub.start();
     hub.login("admin", "admin", &otp, Some(ADMIN_PASSWORD), true)

@@ -127,7 +127,23 @@
 #                        scripts/install-elixir.sh prints them; each where a
 #                        unit can see it, as for Rust. Listed as
 #                        `interpreters.elixir` of both test configurations.
+#                        The tests of a Phoenix project (e2e_systemd_elixir)
+#                        reach repo.hex.pm and github.com, which are then put
+#                        on `repositories.allowed_hosts`. They need a C
+#                        compiler, and Node with Playwright and its Chromium
+#                        (NODE_PATH, PLAYWRIGHT_BROWSERS_PATH) where the user
+#                        ostest-hub can read them; OPENSEAT_SKIP_BROWSER_TESTS=1
+#                        skips those in a browser. Their Hub runs
+#                        /usr/lib/openseat/openseat-mix: an installed one is
+#                        used, and the tests fail if it is another one than
+#                        the built; else the script puts the built one there and
+#                        removes it at the end.
+#   OPENSEAT_TEST_ESBUILD, OPENSEAT_TEST_TAILWIND   the programs that build the
+#                        assets of that project, as scripts/install-elixir.sh
+#                        prints them. Listed as `elixir.tools`.
 #   OPENSEAT_SKIP_ELIXIR_TESTS=1 skip the tests of Elixir builds, and say so.
+#   OPENSEAT_SKIP_PHOENIX_TESTS=1 skip those of the Phoenix project alone, which
+#                        need the internet, and say so.
 #   OPENSEAT_LEAVE_OUT_TESTS     the whole names of tests to leave out, with
 #                        spaces between them. Each is printed as LEFT OUT.
 #   OPENSEAT_TEST_QUARTO         the path of the `quarto` program (1.11.9).
@@ -156,7 +172,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --on-host) mode=host ;;
     --inner) inner=$2; shift ;;
-    -h|--help) sed -n '2,142p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,157p' "$0"; exit 0 ;;
     *) if [ -z "$filter" ]; then filter=$1; else test_filter=$1; fi ;;
   esac
   shift
@@ -424,6 +440,23 @@ if [ -n "$inner" ]; then
     elixir_config=$(printf '[[interpreters.elixir]]\nversion = "%s"\npath = "%s"\nerlang = "%s"\nmix_home = "%s"\n' \
       "$elixir_version" "$elixir_path" "$erlang_path" "$mix_home")
     say "Elixir $elixir_version at $elixir_path"
+    r_hosts="$r_hosts, \"repo.hex.pm\", \"github.com\""
+    # Each is named `tool-1.2.3`. It is not asked: `tailwindcss --version` is a
+    # build that does not end.
+    for tool in esbuild tailwind; do
+      variable=OPENSEAT_TEST_${tool^^}
+      program=${!variable:-}
+      if [ -z "$program" ]; then
+        say "NOTE: $variable is not set: the tests of a Phoenix project fail, or are skipped with OPENSEAT_SKIP_PHOENIX_TESTS=1"
+        continue
+      fi
+      program=$(readlink -f "$program")
+      [ -x "$program" ] || die "$variable names $program, which cannot be run"
+      case "$program" in /usr/*|/opt/*/*) ;; *) die "$program is not under /usr or in a directory of its own under /opt, where a unit can see it";; esac
+      [[ "$program" =~ -([0-9]+\.[0-9]+\.[0-9]+)$ ]] || die "the name of $program does not end with its version"
+      elixir_config+=$(printf '\n\n[[elixir.tools]]\nname = "%s"\nversion = "%s"\npath = "%s"' "$tool" "${BASH_REMATCH[1]}" "$program")
+      say "$tool ${BASH_REMATCH[1]} at $program"
+    done
   else
     say "NOTE: OPENSEAT_TEST_ELIXIR is not set: the tests of Elixir builds fail, or are skipped with OPENSEAT_SKIP_ELIXIR_TESTS=1"
   fi
@@ -471,7 +504,14 @@ if [ -n "$inner" ]; then
   shadow_mode=$(stat -c %a /etc/shadow)
   # Both are put back on any exit, also when a step below fails.
   # The directory of the member's lock is removed with them.
-  trap 'chmod "$shadow_mode" /etc/shadow; stop_all; rm -rf /run/openseat-test-lock /run/openseat-test-pam' EXIT
+  # So is `openseat-mix` in the package's place, when the script put it there.
+  placed_mix=
+  remove_mix() {
+    [ -n "$placed_mix" ] || return 0
+    rm -f "$placed_mix"
+    rmdir "$(dirname "$placed_mix")" 2>/dev/null || true
+  }
+  trap 'chmod "$shadow_mode" /etc/shadow; stop_all; rm -rf /run/openseat-test-lock /run/openseat-test-pam; remove_mix' EXIT
 
   # Stops and resets only the units of the namespaces `t` and `hostile`
   # (`openseat-ns-*`), never the default prefix's. The helpers stop before
@@ -613,6 +653,21 @@ TOML
   # The program of the fetch of an Elixir build: a unit runs the one beside
   # the helper.
   install -o root -g root -m 0755 "$target/debug/openseat-mix" "$state/bin/openseat-mix"
+  # The Hub of e2e_systemd_elixir is the program itself, which looks for it
+  # where the package installs it. An installation's own is not touched.
+  installed_mix=/usr/lib/openseat/openseat-mix
+  if [ -e "$installed_mix" ]; then
+    if cmp -s "$target/debug/openseat-mix" "$installed_mix"; then
+      say "NOTE: $installed_mix is there already, the same as the built one"
+    else
+      say "WARNING: $installed_mix is NOT the openseat-mix that was built from this checkout."
+      say "WARNING: it is an installation's and is left as it is. The tests of a Phoenix project"
+      say "WARNING: (e2e_systemd_elixir) FAIL with it: run them on a host without that package."
+    fi
+  elif [ -n "$elixir_config" ]; then
+    placed_mix=$installed_mix
+    install -D -o root -g root -m 0755 "$target/debug/openseat-mix" "$installed_mix"
+  fi
   # What an operator behind a TLS-inspecting network sets on the helper's unit.
   pass=()
   for name in SSL_CERT_FILE UV_NATIVE_TLS UV_SYSTEM_CERTS; do
@@ -703,12 +758,12 @@ TOML
     name=$(basename "$binary")
     if [ -n "$filter" ] && [[ "$name" != *"$filter"* ]] && [ "$filter" != "$suite" ]; then continue; fi
     ran=$((ran + 1))
-    # The neutral suite runs on the systemd backend, and so does e2e_pam:
-    # with the helper's socket present a Hub on the testing backend
-    # refuses to start. The other host tests name theirs.
+    # The neutral suite runs on the systemd backend, and so do e2e_pam and
+    # e2e_systemd_elixir: with the helper's socket present a Hub on the
+    # testing backend refuses to start. The other host tests name theirs.
     backend=
     if [ "$suite" = neutral ]; then backend=systemd; fi
-    case "$name" in e2e_pam-*) backend=systemd ;; esac
+    case "$name" in e2e_pam-*|e2e_systemd_elixir-*) backend=systemd ;; esac
     say "running $name as $who${backend:+ on the backend $backend}"
     since=$(date '+%Y-%m-%d %H:%M:%S')
     if [ "$who" = root ]; then
@@ -781,14 +836,14 @@ for line in sys.stdin:
 programs root host -p openseat-helper --test host_systemd \
   && programs root host -p openseat-pam --test host_pam \
   && programs openseat host -p openseat-exec --test systemd_conformance --test g3_isolation --test host_rust --test host_elixir \
-  && programs openseat host -p openseat-hub --test e2e_systemd --test e2e_systemd_rust \
+  && programs openseat host -p openseat-hub --test e2e_systemd --test e2e_systemd_rust --test e2e_systemd_elixir \
   && programs openseat host -p openseat-hub --test e2e_pam \
   && programs openseat neutral -p openseat-hub --test e2e_fastapi --test e2e_sessions \
        --test e2e_per_user --test e2e_jobs --test e2e_hub_socket --test e2e_unstable_parts \
        --test e2e_variants --test e2e_scheduler --test e2e_rebuild \
        --test e2e_volumes \
   || { cat "$state/build.err" >&2; die "a test program did not build"; }
-[ "$(wc -l < "$list")" = 19 ] || die "expected nineteen test programs, built: $(cat "$list")"
+[ "$(wc -l < "$list")" = 20 ] || die "expected twenty test programs, built: $(cat "$list")"
 
 if [ "$mode" = host ]; then
   [ -d /run/systemd/system ] || die "--on-host needs systemd as this machine's service manager"

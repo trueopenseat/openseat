@@ -982,6 +982,79 @@ fn init_says_nothing_where_the_lines_are_there() {
     assert!(ran.stdout.contains(SHOP_LINES), "{}", ran.stdout);
 }
 
+/// The settings of `mix phx.new shop --database sqlite3`, the part about the
+/// database.
+const SHOP_SQLITE: &str = r#"
+if config_env() == :prod do
+  database_path =
+    System.get_env("DATABASE_PATH") ||
+      raise """
+      environment variable DATABASE_PATH is missing.
+      For example: /etc/shop/shop.db
+      """
+
+  config :shop, Shop.Repo, database: database_path
+end
+"#;
+
+const DATABASE_LINES: &str = r#"
+  database_path =
+    System.get_env("DATABASE_PATH") ||
+      Path.join(System.fetch_env!("OPENSEAT_DATA_DIR"), "app.db")
+"#;
+
+/// A generated project with SQLite stops at start when nobody names the file.
+#[test]
+fn init_says_where_the_file_of_a_database_goes() {
+    let home = Home::new();
+    let config = ("config/config.exs", SHOP_CONFIG);
+    let settings = format!("{SHOP_RUNTIME}{SHOP_SQLITE}{SHOP_LINES}");
+    let files = [config, ("config/runtime.exs", settings.as_str())];
+    let dir = mix_project(&home, "shop", &["ecto_sqlite3", "phoenix"], &files);
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    // The lines for the socket are there already: these are said alone.
+    assert!(out.contains(DATABASE_LINES), "{out}");
+    assert!(out.contains("In config/runtime.exs"), "{out}");
+    assert!(out.contains("every version of the space keeps"), "{out}");
+    assert!(!out.contains("OPENSEAT_SOCKET"), "{out}");
+    let ran = init_elixir(&home, &dir, &["--json"]);
+    let value: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(value["database_lines"], &DATABASE_LINES[1..]);
+    let note = value["database_note"].as_str().unwrap();
+    assert!(note.contains("config/runtime.exs"), "{note}");
+    assert!(value.get("socket_lines").is_none(), "{value}");
+
+    // The older name of the file, and both kinds of lines.
+    let older = format!("{SHOP_RUNTIME}{SHOP_SQLITE}");
+    fs::remove_file(dir.join("config/runtime.exs")).unwrap();
+    fs::write(dir.join("config/releases.exs"), &older).unwrap();
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    assert!(out.contains("In config/releases.exs"), "{out}");
+    let socket = out.find(SHOP_LINES).unwrap_or_else(|| panic!("{out}"));
+    assert!(socket < out.find(DATABASE_LINES).unwrap(), "{out}");
+
+    // Another database, a file that names the directory, and one that does
+    // not read the variable but in a comment.
+    let named = older.replace(
+        "/etc/shop/shop.db",
+        "#{System.get_env(\"OPENSEAT_DATA_DIR\")}",
+    );
+    let comment = format!("{SHOP_RUNTIME}# System.get_env(\"DATABASE_PATH\")\n");
+    for (name, database, text) in [
+        ("postgres", "postgrex", older.as_str()),
+        ("named", "ecto_sqlite3", named.as_str()),
+        ("comment", "ecto_sqlite3", comment.as_str()),
+    ] {
+        let files = [config, ("config/runtime.exs", text)];
+        let dir = mix_project(&home, name, &[database, "phoenix"], &files);
+        let out = init_elixir(&home, &dir, &[]).stdout;
+        assert!(!out.contains("DATABASE_PATH"), "{name}: {out}");
+        assert!(out.contains(SHOP_LINES), "{name}: {out}");
+        let out = init_elixir(&home, &dir, &["--json"]).stdout;
+        assert!(!out.contains("database_lines"), "{name}: {out}");
+    }
+}
+
 const IN_A_MODULE: &str = "A module of the project names `OPENSEAT_SOCKET`. \
                            If it already listens there, change nothing.";
 
