@@ -628,6 +628,7 @@ mod tests {
     }
 
     /// What the Hub advises when a Rust or an Elixir build meets a link.
+    #[cfg(unix)]
     #[test]
     fn a_link_that_the_ignore_file_names_is_left_out() {
         let dir = project();
@@ -719,6 +720,7 @@ mod tests {
     }
 
     /// A sparse file of `len` bytes, which takes no space on the disk.
+    #[cfg(unix)]
     fn sparse(path: &Path, len: u64) {
         fs::File::create(path).unwrap().set_len(len).unwrap();
     }
