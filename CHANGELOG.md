@@ -109,6 +109,12 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   asked the operator to add `<host>:<port>` to `repositories.allowed_hosts`,
   which takes no port. It now says what helps.
 
+### Units that start at the same time
+
+- Fixed: on a `systemd` backend, an instance or a run with network access could
+  fail with "cannot write `.../resolv.conf`: No such file or directory" when
+  another one started at the same moment. The run was then recorded as lost.
+
 ### Published outputs on an installed Hub
 
 - Fixed: the installed package could not publish an output. Its two services
