@@ -41,6 +41,10 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   `systemd` backend only. On a `process` backend, which does not close the
   network to the compile, it says so: `compile  this backend does not close the
   network`.
+- [docs/content-types.md](./docs/content-types.md#elixir) shows the changes with
+  which a Phoenix project works under a path, in `same-origin` mode.
+- The message of a failed Rust or Elixir compile no longer says of every
+  backend that the build has no network: only `systemd` closes it.
 - `openseat deploy` leaves `deps/`, `_build/` and `.elixir_ls/` at the top, and
   `erl_crash.dump` in any directory, out of the bundle of a space of the type
   `elixir`. For other types they are sent as before.

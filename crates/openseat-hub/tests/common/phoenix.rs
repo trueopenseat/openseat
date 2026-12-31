@@ -208,6 +208,10 @@ pub struct Site {
     pub hub: Hub,
     pub dir: PathBuf,
     cert: PathBuf,
+    /// `host:port` of the space, and the path it is served under, which is
+    /// empty on a host of its own.
+    host: String,
+    base: String,
 }
 
 impl Drop for Site {
@@ -225,7 +229,28 @@ impl Site {
     /// Starts the Hub and deploys the project. `more` is added to its
     /// `openseat.toml`.
     pub fn deployed(tools: &Tools, more: &str) -> Site {
-        let mut hub = Hub::new();
+        let hub = Hub::new();
+        let host = hub.space_host(SPACE);
+        Site::start(tools, more, hub, host, String::new(), |_| {})
+    }
+
+    /// The same on a Hub in `same-origin` mode, where the space is under a
+    /// path of the Hub's host. `change` gets the directory of the project
+    /// before it is deployed.
+    pub fn under_a_path(tools: &Tools, more: &str, change: impl FnOnce(&Path)) -> Site {
+        let hub = Hub::with_content("mode = \"same-origin\"\nallow_insecure_same_origin = true\n");
+        let host = hub.hub_host();
+        Site::start(tools, more, hub, host, format!("/s/{SPACE}"), change)
+    }
+
+    fn start(
+        tools: &Tools,
+        more: &str,
+        mut hub: Hub,
+        host: String,
+        base: String,
+        change: impl FnOnce(&Path),
+    ) -> Site {
         let root = hub.dir.path().to_owned();
         let made = rcgen::generate_simple_self_signed(vec![
             "localhost".to_owned(),
@@ -243,10 +268,12 @@ impl Site {
             key.display()
         );
         let mut config = std::fs::read_to_string(hub.config_path()).unwrap();
+        // Under a path the Hub's own certificate serves the space too.
+        let of_content = if base.is_empty() { &*tls } else { "" };
         for (from, to) in [
             ("allow_insecure_cookies = true\n", String::new()),
             ("[server]\n", format!("[server]\n{tls}")),
-            ("[content]\n", format!("[content]\n{tls}")),
+            ("[content]\n", format!("[content]\n{of_content}")),
         ] {
             assert_eq!(config.matches(from).count(), 1, "`{from}` in\n{config}");
             config = config.replace(from, &to);
@@ -256,7 +283,14 @@ impl Site {
         let otp = hub.operator(&["init-admin"]).ok().stdout.trim().to_owned();
         hub.start_until(|hub| hub.log().contains("listening on"));
         let dir = typed_project(&hub, "elixir-phoenix", SPACE, "elixir", more);
-        let site = Site { hub, dir, cert };
+        change(&dir);
+        let site = Site {
+            hub,
+            dir,
+            cert,
+            host,
+            base,
+        };
         let server = site.origin();
         let login = [
             "login",
@@ -295,7 +329,7 @@ impl Site {
     }
 
     pub fn space_origin(&self) -> String {
-        format!("https://{}", self.hub.space_host(SPACE))
+        format!("https://{}", self.host)
     }
 
     /// The client, as the administrator, in the project's directory.
@@ -344,17 +378,20 @@ impl Site {
         rustls::StreamOwned::new(conn, tcp)
     }
 
+    fn connect_to_the_space(&self) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+        self.connect(self.host.rsplit_once(':').unwrap().0)
+    }
+
     /// `GET path` of the application, as the administrator.
     pub fn get(&self, path: &str, headers: &[(&str, &str)]) -> Reply {
         let bearer = format!("Bearer {}", self.hub.token("admin"));
         let mut all = vec![("Authorization", bearer.as_str())];
         all.extend_from_slice(headers);
-        let mut stream = self.connect(&format!("{SPACE}.{CONTENT_DOMAIN}"));
         exchange(
-            &mut stream,
+            &mut self.connect_to_the_space(),
             "GET",
-            &self.hub.space_host(SPACE),
-            path,
+            &self.host,
+            &format!("{}{path}", self.base),
             &all,
             None,
         )
@@ -363,13 +400,14 @@ impl Site {
     /// The status of the answer to LiveView's WebSocket from a page of
     /// `origin`.
     pub fn socket_from(&self, origin: &str) -> String {
-        let mut stream = self.connect(&format!("{SPACE}.{CONTENT_DOMAIN}"));
+        let mut stream = self.connect_to_the_space();
         write!(
             stream,
-            "GET /live/websocket?vsn=2.0.0 HTTP/1.1\r\nHost: {}\r\nOrigin: {origin}\r\n\
+            "GET {}/live/websocket?vsn=2.0.0 HTTP/1.1\r\nHost: {}\r\nOrigin: {origin}\r\n\
              Authorization: Bearer {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
              Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
-            self.hub.space_host(SPACE),
+            self.base,
+            self.host,
             self.hub.token("admin"),
         )
         .unwrap();
@@ -417,7 +455,7 @@ impl Site {
             "phoenix.cjs",
             &json!({
                 "part": part,
-                "space": self.space_origin(),
+                "space": format!("{}{}", self.space_origin(), self.base),
                 "user": "admin",
                 "password": ADMIN_PASSWORD,
                 "hosts": [format!("{SPACE}.{CONTENT_DOMAIN}")],
@@ -443,12 +481,21 @@ impl Site {
     }
 }
 
-/// What the browser says when the connection of a page that is open ends with
-/// its instance, and of nothing else: that LiveView's own WebSocket closed.
-fn is_the_lost_connection(said: &str) -> bool {
-    said.starts_with(&format!(
-        "WebSocket connection to 'wss://{SPACE}.{CONTENT_DOMAIN}:"
-    )) && said.contains("/live/websocket?")
+/// Whether the browser says that LiveView's own WebSocket was closed before it
+/// was open, as it may when the instance of an open page ends. An answer that
+/// refuses the connection (`Unexpected response code: 403`) is not that.
+pub fn is_the_lost_connection(said: &str) -> bool {
+    let address = format!("WebSocket connection to 'wss://{SPACE}.{CONTENT_DOMAIN}:");
+    said.strip_prefix(&address)
+        .and_then(|rest| rest.split_once("' failed: "))
+        .is_some_and(|(rest, why)| {
+            rest.contains("/live/websocket?")
+                && [
+                    "Connection closed before receiving a handshake response",
+                    "WebSocket is closed before the connection is established.",
+                ]
+                .contains(&why)
+        })
 }
 
 /// Ends the browser of `held` when the test fails beside it.
@@ -508,17 +555,21 @@ pub fn with_version(mix_exs: &str, version: &str) -> String {
 }
 
 /// The start of an instance's log holds nothing that a user would take for
-/// a fault. One line is known and left out: `exqlite` 0.44 sets the journal
+/// a fault. One line for each instance is known and left out: `exqlite` 0.44 sets the journal
 /// mode of a connection before its busy timeout, so in about one of forty
 /// first starts the connections of one pool meet on the new file. The one that
 /// fails connects again by itself. It happens without the Hub, and with one
 /// instance.
 fn starts_without_a_warning(log: &str) {
-    let known = |line: &str| {
+    let known = |line: &str| -> bool {
         line.contains("[error] Exqlite.Connection (")
             && line.ends_with("failed to connect: ** (Exqlite.Error) database is locked")
     };
-    for line in log.lines().filter(|line| !known(line)) {
+    let first = log.lines().position(known);
+    for (at, line) in log.lines().enumerate() {
+        if Some(at) == first {
+            continue;
+        }
         for word in ["[warning]", "[error]", "[critical]", "warning:"] {
             assert!(!line.contains(word), "`{word}` in\n{log}");
         }
@@ -566,7 +617,7 @@ pub fn counts(site: &Site) {
         "both visitors were given one instance"
     );
     let sockets = seen["websocket"]["sockets"].as_array().unwrap();
-    let live = format!("wss://{}/live/websocket", site.hub.space_host(SPACE));
+    let live = format!("wss://{}{}/live/websocket", site.host, site.base);
     assert!(
         sockets
             .iter()
@@ -604,6 +655,70 @@ pub fn no_other_origin(site: &Site) {
     let cookie = format!("theme={}", "x".repeat(8000));
     let large = site.get("/counter", &[("Cookie", &cookie)]);
     assert_eq!(large.status, 200, "{}", large.text());
+}
+
+/// What a generated project changes to work under a path as well: the file,
+/// what the generator wrote, and what replaces it. `docs/content-types.md`
+/// shows the new lines.
+const LINES_FOR_A_PATH: [(&str, &str, &str); 4] = [
+    (
+        "config/runtime.exs",
+        r#"url: [host: host, port: 443, scheme: "https"],"#,
+        r#"url: [host: host, port: 443, scheme: "https", path: System.get_env("OPENSEAT_BASE_PATH", "/")],"#,
+    ),
+    (
+        "lib/hello_web/components/layouts/root.html.heex",
+        r#"<meta name="csrf-token" content={get_csrf_token()} />"#,
+        r#"<meta name="csrf-token" content={get_csrf_token()} />
+    <meta name="live-path" content={HelloWeb.Endpoint.path("/live")} />"#,
+    ),
+    (
+        "assets/js/app.js",
+        r#"const liveSocket = new LiveSocket("/live", Socket, {"#,
+        r#"const livePath = document.querySelector("meta[name='live-path']").getAttribute("content")
+const liveSocket = new LiveSocket(livePath, Socket, {"#,
+    ),
+    (
+        "lib/hello_web/components/layouts.ex",
+        r#"<a href="/" "#,
+        r#"<a href={~p"/"} "#,
+    ),
+];
+
+/// Writes [`LINES_FOR_A_PATH`] into the project in `dir`.
+pub fn change_for_a_path(dir: &Path) {
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/content-types.md");
+    let docs = std::fs::read_to_string(docs).unwrap();
+    for (file, from, to) in LINES_FOR_A_PATH {
+        for line in to.lines().filter(|line| !from.contains(line.trim())) {
+            assert!(
+                docs.contains(line.trim()),
+                "the guide does not show `{line}`"
+            );
+        }
+        let path = dir.join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches(from).count(), 1, "`{from}` in {file}");
+        std::fs::write(&path, text.replace(from, to)).unwrap();
+    }
+}
+
+/// The project under a path of the Hub's host: its files, its links, its
+/// cookies and LiveView stay below the path.
+pub fn works_under_a_path(site: &Site) {
+    counts(site);
+    let seen = site.browse("path");
+    assert_eq!(
+        seen["home"],
+        format!("{}{}/", site.space_origin(), site.base)
+    );
+    assert_eq!(seen["broken_images"], json!([]), "{seen}");
+    assert_eq!(seen["outside"], json!([]), "{seen}");
+    // Another space of the same host gets no cookie of the application.
+    let cookies = seen["cookies"].as_array().unwrap();
+    let session = cookies.iter().find(|c| c["name"] == "_hello_key").unwrap();
+    let path = session["path"].as_str().unwrap();
+    assert!(path.starts_with(&site.base), "{session}");
 }
 
 /// The visitor of the signed session, and the table, outlive the instance

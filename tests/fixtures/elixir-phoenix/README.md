@@ -22,6 +22,7 @@ What was changed or added:
 | File | What |
 | --- | --- |
 | `config/runtime.exs` | The lines at its end, which every project needs on the Hub. The database is in `OPENSEAT_DATA_DIR` when `DATABASE_PATH` is not set. |
+| `config/dev.exs` | The generated `secret_key_base` is replaced by a readable test value. |
 | `lib/hello_web/live/counter_live.ex` | A LiveView with a counter |
 | `lib/hello_web/router.ex` | Its address, and a name for each visitor in the signed session |
 | `lib/hello/visit.ex`, `priv/repo/migrations/` | One table |
