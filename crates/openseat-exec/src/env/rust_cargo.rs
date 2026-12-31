@@ -1024,6 +1024,7 @@ const RUST: Kind = Kind {
     keys: "builds.rust",
     less_memory: "Use fewer codegen-units or no lto in the release profile",
     less_disk: "Remove large build dependencies",
+    peak_of_each: false,
 };
 
 /// The error of a build that was stopped for time, memory or disk. Each

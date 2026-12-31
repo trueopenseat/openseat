@@ -121,6 +121,13 @@
 #                        outside the checkout (its `.cargo/config.toml` would
 #                        be read by the build), and mode 0755; the script
 #                        refuses a directory below any `.cargo` configuration.
+#   OPENSEAT_TEST_ELIXIR, OPENSEAT_TEST_ERLANG, OPENSEAT_TEST_MIX_HOME
+#                        the program `elixir`, the directory with `bin/erl`,
+#                        and the `MIX_HOME` with Hex and Rebar, as
+#                        scripts/install-elixir.sh prints them; each where a
+#                        unit can see it, as for Rust. Listed as
+#                        `interpreters.elixir` of both test configurations.
+#   OPENSEAT_SKIP_ELIXIR_TESTS=1 skip the tests of Elixir builds, and say so.
 #   OPENSEAT_LEAVE_OUT_TESTS     the whole names of tests to leave out, with
 #                        spaces between them. Each is printed as LEFT OUT.
 #   OPENSEAT_TEST_QUARTO         the path of the `quarto` program (1.11.9).
@@ -149,7 +156,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --on-host) mode=host ;;
     --inner) inner=$2; shift ;;
-    -h|--help) sed -n '2,134p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,142p' "$0"; exit 0 ;;
     *) if [ -z "$filter" ]; then filter=$1; else test_filter=$1; fi ;;
   esac
   shift
@@ -398,6 +405,29 @@ if [ -n "$inner" ]; then
     say "NOTE: OPENSEAT_TEST_CARGO is not set: the tests of Rust builds fail, or are skipped with OPENSEAT_SKIP_RUST_TESTS=1"
   fi
 
+  # An Elixir, when OPENSEAT_TEST_ELIXIR names one: as Rust's.
+  elixir_config=
+  if [ -n "${OPENSEAT_TEST_ELIXIR:-}" ]; then
+    [ -n "${OPENSEAT_TEST_ERLANG:-}" ] && [ -n "${OPENSEAT_TEST_MIX_HOME:-}" ] \
+      || die "OPENSEAT_TEST_ELIXIR is set; set OPENSEAT_TEST_ERLANG and OPENSEAT_TEST_MIX_HOME too"
+    elixir_path=$(readlink -f "$OPENSEAT_TEST_ELIXIR")
+    erlang_path=$(readlink -f "$OPENSEAT_TEST_ERLANG")
+    mix_home=$(readlink -f "$OPENSEAT_TEST_MIX_HOME")
+    [ -x "$elixir_path" ] || die "OPENSEAT_TEST_ELIXIR names $OPENSEAT_TEST_ELIXIR, which cannot be run"
+    [ -x "$erlang_path/bin/erl" ] || die "OPENSEAT_TEST_ERLANG names $OPENSEAT_TEST_ERLANG, which has no bin/erl"
+    [ -d "$mix_home/archives" ] || die "OPENSEAT_TEST_MIX_HOME names $OPENSEAT_TEST_MIX_HOME, which has no archives"
+    for place in "$elixir_path" "$erlang_path" "$mix_home"; do
+      case "$place" in /usr/*|/opt/*/*) ;; *) die "$place is not under /usr or in a directory of its own under /opt, where a unit can see it";; esac
+    done
+    elixir_version=$(env -i PATH="$erlang_path/bin:/usr/bin:/bin" LANG=C.UTF-8 "$elixir_path" --short-version)
+    [ -n "$elixir_version" ] || die "cannot read the version of $elixir_path"
+    elixir_config=$(printf '[[interpreters.elixir]]\nversion = "%s"\npath = "%s"\nerlang = "%s"\nmix_home = "%s"\n' \
+      "$elixir_version" "$elixir_path" "$erlang_path" "$mix_home")
+    say "Elixir $elixir_version at $elixir_path"
+  else
+    say "NOTE: OPENSEAT_TEST_ELIXIR is not set: the tests of Elixir builds fail, or are skipped with OPENSEAT_SKIP_ELIXIR_TESTS=1"
+  fi
+
   # Quarto and pandoc, when the variables name them. The tests that
   # render documents are skipped, and say so, without them.
   tools_config=
@@ -520,6 +550,10 @@ cpu = 2
 memory = "4GiB"
 timeout = "30m"
 
+# A test writes more than this, and is stopped by the helper's watch.
+[builds.elixir]
+disk = "1GiB"
+
 [[interpreters.python]]
 version = "$version"
 path = "$python"
@@ -527,6 +561,8 @@ path = "$python"
 $r_config
 
 $rust_config
+
+$elixir_config
 
 [repositories]
 allowed_hosts = ["pypi.org", "files.pythonhosted.org"$r_hosts]
@@ -574,20 +610,40 @@ TOML
   # others may read.
   helper=$state/bin/openseat-helper
   install -o root -g root -m 0711 "$target/debug/openseat-helper" "$helper"
+  # The program of the fetch of an Elixir build: a unit runs the one beside
+  # the helper.
+  install -o root -g root -m 0755 "$target/debug/openseat-mix" "$state/bin/openseat-mix"
   # What an operator behind a TLS-inspecting network sets on the helper's unit.
   pass=()
   for name in SSL_CERT_FILE UV_NATIVE_TLS UV_SYSTEM_CERTS; do
     if [ -n "${!name:-}" ]; then pass+=("--setenv=$name=${!name}"); fi
   done
+  # OPENSEAT_TEST_HELPER_MARKER: a variable of the second helper's own, which
+  # no build may see.
+  # The certificates that the builds of the second helper trust. The tests of
+  # Elixir builds add the authority of their package repository to the file.
+  ca_file=$state/ca.pem
+  ca_from=
+  for file in "${SSL_CERT_FILE:-}" /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt; do
+    if [ -n "$file" ] && [ -r "$file" ]; then ca_from=$file; break; fi
+  done
+  ca_env=()
+  if [ -n "$ca_from" ]; then
+    install -o $hubuser -g $hubuser -m 0644 "$ca_from" "$ca_file"
+    ca_env=("--setenv=SSL_CERT_FILE=$ca_file")
+  elif [ -n "${OPENSEAT_TEST_ELIXIR:-}" ]; then
+    die "there is no file of trusted certificates; name one with SSL_CERT_FILE"
+  fi
   systemd-run --quiet --unit=openseat-test-helper --collect "${pass[@]}" \
     -p StandardOutput="append:$state/helper.log" -p StandardError="append:$state/helper.log" \
     "$helper" --config "$state/hub.toml" --hub-user "$hubuser" --socket /run/openseat-ns-t-helper/helper.sock
   systemd-run --quiet --unit=openseat-test-hostile-helper --collect "${pass[@]}" \
+    "${ca_env[@]}" --setenv=OPENSEAT_TEST_HELPER_MARKER=set \
     -p StandardOutput="append:$state/hostile-helper.log" -p StandardError="append:$state/hostile-helper.log" \
     "$helper" --config "$state/hostile-build.toml" --hub-user "$hubuser" --socket /run/openseat-ns-hostile-helper/helper.sock
   for socket in /run/openseat-ns-t-helper/helper.sock /run/openseat-ns-hostile-helper/helper.sock; do
     for _ in $(seq 50); do [ -S "$socket" ] && break; sleep 0.1; done
-    [ -S "$socket" ] || { tail -5 "$state"/*helper.log; stop_all; die "the helper did not start"; }
+    [ -S "$socket" ] || { tail -n 5 "$state"/*helper.log; stop_all; die "the helper did not start"; }
   done
 
   say "setting up openseat-pam: PAM services, units"
@@ -631,6 +687,7 @@ TOML
 
   export OPENSEAT_HOST_CONFIG="$state/hub.toml"
   export OPENSEAT_HOST_HOSTILE_CONFIG="$state/hostile-build.toml"
+  export OPENSEAT_HOST_CA_FILE="$ca_file"
   export OPENSEAT_CLI_BINARY="$target/debug/openseat"
   unset OPENSEAT_SKIP_HOST_TESTS
   # The tests that this machine can never run, each by its whole name.
@@ -703,7 +760,7 @@ fi
 # Outside: build, find or boot a systemd, go inside.
 cd "$repo"
 say "building"
-cargo build -q -p openseat-helper -p openseat-hub -p openseat-cli -p openseat-pam
+cargo build -q -p openseat-helper -p openseat-hub -p openseat-cli -p openseat-pam -p openseat-mix
 state=$work/run-$(date +%Y%m%d-%H%M%S)-$$
 mkdir -p "$state"
 chmod 0755 "$work" "$state"
@@ -723,7 +780,7 @@ for line in sys.stdin:
 # The neutral suite last: its tests empty the helper's data directory.
 programs root host -p openseat-helper --test host_systemd \
   && programs root host -p openseat-pam --test host_pam \
-  && programs openseat host -p openseat-exec --test systemd_conformance --test g3_isolation --test host_rust \
+  && programs openseat host -p openseat-exec --test systemd_conformance --test g3_isolation --test host_rust --test host_elixir \
   && programs openseat host -p openseat-hub --test e2e_systemd --test e2e_systemd_rust \
   && programs openseat host -p openseat-hub --test e2e_pam \
   && programs openseat neutral -p openseat-hub --test e2e_fastapi --test e2e_sessions \
@@ -731,7 +788,7 @@ programs root host -p openseat-helper --test host_systemd \
        --test e2e_variants --test e2e_scheduler --test e2e_rebuild \
        --test e2e_volumes \
   || { cat "$state/build.err" >&2; die "a test program did not build"; }
-[ "$(wc -l < "$list")" = 18 ] || die "expected eighteen test programs, built: $(cat "$list")"
+[ "$(wc -l < "$list")" = 19 ] || die "expected nineteen test programs, built: $(cat "$list")"
 
 if [ "$mode" = host ]; then
   [ -d /run/systemd/system ] || die "--on-host needs systemd as this machine's service manager"

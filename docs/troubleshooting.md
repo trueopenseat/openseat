@@ -849,11 +849,13 @@ does build Rust, the same code says that this release does not build Rust
 environments yet, or that a Rust environment is not built in an image.
 
 Elixir content is refused with this code on a `podman` or `kubernetes`
-backend too, when the deployment is planned. On a `systemd` backend the code
-says that this release does not build Elixir environments there yet. If the
-message says that the installation of the Hub is not complete, the program
-`openseat-mix` of the Hub's own package is missing: the operator installs the
-release again.
+backend too, when the deployment is planned. On a `systemd` backend the message can
+say that the server's `openseat-helper` is of an earlier release and cannot
+build Elixir: the operator upgrades the helper to the release of the Hub and
+restarts `openseat-helper.service` (see [Upgrade](upgrade.md)), then the
+publisher deploys again. If the message says that the installation of the Hub
+is not complete, the program `openseat-mix` of the Hub's own package is
+missing: the operator installs the release again.
 
 "This release does not run an uploaded program here" means that the version
 brings a finished program instead of source, and one of these:

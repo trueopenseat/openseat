@@ -209,6 +209,19 @@ impl Backend for Scripted {
 }
 
 impl Environments for Scripted {
+    fn refused_on_image(
+        &self,
+        plan: &openseat_types::plan::EnvironmentPlan,
+        steps: &[openseat_types::plan::PlanStep],
+    ) -> openseat_types::error::Result<()> {
+        Environments::refused_on_image(&self.fake, plan, steps)
+    }
+    fn able_to_build(
+        &self,
+        plan: &openseat_types::plan::EnvironmentPlan,
+    ) -> openseat_exec::BoxFuture<'_, openseat_types::error::Result<()>> {
+        Environments::able_to_build(&self.fake, plan)
+    }
     fn plan(
         &self,
         plan: &openseat_types::plan::EnvironmentPlan,

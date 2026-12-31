@@ -36,6 +36,19 @@ struct Planner {
 }
 
 impl Environments for Planner {
+    fn refused_on_image(
+        &self,
+        _: &openseat_types::plan::EnvironmentPlan,
+        _: &[openseat_types::plan::PlanStep],
+    ) -> openseat_types::error::Result<()> {
+        Ok(())
+    }
+    fn able_to_build(
+        &self,
+        _: &openseat_types::plan::EnvironmentPlan,
+    ) -> openseat_exec::BoxFuture<'_, openseat_types::error::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
     fn plan(
         &self,
         _plan: &EnvironmentPlan,

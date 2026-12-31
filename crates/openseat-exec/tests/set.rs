@@ -845,6 +845,7 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
         "space_data_size" => answer(set.space_data_size_on(route.named, route.space).await),
         "room_for_move" => answer(set.room_for_move_on(route.named, 1).await),
         "refused_on_image" => answer(set.refused_on_image(route.named, &uv_plan(), &[])),
+        "able_to_build" => answer(set.able_to_build(route.named, &uv_plan()).await),
         // By the version, as the unit it is for.
         "hub_socket_dir" => answer(
             set.hub_socket_dir(route.version, route.space, &instance.instance_id)
@@ -1107,6 +1108,7 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
             "hand_over_space"
             | "take_space"
             | "refused_on_image"
+            | "able_to_build"
             | "check_binary"
             | "space_data_size"
             | "room_for_move"

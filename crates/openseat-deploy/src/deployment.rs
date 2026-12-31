@@ -2027,6 +2027,11 @@ impl<S: Store + 'static> Deployer<S> {
                 .backends
                 .refused_on_image(&backend, env_plan, plan.build())?;
         }
+        // So is what the backend cannot build as it is installed, such as
+        // Elixir with a helper of an earlier release.
+        if let Some(env_plan) = plan.environment() {
+            inner.backends.able_to_build(&backend, env_plan).await?;
+        }
         // Last: what was found is the Hub's word, and replaces whatever the
         // plan says. The restore copies the file and compares it with this.
         self.check_program(

@@ -1870,6 +1870,13 @@ impl Backends {
         self.named(name)?.backend.refused_on_image(plan, steps)
     }
 
+    /// Whether the backend `name` can build the environment of `plan`
+    /// ([`Environments::able_to_build`]): by the backend the plan chose, as
+    /// the space may not be recorded on one yet.
+    pub async fn able_to_build(&self, name: &str, plan: &EnvironmentPlan) -> Result<()> {
+        self.named(name)?.backend.able_to_build(plan).await
+    }
+
     /// The images each configured backend found (stage 4.3): one entry
     /// per backend, empty for a kind without images.
     pub async fn images(&self) -> Vec<(String, Result<Vec<FoundImage>>)> {

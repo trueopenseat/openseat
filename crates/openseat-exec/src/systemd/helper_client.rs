@@ -2,10 +2,10 @@
 //! response.
 
 use super::protocol::{
-    CREDENTIALS_PROTOCOL_VERSION, FrameError, HELPER_SOCKET, HelperErrorCode,
-    MOVE_PROTOCOL_VERSION, Operation, Outcome, PROTOCOL_VERSION, ProbeCheck, RUST_PROTOCOL_VERSION,
-    Reply, Request, Response, UnitInfo, VOLUMES_PROTOCOL_VERSION, decode_body, decode_len,
-    encode_frame,
+    CREDENTIALS_PROTOCOL_VERSION, ELIXIR_PROTOCOL_VERSION, FrameError, HELPER_SOCKET,
+    HelperErrorCode, MOVE_PROTOCOL_VERSION, Operation, Outcome, PROTOCOL_VERSION, ProbeCheck,
+    RUST_PROTOCOL_VERSION, Reply, Request, Response, UnitInfo, VOLUMES_PROTOCOL_VERSION,
+    decode_body, decode_len, encode_frame,
 };
 use crate::backend::VolumeUse;
 use openseat_types::error::{Error, ErrorCode};
@@ -155,6 +155,8 @@ pub struct HelperClient {
     reads_credentials: std::sync::atomic::AtomicBool,
     /// Whether the helper has answered a request of version 9.
     reads_volumes: std::sync::atomic::AtomicBool,
+    /// Whether the helper has answered a request of version 10.
+    reads_elixir: std::sync::atomic::AtomicBool,
 }
 
 impl Default for HelperClient {
@@ -174,6 +176,7 @@ impl HelperClient {
             reads_rust: std::sync::atomic::AtomicBool::new(false),
             reads_credentials: std::sync::atomic::AtomicBool::new(false),
             reads_volumes: std::sync::atomic::AtomicBool::new(false),
+            reads_elixir: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -296,6 +299,26 @@ impl HelperClient {
         }
     }
 
+    /// Asks whether the helper reads version 10 of the protocol, which an
+    /// Elixir build needs. As [`Self::can_build_rust`], by an old operation
+    /// sent in the newer version.
+    pub async fn can_build_elixir(&self) -> std::result::Result<bool, HelperError> {
+        if self.reads_elixir.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        match self
+            .call_in(Operation::List, ELIXIR_PROTOCOL_VERSION, self.timeout)
+            .await
+        {
+            Ok(_) => {
+                self.reads_elixir.store(true, Ordering::Relaxed);
+                Ok(true)
+            }
+            Err(e) if e.is_unsupported_version() => Ok(false),
+            Err(other) => Err(other),
+        }
+    }
+
     /// Asks whether the helper reads version 9 of the protocol, which
     /// everything about volumes needs. As [`Self::can_build_rust`], by an
     /// old operation sent in the newer version; but the error of an earlier
@@ -319,6 +342,9 @@ impl HelperClient {
         }
         if answered < VOLUMES_PROTOCOL_VERSION {
             self.reads_volumes.store(false, Ordering::Relaxed);
+        }
+        if answered < ELIXIR_PROTOCOL_VERSION {
+            self.reads_elixir.store(false, Ordering::Relaxed);
         }
     }
 
@@ -1354,6 +1380,29 @@ mod tests {
         assert!(!client.can_build_rust().await.unwrap());
         assert!(!client.can_build_rust().await.unwrap());
         assert_eq!(old.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_helper_that_reads_version_ten_is_asked_once() {
+        let helper = FakeHelper::start(Arc::new(|_| Outcome::Ok { reply: Reply::Done }));
+        let client = HelperClient::new(&helper.socket);
+        assert!(client.can_build_elixir().await.unwrap());
+        assert!(client.can_build_elixir().await.unwrap());
+        let versions: Vec<u32> = {
+            let requests = helper.requests.lock().unwrap();
+            requests.iter().map(|r| r.version).collect()
+        };
+        assert_eq!(versions, [ELIXIR_PROTOCOL_VERSION]);
+        // Forgotten once a helper of an earlier release answers.
+        client.forget_newer_than(9);
+        assert!(client.can_build_elixir().await.unwrap());
+        assert_eq!(helper.requests.lock().unwrap().len(), 2);
+        // A helper of version 9 builds Rust and not Elixir.
+        let old = FakeHelper::speaking(Arc::new(|_| Outcome::Ok { reply: Reply::Done }), 9);
+        let client = HelperClient::new(&old.socket);
+        assert!(client.can_build_rust().await.unwrap());
+        assert!(!client.can_build_elixir().await.unwrap());
+        assert!(!client.can_build_elixir().await.unwrap());
     }
 
     #[tokio::test]

@@ -488,9 +488,11 @@ helper is restarted.
 ## `[builds.elixir]`
 
 The limits of an Elixir build, which has two steps: fetching the packages,
-and compiling them with the project. This release builds Elixir projects on
-the `process` backend only, which does not enforce `cpu` and `memory`. None of
-the values is read from `[builds]`.
+and compiling them with the project. Elixir projects are built on a `systemd`
+or `process` backend; `process` does not enforce `cpu` and `memory`. On
+`systemd` the Hub keeps `timeout`, and `openseat-helper` applies the other
+limits from its own reading of this file, so restart both after a change. None
+of the values is read from `[builds]`.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |

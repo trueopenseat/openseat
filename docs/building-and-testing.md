@@ -46,7 +46,8 @@ The tests need:
     tests that need the tool are skipped and say so. The fixtures of jobs
     are in `tests/fixtures/`.
 *   **Elixir, Erlang, Hex and Rebar**, for the tests of Elixir builds
-    (`crates/openseat-exec/tests/elixir_build.rs`). `OPENSEAT_TEST_ELIXIR`
+    (`elixir_build.rs` and the host test `host_elixir.rs`, both in
+    `crates/openseat-exec/tests/`). `OPENSEAT_TEST_ELIXIR`
     names the program `elixir`, `OPENSEAT_TEST_ERLANG` the directory with
     `bin/erl`, and `OPENSEAT_TEST_MIX_HOME` the `MIX_HOME` with Hex and
     Rebar; `scripts/install-elixir.sh` installs all of them on x86_64 and
@@ -72,7 +73,8 @@ The tests need:
 `OPENSEAT_SKIP_HOST_TESTS` exists for the host tests: the tests that need
 systemd as the service manager and a running `openseat-helper`. They are
 `tests/host_systemd.rs` of the helper, `tests/systemd_conformance.rs` and
-`tests/g3_isolation.rs` of `openseat-exec` (the hostile fixture of
+`tests/g3_isolation.rs`, `tests/host_rust.rs` and `tests/host_elixir.rs` of
+`openseat-exec` (the hostile fixture of
 acceptance test G-3 is in `tests/fixtures/hostile/`), and
 `tests/e2e_systemd.rs` of `openseat-hub`. On a machine without systemd they
 fail. They do not skip themselves, because a security test that is silently

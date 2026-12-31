@@ -574,7 +574,12 @@ fn its_variables_reach_it(world: &World, pids: &[u32], run_dir: &Path) {
     }
     let names = world.get("/env");
     let names: BTreeSet<&str> = names.lines().collect();
-    for name in ["OPENSEAT_INSTANCE", "OPENSEAT_URL", "PATH", "SECRET_KEY_BASE"] {
+    for name in [
+        "OPENSEAT_INSTANCE",
+        "OPENSEAT_URL",
+        "PATH",
+        "SECRET_KEY_BASE",
+    ] {
         assert!(names.contains(name), "no {name} in {names:?}");
     }
     // Nothing of the Hub's own variables, nor of the build's.

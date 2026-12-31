@@ -447,9 +447,9 @@ pub struct BuildSettings {
     /// The program Cargo asks for a private registry's token. Never set
     /// from the configuration: a test of the whole flow names its own.
     pub credential_shim: String,
-    /// The ports a Rust build's own proxy lets Cargo connect to. It applies
-    /// on the `process` backend only, and exists for tests, which cannot
-    /// bind port 443. A port below 1024 other than 443 is refused.
+    /// The ports that the proxy of a Rust or an Elixir build connects to. The
+    /// Hub sets 443 alone; the others are for tests, which cannot bind that
+    /// one. A port below 1024 other than 443 is refused.
     pub proxy_ports: Vec<u16>,
     /// The time limit of one build.
     pub timeout: Duration,
@@ -2475,7 +2475,7 @@ impl EnvBuilder {
             EnvKind::RRenv => r_renv::job(&inputs)?,
             EnvKind::RustCargo => return Err(rust_cargo::not_built_yet()),
             EnvKind::PrebuiltBinary => return Err(uploaded_program_refused()),
-            EnvKind::ElixirMix => return Err(elixir_mix::not_built_yet()),
+            EnvKind::ElixirMix => return Err(elixir_mix::built_in_two_phases()),
         };
         job.extra = extra_steps(spec, env_dir)?;
         job.bundle = spec.bundle.clone().filter(|_| !job.extra.is_empty());
@@ -5320,6 +5320,82 @@ mod tests {
         );
         assert!(!building_path(&env, &key).exists());
         assert!(starts.try_read().is_ok(), "the hold went with the heal");
+    }
+
+    /// A cancelled build whose discard has to wait, as under `systemd`: its
+    /// scratch directory stays while the runner may still stop the build,
+    /// which writes there, and goes once it has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_scratch_of_a_cancelled_build_goes_after_a_discard_that_waits() {
+        for failing in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+            let builder =
+                EnvBuilder::with_platform(layout.clone(), BuildSettings::default(), platform());
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let reached = Arc::new(tokio::sync::Notify::new());
+            let mut spec = in_place_spec(dir.path());
+            spec.key = "f".repeat(64);
+            let build = spec.build_id;
+            let scratch = layout.build(build);
+            let env = layout.environment(&spec.key);
+            let unit = Unit {
+                layout: layout.clone(),
+                ends: Ends::Never,
+                plants: false,
+                discarded: Arc::new(Mutex::new(Vec::new())),
+                waits: Some((build, Arc::clone(&gate))),
+                reached: Some(Arc::clone(&reached)),
+                failing: failing.then(|| Arc::new(true.into())),
+            };
+            {
+                let mut prepare = std::pin::pin!(builder.prepare(spec, LogSink::discard(), &unit));
+                // Dropped once the build runs.
+                loop {
+                    let waited =
+                        tokio::time::timeout(Duration::from_millis(5), prepare.as_mut()).await;
+                    assert!(waited.is_err(), "the build does not end by itself");
+                    if env.join("owned-by-the-build").exists() {
+                        break;
+                    }
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(20), reached.notified())
+                .await
+                .expect("the discard was not begun");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(scratch.exists(), "removed while the build may still write");
+            gate.notify_one();
+            until(|| !scratch.exists()).await;
+            assert!(!scratch.exists(), "left behind, failing: {failing}");
+        }
+    }
+
+    /// The end of a log is as long as asked, also while its build writes on.
+    #[test]
+    fn the_end_of_a_log_that_still_grows_keeps_its_bound() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let mut log = std::fs::File::create(&path).unwrap();
+        log.write_all(&[b'a'; 10_000]).unwrap();
+        assert_eq!(log_tail(&path, 100), "a".repeat(100));
+        assert_eq!(log_tail(&path, 20_000).len(), 10_000);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let writer = std::thread::spawn(move || {
+            let mut written = 0;
+            while !stopped.load(Ordering::Relaxed) && written < 256 << 20 {
+                log.write_all(&[b'b'; 64 * 1024]).unwrap();
+                written += 64 * 1024;
+            }
+        });
+        let since = std::time::Instant::now();
+        while since.elapsed() < Duration::from_millis(300) {
+            assert_eq!(log_tail(&path, 100).len(), 100);
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
     }
 
     /// C133(1), (5): a build in place fails and its first heal is cut off
