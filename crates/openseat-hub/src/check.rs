@@ -9,7 +9,7 @@ use openseat_exec::Capabilities;
 use openseat_exec::backend::{Established, REUSED_FOR_RUNS};
 use openseat_exec::env::{elf, elixir_toolchain, toolchain};
 use openseat_types::config::{
-    BackendConfig, BackendKind, ElixirInterpreter, ElixirTool, HubConfig, Interpreter, Protection,
+    BackendConfig, ElixirInterpreter, ElixirTool, HubConfig, Interpreter, Protection,
 };
 use openseat_types::error::ErrorCode;
 use openseat_types::helper_protocol::{
@@ -808,7 +808,7 @@ fn check_elixir_programs(out: &mut String, mix: &Path, path: &str, problems: &mu
 }
 
 /// Whether the helper that runs now can build Elixir, asked as a deployment
-/// asks it. `backend` is one of the kind `systemd` whose helper has answered
+/// asks it. `backend` is one that the helper serves, and that has its answer to
 /// the probe: what is wrong with one that does not answer is said there.
 async fn check_elixir_helper(
     out: &mut String,
@@ -3150,7 +3150,7 @@ async fn report_and_identity(
             .iter()
             .zip(&established)
             .find(|((entry, _), (.., probed))| {
-                entry.kind == BackendKind::Systemd && matches!(probed, Some(Ok(_)))
+                openseat_exec::kinds::served_by_helper(entry.kind) && matches!(probed, Some(Ok(_)))
             });
         if let Some(((_, backend), _)) = answered {
             check_elixir_helper(&mut out, backend.as_ref(), &mut problems).await;

@@ -125,8 +125,6 @@ pub fn layout(config: &HubConfig) -> Layout {
     }
 }
 
-/// Whether the helper serves backends of this kind. Every kind is named:
-/// a new one does not compile until it is placed.
 /// The socket of the helper of `prefix`, where one of `kinds` works with
 /// it. The Hub asks the helper there for the trial as root on the data
 /// directory (stage 5, C68). The path is the prefix's own, derived
@@ -170,7 +168,9 @@ fn makes_sockets_in_pods(kind: BackendKind) -> bool {
     }
 }
 
-fn served_by_helper(kind: BackendKind) -> bool {
+/// Whether the helper serves backends of this kind. Every kind is named:
+/// a new one does not compile until it is placed.
+pub fn served_by_helper(kind: BackendKind) -> bool {
     match kind {
         BackendKind::Systemd => true,
         // The kind talks to Podman's socket, and the other to a cluster's
