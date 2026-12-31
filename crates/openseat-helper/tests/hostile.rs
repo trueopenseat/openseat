@@ -12468,13 +12468,14 @@ fn a_command_of_an_elixir_build_cannot_reach_into_its_watch() {
     chown(dir.path(), HUB);
     let script = "try() { if (exec 3<\"$2\") 2>/dev/null; then echo \"$1 read\"; fi; \
                   if (exec 3<>\"$2\") 2>/dev/null; then echo \"$1 written\"; fi; }; \
-                  try own /proc/$$/mem; try watch /proc/$PPID/mem; \
+                  try own /proc/$$/environ; try watch /proc/$PPID/mem; \
                   try watch /proc/$PPID/environ; echo end";
     let output = watch_elixir("elixir-1", 1 << 30, dir.path(), script);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let said = String::from_utf8_lossy(&output.stdout);
     assert!(!said.contains("watch"), "{said}");
     assert!(said.ends_with("end\n"), "{said}");
-    // The attempt is one that succeeds where nothing forbids it.
+    // The attempt is one that succeeds where nothing forbids it. It reads the
+    // environment: with Yama no process may open the memory of its parent.
     assert!(said.contains("own read"), "{said}");
 }
