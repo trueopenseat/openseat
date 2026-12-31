@@ -48,8 +48,11 @@
 //! *   Temporary files: private, memory-backed, size-limited (E11).
 
 use crate::files::Owner;
+use crate::unit_elixir::{self, ElixirUnit};
+use crate::watch::Kind;
 use openseat_types::helper_protocol::{
-    Procedure, RUN_STOP_TIME, RustPhase, RustStart, UNIT_STOP_TIME, check_rust_start,
+    Procedure, RUN_STOP_TIME, RustPhase, RustStart, UNIT_STOP_TIME, check_elixir_start,
+    check_rust_start,
 };
 use openseat_types::id::{BuildId, InstanceId, VolumeId};
 use openseat_types::paths::Prefix;
@@ -154,7 +157,11 @@ fn mount_volumes(
 
 /// The command line of a unit's first program: the helper itself, told
 /// which directories the unit must find mounted, and then what to do.
-fn checked_program(host: &Host, checked: &[Checked<'_>], rest: Vec<String>) -> Vec<String> {
+pub(crate) fn checked_program(
+    host: &Host,
+    checked: &[Checked<'_>],
+    rest: Vec<String>,
+) -> Vec<String> {
     let mut argv = vec![
         path_text(&host.launcher),
         crate::mounted::COMMAND.to_owned(),
@@ -516,7 +523,7 @@ pub fn protections_missing(version: u32) -> Vec<(&'static str, &'static str)> {
     protections_missing_with(version, PROPERTIES)
 }
 
-fn prop(name: &'static str, value: Value) -> Property {
+pub(crate) fn prop(name: &'static str, value: Value) -> Property {
     Property { name, value }
 }
 
@@ -524,7 +531,7 @@ fn s(text: impl Into<String>) -> Value {
     Value::Str(text.into())
 }
 
-fn path_text(path: &Path) -> String {
+pub(crate) fn path_text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
@@ -1088,14 +1095,14 @@ fn read_only_binds(extra: &[&Path], resolv_conf: Option<&Path>) -> Vec<Bind> {
     binds
 }
 
-const LOOPBACK_V4: Net = Net::new(IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 0)), 8);
+pub(crate) const LOOPBACK_V4: Net = Net::new(IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 0)), 8);
 const LINK_LOCAL_V4: Net = Net::new(IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 0, 0)), 16);
 const LINK_LOCAL_V6: Net = Net::new(
     IpAddr::V6(std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)),
     10,
 );
-const ANY_V4: Net = Net::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0);
-const ANY_V6: Net = Net::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0);
+pub(crate) const ANY_V4: Net = Net::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0);
+pub(crate) const ANY_V6: Net = Net::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0);
 
 /// The smallest and largest size of a unit's temporary directories.
 const TMP_MIN: u64 = 16 * 1024 * 1024;
@@ -1247,7 +1254,7 @@ fn limits(cpu: f64, memory_bytes: u64, pids: Option<u32>) -> Vec<Property> {
     out
 }
 
-fn families(names: &[&str]) -> Property {
+pub(crate) fn families(names: &[&str]) -> Property {
     prop(
         "RestrictAddressFamilies",
         Value::Filter {
@@ -1601,7 +1608,8 @@ fn build_network() -> Vec<Property> {
 }
 
 /// The network of a Rust build's second phase: none at all, not even the
-/// loopback the relay of the first phase uses.
+/// loopback the relay of the first phase uses. An Elixir build's has one:
+/// `unit_elixir::compile_network`.
 fn compile_network() -> Vec<Property> {
     vec![
         prop("PrivateNetwork", Value::Bool(true)),
@@ -1627,8 +1635,8 @@ pub struct BuildParams<'a> {
     pub proxy_port: u16,
     /// The Unix socket of the build's proxy, in a directory of its own
     /// that the unit sees read-only.
-    /// Absent only for the compile step of a Rust build, which has no
-    /// network and no proxy.
+    /// Absent only for the compile step of a Rust or Elixir build, which
+    /// has no network and no proxy.
     pub proxy_socket: Option<&'a Path>,
     /// That directory; absent when the socket is.
     pub proxy_dir: Option<Checked<'a>>,
@@ -1654,6 +1662,8 @@ pub struct BuildParams<'a> {
     pub resolve: Option<&'a str>,
     /// Set exactly for the procedure `rust_cargo`.
     pub rust: Option<RustUnit<'a>>,
+    /// Set exactly for the procedure `elixir_mix`.
+    pub elixir: Option<ElixirUnit<'a>>,
 }
 
 /// What a Rust build unit needs besides the common parts: the checked
@@ -1681,17 +1691,24 @@ fn target_dir_name(profile: &str) -> &str {
     if profile == "dev" { "debug" } else { profile }
 }
 
-/// `watch-disk <bytes> <scratch> <environment> -- <command>`: a command
-/// that is stopped when the two directories a Rust build writes to hold
-/// more than the limit together, or when the disk is nearly full.
-fn watched(p: &BuildParams<'_>, rust: &RustUnit<'_>, command: Vec<String>) -> Vec<String> {
-    let mut argv = vec![
-        "watch-disk".to_owned(),
-        rust.disk_bytes.to_string(),
+/// `watch-disk [<kind>] <bytes> <scratch> <environment> -- <command>`: a
+/// command that is stopped when the two directories a Rust or Elixir build
+/// writes to hold more than the limit together, or when the disk is nearly
+/// full.
+pub(crate) fn watched(
+    p: &BuildParams<'_>,
+    kind: Kind,
+    disk_bytes: u64,
+    command: Vec<String>,
+) -> Vec<String> {
+    let mut argv = vec!["watch-disk".to_owned()];
+    argv.extend(kind.word());
+    argv.extend([
+        disk_bytes.to_string(),
         path_text(p.build_dir.path),
         path_text(p.environment.path),
         "--".to_owned(),
-    ];
+    ]);
     argv.extend(command);
     argv
 }
@@ -1791,7 +1808,8 @@ fn rust_commands(
             let mut argv = vec![launcher.clone()];
             argv.extend(watched(
                 p,
-                rust,
+                Kind::Rust,
+                rust.disk_bytes,
                 vec![
                     cargo,
                     "fetch".to_owned(),
@@ -1847,8 +1865,8 @@ fn rust_commands(
                 target,
             ];
             Ok(vec![
-                exec(watched(p, rust, build)),
-                exec(watched(p, rust, install)),
+                exec(watched(p, Kind::Rust, rust.disk_bytes, build)),
+                exec(watched(p, Kind::Rust, rust.disk_bytes, install)),
             ])
         }
     }
@@ -1986,6 +2004,7 @@ fn build_commands(p: &BuildParams<'_>) -> Result<Vec<Exec>, String> {
             Ok(vec![step(install), step(restore)])
         }
         Procedure::RustCargo => Err("a Rust build is made by `rust_commands`".to_owned()),
+        Procedure::ElixirMix => Err("an Elixir build is made by `unit_elixir`".to_owned()),
     }
 }
 
@@ -2040,6 +2059,13 @@ fn build_environment(p: &BuildParams<'_>) -> Vec<String> {
         }
         return env;
     }
+    if let Some(elixir) = &p.elixir {
+        let mut env = unit_elixir::environment(p, elixir);
+        if !elixir.compiles() {
+            env.extend(proxy_variables(p.proxy_port));
+        }
+        return env;
+    }
     match p.procedure {
         Procedure::PythonUvLock | Procedure::PythonPylock => {
             env.push(format!("UV_CACHE_DIR={}", dir("cache")));
@@ -2075,7 +2101,7 @@ fn build_environment(p: &BuildParams<'_>) -> Vec<String> {
             env.push(format!("R_LIBS_SITE={}", dir("bootstrap-lib")));
             env.push(format!("R_LIBS_USER={}", dir("bootstrap-lib")));
         }
-        Procedure::RustCargo => {}
+        Procedure::RustCargo | Procedure::ElixirMix => {}
     }
     env
 }
@@ -2154,10 +2180,27 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
             return Err("a resolution has no steps and no bundle".to_owned());
         }
     }
+    if p.elixir.is_some() != (p.procedure == Procedure::ElixirMix) {
+        return Err("an Elixir build, and no other, names its toolchain".to_owned());
+    }
+    if let Some(elixir) = &p.elixir {
+        if !p.steps.is_empty() || p.bundle.is_some() || p.resolve.is_some() || p.rust.is_some() {
+            return Err("an Elixir build has no steps and no bundle".to_owned());
+        }
+        let start = elixir.start;
+        if elixir.toolchain().map(|dir| dir.path)
+            != [&start.elixir_dir, &start.erlang_dir, &start.mix_home].map(PathBuf::as_path)
+        {
+            return Err("the toolchain is not the one the request names".to_owned());
+        }
+        check_elixir_start(start, p.interpreter, &[])?;
+    }
+    // The second phase of a Rust or Elixir build, which has no proxy.
     let compile_only = p
         .rust
         .as_ref()
-        .is_some_and(|rust| rust.start.phase == RustPhase::Compile);
+        .is_some_and(|rust| rust.start.phase == RustPhase::Compile)
+        || p.elixir.as_ref().is_some_and(ElixirUnit::compiles);
     let mut commands: Vec<Exec> = match &p.rust {
         Some(rust) => {
             if p.procedure != Procedure::RustCargo
@@ -2194,10 +2237,17 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
         None if p.procedure == Procedure::RustCargo => {
             return Err("a Rust build names its selection".to_owned());
         }
-        None => build_commands(p)?
-            .into_iter()
-            .map(|command| with_relay(host, p, command, None))
-            .collect::<Result<_, _>>()?,
+        None => match &p.elixir {
+            Some(elixir) if elixir.compiles() => unit_elixir::compile_commands(host, p, elixir),
+            Some(elixir) => {
+                let fetch = unit_elixir::fetch_command(host, p, elixir);
+                vec![with_relay(host, p, fetch, None)?]
+            }
+            None => build_commands(p)?
+                .into_iter()
+                .map(|command| with_relay(host, p, command, None))
+                .collect::<Result<_, _>>()?,
+        },
     };
     for (n, step) in p.steps.iter().enumerate() {
         let command = Exec {
@@ -2207,18 +2257,25 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
         };
         commands.push(with_relay(host, p, command, Some((n + 1, step)))?);
     }
-    let root = interpreter_root(p.interpreter);
-    // A Rust build has no use for uv.
+    // Elixir's own directory is shown to the compile phase alone.
+    let root = match &p.elixir {
+        Some(_) => None,
+        None => interpreter_root(p.interpreter),
+    };
+    let mix_program = p.elixir.as_ref().map(|_| unit_elixir::mix_program(host));
     let mut extra: Vec<&Path> = vec![&host.launcher];
-    if p.rust.is_none() {
-        extra.push(p.uv);
+    match &mix_program {
+        Some(program) => extra.push(program),
+        // A Rust build has no use for uv.
+        None if p.rust.is_none() => extra.push(p.uv),
+        None => {}
     }
     // The bundle, read-only, for the plan's steps alone.
     if let Some(bundle) = &p.bundle {
         extra.push(bundle.path);
     }
     // The directory of the proxy's socket, and nothing else of the
-    // runtime directory. The second phase of a Rust build has no proxy.
+    // runtime directory.
     if let Some(proxy_dir) = &p.proxy_dir
         && !compile_only
     {
@@ -2253,16 +2310,20 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
     {
         environment.push(format!("CURL_CA_BUNDLE={}", file.display()));
     }
+    let elixir_unset = p.elixir.as_ref().map(|_| unit_elixir::unset(&environment));
     let writable = vec![Bind::same(p.build_dir.path), Bind::same(p.environment.path)];
     let mut read_only = read_only_binds(&extra, None);
     // The whole toolchain is the sysroot (RS-44), shown by name even where
-    // `/usr` holds it.
-    if let Some(rust) = &p.rust
-        && !read_only
-            .iter()
-            .any(|b| Path::new(&b.source) == rust.toolchain.path)
-    {
-        read_only.push(Bind::same(rust.toolchain.path));
+    // `/usr` holds it. The three directories of an Elixir toolchain likewise.
+    let mut toolchain: Vec<&Path> = Vec::new();
+    toolchain.extend(p.rust.as_ref().map(|rust| rust.toolchain.path));
+    if let Some(elixir) = p.elixir.as_ref().filter(|elixir| elixir.compiles()) {
+        toolchain.extend([elixir.elixir.path, elixir.erlang.path, elixir.mix_home.path]);
+    }
+    for dir in toolchain {
+        if !read_only.iter().any(|b| Path::new(&b.source) == dir) {
+            read_only.push(Bind::same(dir));
+        }
     }
     let timeout = u64::try_from(p.timeout.as_micros()).unwrap_or(u64::MAX);
     let mut properties = vec![
@@ -2280,12 +2341,16 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
         prop(
             "WorkingDirectory",
             // A Rust build starts in `home`, so that Cargo looks for its
-            // configuration there and not in the bundle's directory.
-            s(path_text(&p.build_dir.path.join(if p.rust.is_some() {
-                "home"
-            } else {
-                "project"
-            }))),
+            // configuration there and not in the bundle's directory. The
+            // fetch of an Elixir build reads nothing from where it starts;
+            // Mix takes the project it is started in.
+            s(path_text(&p.build_dir.path.join(
+                if p.rust.is_some() || (p.elixir.is_some() && !compile_only) {
+                    "home"
+                } else {
+                    "project"
+                },
+            ))),
         ),
         prop("Environment", Value::List(environment)),
         prop("StandardInputFileDescriptor", Value::Fd(Handle::Null)),
@@ -2314,6 +2379,9 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
             ));
         }
     }
+    if let Some(names) = elixir_unset {
+        properties.push(prop("UnsetEnvironment", Value::List(names)));
+    }
     properties.extend(sandbox(
         p.user,
         read_only,
@@ -2321,10 +2389,10 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
         tmp_size(p.memory_bytes),
     ));
     properties.extend(limits(p.cpu, p.memory_bytes, None));
-    properties.extend(if compile_only {
-        compile_network()
-    } else {
-        build_network()
+    properties.extend(match (compile_only, &p.elixir) {
+        (true, Some(_)) => unit_elixir::compile_network(),
+        (true, None) => compile_network(),
+        (false, _) => build_network(),
     });
     Ok(Unit {
         name: host.prefix.build_unit(p.build_id),
@@ -2489,12 +2557,12 @@ pub fn render<'a>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use openseat_types::units::ByteSize;
     use std::os::fd::AsFd;
 
-    fn host() -> Host {
+    pub(crate) fn host() -> Host {
         Host {
             launcher: "/usr/lib/openseat/openseat-helper".into(),
             addresses: vec![
@@ -2562,7 +2630,7 @@ mod tests {
     }
 
     /// A checked directory, with numbers a test can recognise.
-    fn dir(path: &'static str, device: u64, inode: u64) -> Checked<'static> {
+    pub(crate) fn dir(path: &'static str, device: u64, inode: u64) -> Checked<'static> {
         Checked {
             path: Path::new(path),
             device,
@@ -2570,7 +2638,7 @@ mod tests {
         }
     }
 
-    fn binds(unit: &Unit, name: &str) -> Vec<String> {
+    pub(crate) fn binds(unit: &Unit, name: &str) -> Vec<String> {
         match unit.get(name) {
             Some(Value::Binds(binds)) => binds.iter().map(|b| b.source.clone()).collect(),
             other => panic!("{name}: {other:?}"),
@@ -3054,7 +3122,7 @@ mod tests {
         }
     }
 
-    fn families_of(unit: &Unit) -> Vec<String> {
+    pub(crate) fn families_of(unit: &Unit) -> Vec<String> {
         match unit.get("RestrictAddressFamilies") {
             Some(Value::Filter { allow: true, names }) => names.clone(),
             other => panic!("RestrictAddressFamilies: {other:?}"),
@@ -3438,7 +3506,7 @@ mod tests {
 
     /// A build's command as it was before the check of the unit's
     /// directories was put in front: the helper, `relay`, and the rest.
-    fn after_relay(command: &Exec) -> Exec {
+    pub(crate) fn after_relay(command: &Exec) -> Exec {
         let at = command
             .argv
             .iter()
@@ -3453,7 +3521,10 @@ mod tests {
         }
     }
 
-    fn build_params<'a>(procedure: Procedure, repository: Option<&'a str>) -> BuildParams<'a> {
+    pub(crate) fn build_params<'a>(
+        procedure: Procedure,
+        repository: Option<&'a str>,
+    ) -> BuildParams<'a> {
         BuildParams {
             steps: &[],
             bundle: None,
@@ -3484,10 +3555,14 @@ mod tests {
             renv_version: "1.1.5",
             resolve: None,
             rust: None,
+            elixir: None,
         }
     }
 
-    fn plan_step(command: &[&str], env: &[(&str, &str)]) -> openseat_types::plan::PlanStep {
+    pub(crate) fn plan_step(
+        command: &[&str],
+        env: &[(&str, &str)],
+    ) -> openseat_types::plan::PlanStep {
         openseat_types::plan::PlanStep {
             command: command.iter().map(|c| (*c).to_owned()).collect(),
             env: env
@@ -4465,14 +4540,14 @@ mod tests {
         build(&host(), &params)
     }
 
-    fn exec_of(unit: &Unit) -> Vec<Exec> {
+    pub(crate) fn exec_of(unit: &Unit) -> Vec<Exec> {
         match unit.get("ExecStartEx") {
             Some(Value::Exec(commands)) => commands.clone(),
             other => panic!("{other:?}"),
         }
     }
 
-    fn environment_of(unit: &Unit) -> Vec<String> {
+    pub(crate) fn environment_of(unit: &Unit) -> Vec<String> {
         match unit.get("Environment") {
             Some(Value::List(env)) => env.clone(),
             other => panic!("{other:?}"),

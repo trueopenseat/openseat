@@ -24,8 +24,9 @@ use openseat_helper::volumes::{
 };
 use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::{
-    HelperErrorCode, MAX_FRAME, Operation, Outcome, PROTOCOL_VERSION, Procedure, Reply, Request,
-    Response, RustPhase, RustStart, UnitInfo, UnitState, encode_frame, read_frame,
+    BuildPhase, ElixirStart, HelperErrorCode, MAX_FRAME, Operation, Outcome, PROTOCOL_VERSION,
+    Procedure, Reply, Request, Response, RustPhase, RustStart, UnitInfo, UnitState, encode_frame,
+    read_frame,
 };
 use openseat_types::id::{BuildId, BundleId, InstanceId, SpaceId, VolumeId};
 use openseat_types::paths::Prefix;
@@ -1953,6 +1954,7 @@ fn rust_start(
         environment_key: key.to_owned(),
         procedure: Procedure::RustCargo,
         proxy_port: 3128,
+        elixir: None,
         rust: Some(RustStart {
             phase,
             toolchain_dir: toolchain.0.clone(),
@@ -2261,6 +2263,306 @@ fn a_toolchain_directory_is_refused_unless_it_is_one_and_lies_outside_the_hubs()
     world.done(start(&good));
 }
 
+/// An Elixir toolchain beneath `parent`: `elixir`, `erlang` and `mix`, as
+/// the operator lists it.
+fn elixir_toolchain(parent: &Path) -> openseat_types::config::ElixirInterpreter {
+    for dir in [
+        "elixir/bin",
+        "elixir/lib",
+        "erlang/bin",
+        "erlang/lib",
+        "mix/archives",
+        "mix/elixir",
+    ] {
+        std::fs::create_dir_all(parent.join(dir)).unwrap();
+    }
+    std::fs::write(parent.join("elixir/bin/elixir"), b"").unwrap();
+    std::fs::write(parent.join("erlang/bin/erl"), b"").unwrap();
+    openseat_types::config::ElixirInterpreter {
+        version: "1.18.4".into(),
+        path: parent.join("elixir/bin/elixir"),
+        erlang: parent.join("erlang"),
+        mix_home: parent.join("mix"),
+    }
+}
+
+/// The request for a toolchain, by the real places the Hub finds.
+fn elixir_start(
+    build: BuildId,
+    key: &str,
+    dir: &Path,
+    listed: &openseat_types::config::ElixirInterpreter,
+    phase: BuildPhase,
+) -> Operation {
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap();
+    let above = |path: &Path| real(path).ancestors().nth(2).unwrap().to_path_buf();
+    Operation::StartBuild {
+        steps: Vec::new(),
+        bundle_path: None,
+        build_id: build,
+        lockfile: dir.join("project/mix.lock"),
+        interpreter_path: real(&listed.path),
+        environment_key: key.to_owned(),
+        procedure: Procedure::ElixirMix,
+        proxy_port: 3128,
+        rust: None,
+        elixir: Some(ElixirStart {
+            phase,
+            elixir_dir: above(&listed.path),
+            erlang_dir: above(&listed.erlang.join("bin/erl")),
+            mix_home: real(&listed.mix_home),
+            release: None,
+            assets: None,
+        }),
+    }
+}
+
+fn change_elixir(mut operation: Operation, change: impl FnOnce(&mut ElixirStart)) -> Operation {
+    if let Operation::StartBuild {
+        elixir: Some(start),
+        interpreter_path,
+        ..
+    } = &mut operation
+    {
+        change(start);
+        *interpreter_path = start.elixir_dir.join("bin/elixir");
+    }
+    operation
+}
+
+/// A prepared Elixir build in a world whose helper lists `toolchains`.
+fn elixir_build(
+    toolchains: Vec<openseat_types::config::ElixirInterpreter>,
+) -> (World, BuildId, String, PathBuf) {
+    let world = World::with(|policy| {
+        policy.elixir = toolchains;
+        policy.elixir_builds = openseat_types::config::ElixirBuildsConfig {
+            timeout: openseat_types::units::Duration::from_mins(20),
+            memory: ByteSize::from_gib(3),
+            cpu: 1.5,
+            disk: ByteSize::from_gib(6),
+            concurrent: 1,
+        };
+    });
+    let (build, key, dir) = hub_build(&world, "mix.lock");
+    world.done(Operation::PrepareBuild {
+        build_id: build,
+        environment_key: key.clone(),
+    });
+    (world, build, key, dir)
+}
+
+#[test]
+fn an_elixir_build_takes_its_own_limits_and_its_compile_no_proxy() {
+    let tools = tempfile::tempdir().unwrap();
+    let listed = elixir_toolchain(tools.path());
+    let (world, build, key, dir) = elixir_build(vec![listed.clone()]);
+    let start = |phase| elixir_start(build, &key, &dir, &listed, phase);
+    world.refused(start(BuildPhase::Fetch), Refused, "proxy's socket");
+    let (_proxy_dir, _proxy) = hub_proxy(&world, build);
+    world.done(start(BuildPhase::Fetch));
+    // The Hub releases the first unit, and the proxy's directory goes.
+    world.done(Operation::Stop {
+        unit: build_unit(build),
+        grace_ms: 0,
+    });
+    std::fs::remove_dir_all(world.run.join("b")).unwrap();
+    world.done(start(BuildPhase::Compile));
+
+    let started = world.started();
+    assert_eq!(started.len(), 2);
+    for started in &started {
+        let unit = &started.unit;
+        assert_eq!(unit.name, build_unit(build));
+        assert_eq!(unit.get("MemoryMax"), Some(&Value::U64(3 << 30)));
+        assert_eq!(unit.get("CPUQuotaPerSecUSec"), Some(&Value::U64(1_500_000)));
+        assert_eq!(
+            unit.get("TimeoutStartUSec"),
+            Some(&Value::U64(1_200_000_000))
+        );
+        let text = format!("{:?}", unit.get("ExecStartEx"));
+        assert!(text.contains(&(6u64 << 30).to_string()), "{text}");
+    }
+    // The first program of each command of the compile looks for the very
+    // directories the helper opened; the fetch is not shown them.
+    let text = |n: usize| format!("{:?}", started[n].unit.properties);
+    for name in ["elixir", "erlang", "mix"] {
+        let path = std::fs::canonicalize(tools.path().join(name)).unwrap();
+        let argument = &mounted_list(&[&path])[0];
+        assert_eq!(text(1).matches(argument.as_str()).count(), 4, "{argument}");
+        assert!(!text(0).contains(path.to_str().unwrap()));
+    }
+}
+
+#[test]
+fn the_helper_refuses_a_toolchain_it_does_not_list() {
+    let tools = tempfile::tempdir().unwrap();
+    let place = |name: &str| {
+        let parent = tools.path().join(name);
+        std::fs::create_dir(&parent).unwrap();
+        elixir_toolchain(&parent)
+    };
+    let (one, two, unlisted) = (place("one"), place("two"), place("unlisted"));
+    let gone = openseat_types::config::ElixirInterpreter {
+        path: tools.path().join("gone/bin/elixir"),
+        ..place("rest")
+    };
+    let (world, build, key, dir) = elixir_build(vec![gone, one.clone(), two.clone()]);
+    let start = |listed| elixir_start(build, &key, &dir, listed, BuildPhase::Compile);
+    let word = "[[interpreters.elixir]]";
+    world.refused(start(&unlisted), Refused, word);
+    // Each part alone, and the parts of two entries mixed.
+    for other in [&unlisted, &two] {
+        let from = |start: &Operation| match start {
+            Operation::StartBuild {
+                elixir: Some(start),
+                ..
+            } => start.clone(),
+            _ => unreachable!(),
+        };
+        let other = from(&start(other));
+        let change = |change: &dyn Fn(&mut ElixirStart)| {
+            world.refused(change_elixir(start(&one), change), Refused, word);
+        };
+        change(&|e| e.elixir_dir = other.elixir_dir.clone());
+        change(&|e| e.erlang_dir = other.erlang_dir.clone());
+        change(&|e| e.mix_home = other.mix_home.clone());
+    }
+    // By another program of the listed directory, and by a name that is
+    // refused before the disk is looked at.
+    let mut program = start(&one);
+    if let Operation::StartBuild {
+        interpreter_path, ..
+    } = &mut program
+    {
+        interpreter_path.set_file_name("mix");
+    }
+    world.refused(program, Invalid, "bin/elixir");
+    for name in ["--eval", "a b", "A", "a\n"] {
+        world.refused(
+            change_elixir(start(&one), |e| e.release = Some(name.into())),
+            Invalid,
+            "`release`",
+        );
+        world.refused(
+            change_elixir(start(&one), |e| e.assets = Some(name.into())),
+            Invalid,
+            "`assets`",
+        );
+    }
+    let data = world.data.join("builds");
+    world.refused(
+        change_elixir(start(&one), |e| e.mix_home = data.clone()),
+        Invalid,
+        "Hub's own",
+    );
+    // Not one of the interpreters of the other kinds either.
+    let mut python = start_build(&world, build, &key, &dir, "mix.lock");
+    if let Operation::StartBuild {
+        interpreter_path, ..
+    } = &mut python
+    {
+        *interpreter_path = std::fs::canonicalize(&one.path).unwrap();
+    }
+    world.refused(python, Invalid, "not a configured interpreter");
+    assert!(world.started().is_empty());
+    world.done(start(&two));
+}
+
+/// The configuration may name links, as `/usr/bin/elixir` is one; the
+/// request names where they lead.
+#[test]
+fn a_linked_elixir_is_taken_at_its_real_place_only() {
+    let tools = tempfile::tempdir().unwrap();
+    let real = tools.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let toolchain = elixir_toolchain(&real);
+    let usr = tools.path().join("usr");
+    std::fs::create_dir_all(usr.join("bin")).unwrap();
+    symlink(&toolchain.path, usr.join("bin/elixir")).unwrap();
+    symlink("../../real/erlang/bin/erl", usr.join("bin/erl")).unwrap();
+    symlink(&toolchain.mix_home, usr.join("mix")).unwrap();
+    let listed = openseat_types::config::ElixirInterpreter {
+        version: "1.18".into(),
+        path: usr.join("bin/elixir"),
+        erlang: usr.clone(),
+        mix_home: usr.join("mix"),
+    };
+    let (world, build, key, dir) = elixir_build(vec![listed.clone()]);
+    let start = || elixir_start(build, &key, &dir, &listed, BuildPhase::Compile);
+    // By the link's name nothing is mounted: what it leads to can change.
+    for change in [
+        (|e, usr| e.elixir_dir = usr) as fn(&mut ElixirStart, PathBuf),
+        |e, usr| e.erlang_dir = usr,
+        |e, usr| e.mix_home = usr.join("mix"),
+    ] {
+        world.refused(
+            change_elixir(start(), |e| change(e, usr.clone())),
+            Refused,
+            "[[interpreters.elixir]]",
+        );
+    }
+    assert!(world.started().is_empty());
+    world.done(start());
+    // The entry leads elsewhere now, and the request does not follow it.
+    let earlier = start();
+    let other = tools.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let other = elixir_toolchain(&other);
+    std::fs::remove_file(usr.join("bin/elixir")).unwrap();
+    symlink(&other.path, usr.join("bin/elixir")).unwrap();
+    world.refused(earlier, Refused, "[[interpreters.elixir]]");
+}
+
+#[test]
+fn an_elixir_toolchain_is_one_and_lies_outside_the_hubs() {
+    let tools = tempfile::tempdir().unwrap();
+    let place = |name: &str| {
+        let parent = tools.path().join(name);
+        std::fs::create_dir(&parent).unwrap();
+        elixir_toolchain(&parent)
+    };
+    // A home with a program in `~/bin` is no installation.
+    let bare = place("bare");
+    std::fs::remove_dir(tools.path().join("bare/elixir/lib")).unwrap();
+    let no_erlang = place("no-erlang");
+    std::fs::remove_dir(tools.path().join("no-erlang/erlang/lib")).unwrap();
+    let linked = place("linked");
+    std::fs::remove_dir(tools.path().join("linked/mix/archives")).unwrap();
+    symlink("/etc", tools.path().join("linked/mix/archives")).unwrap();
+    let good = place("good");
+    let keys = tools.path().join("keys");
+    std::fs::create_dir(&keys).unwrap();
+    let in_keys = elixir_toolchain(&keys);
+    let list = vec![
+        bare.clone(),
+        no_erlang.clone(),
+        linked.clone(),
+        in_keys.clone(),
+        good.clone(),
+    ];
+    let world = World::with(|policy| {
+        policy.elixir = list;
+        policy.keys_dir = keys.clone();
+    });
+    let (build, key, dir) = hub_build(&world, "mix.lock");
+    world.done(Operation::PrepareBuild {
+        build_id: build,
+        environment_key: key.clone(),
+    });
+    let start = |listed| elixir_start(build, &key, &dir, listed, BuildPhase::Compile);
+    for (listed, word) in [
+        (&bare, "`lib`"),
+        (&no_erlang, "`lib`"),
+        (&linked, "`archives`"),
+        (&in_keys, "Hub's own"),
+    ] {
+        world.refused(start(listed), Refused, word);
+    }
+    assert!(world.started().is_empty());
+    world.done(start(&good));
+}
+
 fn start_build(world: &World, build: BuildId, key: &str, dir: &Path, lockfile: &str) -> Operation {
     let _ = world;
     Operation::StartBuild {
@@ -2273,6 +2575,7 @@ fn start_build(world: &World, build: BuildId, key: &str, dir: &Path, lockfile: &
         procedure: Procedure::PythonUvLock,
         proxy_port: 3128,
         rust: None,
+        elixir: None,
     }
 }
 
@@ -12067,4 +12370,66 @@ fn another_file_system_in_a_volume_is_not_entered() {
     assert!(inner.join("file").exists());
     drop(mount);
     world.done(remove);
+}
+
+/// `watch-disk` as a command of an Elixir build's unit runs it.
+fn watch_elixir(kind: &str, limit: u64, dir: &Path, script: &str) -> std::process::Output {
+    use std::os::unix::process::CommandExt;
+    std::process::Command::new(env!("CARGO_BIN_EXE_openseat-helper"))
+        .args(["watch-disk", kind, &limit.to_string()])
+        .arg(dir)
+        .args(["--", "/bin/sh", "-c", script])
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .uid(HUB.uid)
+        .gid(HUB.gid)
+        .output()
+        .unwrap()
+}
+
+/// What a command of an Elixir build started and left running would still
+/// run beside the next one, and beside `openseat-mix finish` last of all.
+#[test]
+fn nothing_a_command_of_an_elixir_build_started_outlives_it() {
+    let dir = tempfile::tempdir().unwrap();
+    chown(dir.path(), HUB);
+    // In a session of its own, its parent gone, deaf to every signal it can
+    // refuse, and with a child of its own.
+    let script = "setsid sh -c 'trap \"\" TERM HUP INT; echo $$ >> \"$0/pids\"; \
+                  sh -c \"echo \\$\\$ >> $0/pids; while :; do sleep 0.05; done\" & \
+                  while :; do sleep 0.05; done' \"$0\" > /dev/null 2>&1 & \
+                  while [ \"$(wc -l < \"$0/pids\" 2>/dev/null || echo 0)\" -lt 2 ]; do sleep 0.02; done";
+    let output = watch_elixir("elixir-1", 1 << 30, dir.path(), script);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let pids = std::fs::read_to_string(dir.path().join("pids")).unwrap();
+    assert_eq!(pids.lines().count(), 2, "{pids}");
+    for pid in pids.lines() {
+        assert!(!Path::new("/proc").join(pid).exists(), "{pid} still runs");
+    }
+}
+
+#[test]
+fn a_failed_command_of_an_elixir_build_is_named_and_so_is_its_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    chown(dir.path(), HUB);
+    let run = |kind: &str, script: &str| {
+        let output = watch_elixir(kind, 1 << 30, dir.path(), script);
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.code(), said)
+    };
+    for step in 1..=5 {
+        let kind = format!("elixir-{step}");
+        assert_eq!(run(&kind, "exit 0").0, Some(0));
+        for script in ["exit 1", "exit 89", "exit 93", "kill -KILL $$"] {
+            assert_eq!(run(&kind, script).0, Some(90 + step), "{kind}: {script}");
+        }
+    }
+    // The fetch is one command and says itself what failed.
+    assert_eq!(run("elixir-fetch", "exit 1").0, Some(1));
+    let said = run("elixir-1", "exit 0").1;
+    assert!(said.contains("openseat: peak scratch "), "{said}");
+    assert!(!said.contains("crates"), "{said}");
+    for kind in ["elixir-0", "elixir-6", "elixir", "rust"] {
+        assert_eq!(run(kind, "exit 0").0, Some(2), "{kind}");
+    }
 }
