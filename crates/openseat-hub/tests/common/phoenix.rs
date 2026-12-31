@@ -510,13 +510,15 @@ pub fn no_other_origin(site: &Site) {
 
 /// The visitor of the signed session, and the table, outlive the instance
 /// and the version. A page that is open meanwhile connects again by itself.
-/// `replaced` is told the instance that was replaced by the restart.
-pub fn stays_signed_in(site: &Site, replaced: impl Fn(&Site, &str)) {
+/// `replaced` is told the instance that the restart replaces, and when it was
+/// asked for.
+pub fn stays_signed_in(site: &Site, replaced: impl Fn(&Site, &str, Instant)) {
     let first = site.browse("visit");
     assert_eq!(first["visits"], "1", "{first}");
     let old = first["instance"].as_str().unwrap().to_owned();
+    let asked = Instant::now();
     site.cli(&["restart", "--space", SPACE], None).ok();
-    replaced(site, &old);
+    replaced(site, &old, asked);
 
     let restarted = site.browse("visit");
     assert_ne!(restarted["instance"], old.as_str(), "{restarted}");

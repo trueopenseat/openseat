@@ -17,8 +17,20 @@ mod standin;
 mod world;
 
 use phoenix::{Site, with_a_browser};
-use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+/// Whether a process of this instance runs. Its command line does not name
+/// the instance; its environment does.
+fn runs(instance: &str) -> bool {
+    let named = format!("OPENSEAT_INSTANCE={instance}");
+    std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+        std::fs::read(entry.path().join("environ")).is_ok_and(|environment| {
+            environment
+                .split(|byte| *byte == 0)
+                .any(|one| one == named.as_bytes())
+        })
+    })
+}
 
 #[test]
 fn a_phoenix_project_deploys_and_its_liveview_counts() {
@@ -46,20 +58,17 @@ fn a_visitor_stays_signed_in_over_a_restart_and_a_new_version() {
         return;
     };
     let site = Site::deployed(&tools, &phoenix::soon_replaced());
-    phoenix::stays_signed_in(&site, |site, old| {
-        let since = Instant::now();
-        let runs = || {
-            let found = Command::new("pgrep").args(["-f", old]).output().unwrap();
-            !found.stdout.is_empty()
-        };
-        while runs() {
+    phoenix::stays_signed_in(&site, |site, old, asked| {
+        // The Hub kills after the grace, which began after `asked`.
+        while runs(old) {
             assert!(
-                since.elapsed() < phoenix::STOP_GRACE,
+                asked.elapsed() < phoenix::STOP_GRACE,
                 "{old} was killed, not ended by SIGTERM:\n{}",
                 site.log_of(old)
             );
             std::thread::sleep(Duration::from_millis(100));
         }
+        eprintln!("MEASURED: ended {:?} after the restart", asked.elapsed());
         let log = site.log_of(old);
         assert!(log.contains("SIGTERM received - shutting down"), "{log}");
     });

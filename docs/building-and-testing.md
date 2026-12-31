@@ -56,6 +56,19 @@ The tests need:
     from a repository that the tests start themselves. The end-to-end test
     of an application on the Hub, `crates/openseat-hub/tests/e2e_elixir.rs`,
     needs the same.
+*   **esbuild, tailwind and the internet**, for the tests of a real Phoenix
+    project (`crates/openseat-hub/tests/e2e_browser_elixir.rs`, and
+    `e2e_systemd_elixir.rs` on a host). They also need the Elixir above and
+    the browser below. `OPENSEAT_TEST_ESBUILD` and `OPENSEAT_TEST_TAILWIND`
+    name the programs, which `scripts/install-elixir.sh` installs too; each
+    file's name ends with its version. The packages come from `repo.hex.pm`
+    and `github.com` through the Hub's own build proxy, which connects to
+    them directly, on port 443. The Hub runs
+    `/usr/lib/openseat/openseat-mix`: put it there on a test machine with
+    `sudo install -D target/debug/openseat-mix /usr/lib/openseat/openseat-mix`
+    (`scripts/host-tests.sh` does it by itself). Without one of these the
+    tests fail; `OPENSEAT_SKIP_PHOENIX_TESTS=1` skips them and says so. In CI
+    they run where the other slow tests do, never on a push.
 *   **Node with Playwright and its Chromium**, for the tests in a browser
     (`crates/openseat-hub/tests/e2e_browser*.rs`). Without them they fail;
     `OPENSEAT_SKIP_BROWSER_TESTS=1` skips them and says so.
@@ -76,7 +89,7 @@ systemd as the service manager and a running `openseat-helper`. They are
 `tests/g3_isolation.rs`, `tests/host_rust.rs` and `tests/host_elixir.rs` of
 `openseat-exec` (the hostile fixture of
 acceptance test G-3 is in `tests/fixtures/hostile/`), and
-`tests/e2e_systemd.rs` of `openseat-hub`. On a machine without systemd they
+`tests/e2e_systemd*.rs` of `openseat-hub`. On a machine without systemd they
 fail. They do not skip themselves, because a security test that is silently
 skipped looks like one that passed. Setting the variable to `1` says by
 name that they are not run; each then reports that it was skipped.
