@@ -10,8 +10,11 @@
 
 pub mod cargo_lock;
 pub mod elf;
+pub mod elixir_mix;
+pub mod elixir_toolchain;
 pub mod interpreters;
 pub mod lock_hosts;
+pub mod mix_lock;
 pub mod prebuilt;
 pub mod python_uv;
 pub mod r_renv;
@@ -24,6 +27,7 @@ use crate::backend::{
 use crate::build_proxy::{BuildProxy, ProxyReport};
 use crate::logs;
 use crate::proc::KillGroupOnDrop;
+use openseat_types::config::{ElixirInterpreter, ElixirTool};
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{BuildId, SpaceId};
 use openseat_types::paths::Layout;
@@ -158,6 +162,9 @@ pub struct KeyInput<'a> {
     /// what it was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rust: Option<RustKey<'a>>,
+    /// What only an Elixir environment's key covers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elixir: Option<ElixirKey<'a>>,
 }
 
 /// The parts of a Rust environment's key besides the common ones.
@@ -172,6 +179,29 @@ pub struct RustKey<'a> {
     /// The vendor directory, or empty.
     pub vendor: &'a str,
     pub registries: &'a [String],
+}
+
+/// The parts of an Elixir environment's key besides the common ones. The
+/// version of Elixir itself is [`KeyInput::tool_version`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ElixirKey<'a> {
+    /// The platform's C library: `glibc 2.39`, or `none`.
+    pub libc: &'a str,
+    /// The digest of the sources a build copies.
+    pub source: &'a str,
+    /// The version of Erlang/OTP, and the directory it is in: the release
+    /// contains a copy of it.
+    pub otp: &'a str,
+    pub erlang_path: &'a str,
+    pub hex: &'a str,
+    /// The SHA-256 of Rebar.
+    pub rebar: &'a str,
+    /// The name, the version and the SHA-256 of each asset tool.
+    pub tools: &'a [[&'a str; 3]],
+    /// The release to build, or empty.
+    pub release: &'a str,
+    /// The task that builds the assets, or empty.
+    pub assets: &'a str,
 }
 
 /// The environment key: SHA-256, as lower-case hexadecimal, over the parts
@@ -196,6 +226,9 @@ pub fn environment_key(input: &KeyInput<'_>) -> String {
     part("platform.arch", &input.platform.arch);
     if let Some(rust) = &input.rust {
         part("platform.libc", rust.libc);
+    }
+    if let Some(elixir) = &input.elixir {
+        part("platform.libc", elixir.libc);
     }
     if let Some(image) = input.image {
         part("platform.image", image);
@@ -224,6 +257,21 @@ pub fn environment_key(input: &KeyInput<'_>) -> String {
         for registry in rust.registries {
             part("registry", registry);
         }
+    }
+    if let Some(elixir) = &input.elixir {
+        part("source", elixir.source);
+        part("erlang.version", elixir.otp);
+        part("erlang.path", elixir.erlang_path);
+        part("hex", elixir.hex);
+        part("rebar", elixir.rebar);
+        part("tools", &elixir.tools.len().to_string());
+        for [name, version, sha256] in elixir.tools {
+            part("tool.name", name);
+            part("tool.version", version);
+            part("tool.sha256", sha256);
+        }
+        part("release", elixir.release);
+        part("assets", elixir.assets);
     }
     hex(&hasher.finalize())
 }
@@ -285,7 +333,8 @@ pub struct EnvRecord {
 pub fn kind_uses_libc(kind: EnvKind) -> bool {
     match kind {
         EnvKind::PythonUvLock | EnvKind::PythonPylock | EnvKind::RRenv => false,
-        EnvKind::RustCargo | EnvKind::PrebuiltBinary => true,
+        // A release holds the host's own build of Erlang.
+        EnvKind::RustCargo | EnvKind::PrebuiltBinary | EnvKind::ElixirMix => true,
     }
 }
 
@@ -341,6 +390,32 @@ impl RustLimits {
     }
 }
 
+/// What one Elixir build may use: the keys of `[builds.elixir]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ElixirLimits {
+    /// One time limit for the fetch and the compile together.
+    pub timeout: Duration,
+    /// The processors the build may use.
+    pub cpu: f64,
+    /// Bytes of memory.
+    pub memory: u64,
+    /// Bytes of disk for the scratch directory and the environment together.
+    pub disk: u64,
+}
+
+impl Eq for ElixirLimits {}
+
+impl Default for ElixirLimits {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(30 * 60),
+            cpu: 4.0,
+            memory: 4 << 30,
+            disk: 10 << 30,
+        }
+    }
+}
+
 /// Server settings that builds need.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildSettings {
@@ -358,6 +433,12 @@ pub struct BuildSettings {
     pub r: Vec<Interpreter>,
     /// `interpreters.rust`.
     pub rust: Vec<Interpreter>,
+    /// `interpreters.elixir`.
+    pub elixir: Vec<ElixirInterpreter>,
+    /// `elixir.tools`.
+    pub elixir_tools: Vec<ElixirTool>,
+    /// `repositories.hex`.
+    pub hex_repository: String,
     /// `repositories.cargo`.
     pub cargo_repository: String,
     /// The alternative registries the operator lists, besides crates.io.
@@ -377,6 +458,11 @@ pub struct BuildSettings {
     pub max_rust_concurrent: usize,
     /// What one Rust build may use (`[builds.rust]`).
     pub rust_limits: RustLimits,
+    /// How many of all builds may be Elixir builds
+    /// (`builds.elixir.concurrent`).
+    pub max_elixir_concurrent: usize,
+    /// What one Elixir build may use (`[builds.elixir]`).
+    pub elixir_limits: ElixirLimits,
     /// The backend kind, which is part of every key.
     pub backend: String,
     /// Variables added to every build's environment by the operator, such
@@ -406,6 +492,9 @@ impl Default for BuildSettings {
             python: Vec::new(),
             r: Vec::new(),
             rust: Vec::new(),
+            elixir: Vec::new(),
+            elixir_tools: Vec::new(),
+            hex_repository: openseat_types::config::DEFAULT_HEX_REPOSITORY.to_owned(),
             cargo_repository: openseat_types::config::DEFAULT_CARGO_REPOSITORY.to_owned(),
             cargo_registries: Vec::new(),
             credential_shim: openseat_types::podman::SHIM_PATH.to_owned(),
@@ -414,6 +503,8 @@ impl Default for BuildSettings {
             max_concurrent: 2,
             max_rust_concurrent: 1,
             rust_limits: RustLimits::default(),
+            max_elixir_concurrent: 1,
+            elixir_limits: ElixirLimits::default(),
             backend: "process".to_owned(),
             extra_env: BTreeMap::new(),
             python_scripts: Vec::new(),
@@ -533,8 +624,8 @@ pub fn disk_is_low(dir: &Path) -> bool {
 /// space, the bundle and every step, and the environment is private to
 /// the space (core specification, section 7). Without steps the spec is
 /// returned as it is, with the key every release has computed.
-/// A Rust environment is the Hub's own build, and an uploaded program is
-/// not built at all: neither takes steps.
+/// A Rust or an Elixir environment is the Hub's own build, and an uploaded
+/// program is not built at all: none of them takes steps.
 pub fn refuse_steps_for_programs(plan: &EnvironmentPlan, steps: &[PlanStep]) -> Result<()> {
     let why = match plan {
         EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. } => return Ok(()),
@@ -543,6 +634,9 @@ pub fn refuse_steps_for_programs(plan: &EnvironmentPlan, steps: &[PlanStep]) -> 
         }
         EnvironmentPlan::PrebuiltBinary { .. } => {
             "prebuilt_binary() takes no build steps; the program is not built here"
+        }
+        EnvironmentPlan::ElixirMix { .. } => {
+            "elixir_mix() takes no build steps; the build is the Hub's"
         }
     };
     if steps.is_empty() {
@@ -561,13 +655,15 @@ pub fn uploaded_program_refused() -> Error {
     )
 }
 
-/// Refuses, on a backend of a `kind` that neither builds Rust nor runs an
-/// uploaded program, a plan whose environment is one program (RS-32).
+/// Refuses, on a backend of a `kind` that neither builds Rust or Elixir nor
+/// runs an uploaded program, a plan whose environment is one program (RS-32,
+/// EL-20).
 pub(crate) fn refuse_programs(plan: &EnvironmentPlan, kind: &str) -> Result<()> {
     match plan {
         EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. } => Ok(()),
         EnvironmentPlan::RustCargo { .. } => Err(rust_cargo::rust_refused(kind)),
         EnvironmentPlan::PrebuiltBinary { .. } => Err(uploaded_program_refused()),
+        EnvironmentPlan::ElixirMix { .. } => Err(elixir_mix::elixir_refused(kind)),
     }
 }
 
@@ -1266,38 +1362,62 @@ impl LocalRunner {
 pub struct BuildSlots {
     all: Arc<tokio::sync::Semaphore>,
     rust: Arc<tokio::sync::Semaphore>,
+    elixir: Arc<tokio::sync::Semaphore>,
+}
+
+/// Whose turn a build takes besides one of all builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnKind {
+    /// None: the build is limited by `builds.concurrent` alone.
+    Common,
+    /// One of `builds.rust.concurrent`.
+    Rust,
+    /// One of `builds.elixir.concurrent`.
+    Elixir,
 }
 
 /// A turn at building, held until the build has ended.
 pub(crate) struct Turn<'a> {
-    _rust: Option<tokio::sync::SemaphorePermit<'a>>,
+    _own: Option<tokio::sync::SemaphorePermit<'a>>,
     _all: tokio::sync::SemaphorePermit<'a>,
 }
 
 impl BuildSlots {
     /// `count` turns; at least one. One of them at a time may be a Rust
-    /// build's.
+    /// build's, and one an Elixir build's.
     pub fn new(count: usize) -> Self {
         Self::with_rust(count, 1)
     }
 
     /// `count` turns of all builds, of which `rust` at most go to Rust
-    /// builds; both at least one.
+    /// builds; both at least one. One at a time may be an Elixir build's.
     pub fn with_rust(count: usize, rust: usize) -> Self {
+        Self::with_kinds(count, rust, 1)
+    }
+
+    fn with_kinds(count: usize, rust: usize, elixir: usize) -> Self {
         Self {
             all: Arc::new(tokio::sync::Semaphore::new(count.max(1))),
             rust: Arc::new(tokio::sync::Semaphore::new(rust.max(1))),
+            elixir: Arc::new(tokio::sync::Semaphore::new(elixir.max(1))),
         }
     }
 
-    /// The turns `builds.concurrent` and `builds.rust.concurrent` give.
+    /// The turns `builds.concurrent`, `builds.rust.concurrent` and
+    /// `builds.elixir.concurrent` give.
     pub fn for_settings(settings: &BuildSettings) -> Self {
-        Self::with_rust(settings.max_concurrent, settings.max_rust_concurrent)
+        Self::with_kinds(
+            settings.max_concurrent,
+            settings.max_rust_concurrent,
+            settings.max_elixir_concurrent,
+        )
     }
 
     /// Whether the two share their turns.
     pub fn shared_with(&self, other: &BuildSlots) -> bool {
-        Arc::ptr_eq(&self.all, &other.all) && Arc::ptr_eq(&self.rust, &other.rust)
+        Arc::ptr_eq(&self.all, &other.all)
+            && Arc::ptr_eq(&self.rust, &other.rust)
+            && Arc::ptr_eq(&self.elixir, &other.elixir)
     }
 
     /// How many turns are free now.
@@ -1310,27 +1430,38 @@ impl BuildSlots {
         self.rust.available_permits()
     }
 
-    /// Waits for a turn of a build that is not Rust, held by the permit.
-    /// The builds of the images, which do not build Rust, take theirs here.
+    /// How many turns of Elixir builds are free now.
+    pub fn available_elixir(&self) -> usize {
+        self.elixir.available_permits()
+    }
+
+    /// Waits for a turn of a build of no kind with turns of its own, held by
+    /// the permit. The builds of the images, which build neither Rust nor
+    /// Elixir, take theirs here.
     pub(crate) async fn take_owned(
         &self,
     ) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
         Arc::clone(&self.all).acquire_owned().await
     }
 
-    /// Waits for a turn. A Rust build takes the Rust turn first, so that
-    /// one that waits for it does not hold a turn of the others.
-    pub(crate) async fn take(&self, rust: bool) -> Result<Turn<'_>> {
+    /// Waits for a turn. A Rust or an Elixir build takes the turn of its kind
+    /// first, so that one that waits for it does not hold a turn of the
+    /// others.
+    pub(crate) async fn take(&self, kind: TurnKind) -> Result<Turn<'_>> {
         let shutting_down =
             |_| Error::new(ErrorCode::DeployInterrupted, "the Hub is shutting down");
-        let first = if rust {
-            Some(self.rust.acquire().await.map_err(shutting_down)?)
-        } else {
-            None
+        let own = match kind {
+            TurnKind::Common => None,
+            TurnKind::Rust => Some(&self.rust),
+            TurnKind::Elixir => Some(&self.elixir),
+        };
+        let own = match own {
+            Some(turns) => Some(turns.acquire().await.map_err(shutting_down)?),
+            None => None,
         };
         let all = self.all.acquire().await.map_err(shutting_down)?;
         Ok(Turn {
-            _rust: first,
+            _own: own,
             _all: all,
         })
     }
@@ -1566,6 +1697,16 @@ impl EnvBuilder {
                 }
                 return self.plan_prebuilt(plan, bundle_dir, space_id);
             }
+            // An Elixir one is as a Rust one is.
+            EnvironmentPlan::ElixirMix { .. } => {
+                if image.is_some() {
+                    return Err(Error::new(
+                        ErrorCode::PlanToolUnavailable,
+                        "an Elixir environment is not built in an image in this release. Deploy it on a `systemd` or `process` backend",
+                    ));
+                }
+                return self.plan_elixir(plan, bundle_dir, space_id);
+            }
         };
         let kind = Path::new(lockfile_name)
             .file_name()
@@ -1667,6 +1808,7 @@ impl EnvBuilder {
             private_space_id,
             image,
             rust: None,
+            elixir: None,
         });
         Ok(EnvironmentSpec {
             steps: Vec::new(),
@@ -1683,6 +1825,7 @@ impl EnvBuilder {
             image: image.map(str::to_owned),
             rust: None,
             prebuilt: None,
+            elixir: None,
         })
     }
 
@@ -1906,10 +2049,17 @@ impl EnvBuilder {
             return Ok(reused(&env_dir));
         }
         // An uploaded program is not built: it waits for no build's turn.
-        let _slot = if spec.kind == EnvKind::PrebuiltBinary {
-            None
-        } else {
-            Some(self.slots.take(spec.kind == EnvKind::RustCargo).await?)
+        let turn = match spec.kind {
+            EnvKind::PrebuiltBinary => None,
+            EnvKind::RustCargo => Some(TurnKind::Rust),
+            EnvKind::ElixirMix => Some(TurnKind::Elixir),
+            EnvKind::PythonUvLock | EnvKind::PythonPylock | EnvKind::RRenv => {
+                Some(TurnKind::Common)
+            }
+        };
+        let _slot = match turn {
+            Some(kind) => Some(self.slots.take(kind).await?),
+            None => None,
         };
 
         // A finished environment for another platform: moved aside until
@@ -2030,7 +2180,7 @@ impl EnvBuilder {
                 ),
             ));
         }
-        let _slot = self.slots.take(false).await?;
+        let _slot = self.slots.take(TurnKind::Common).await?;
         let key = resolve_key(request.id);
         let out_dir = self.layout.environment(&key);
         let build_dir = self.layout.build(request.id);
@@ -2216,6 +2366,9 @@ impl EnvBuilder {
             )
             .await;
         }
+        if spec.kind == EnvKind::ElixirMix {
+            return Err(elixir_mix::not_built_yet());
+        }
         // It has no lockfile, and no build unit is started for it.
         if spec.kind == EnvKind::PrebuiltBinary {
             return prebuilt::copy_prebuilt(self, spec, env_dir, log_path, sink, lease).await;
@@ -2277,6 +2430,7 @@ impl EnvBuilder {
             EnvKind::RRenv => r_renv::job(&inputs)?,
             EnvKind::RustCargo => return Err(rust_cargo::not_built_yet()),
             EnvKind::PrebuiltBinary => return Err(uploaded_program_refused()),
+            EnvKind::ElixirMix => return Err(elixir_mix::not_built_yet()),
         };
         job.extra = extra_steps(spec, env_dir)?;
         job.bundle = spec.bundle.clone().filter(|_| !job.extra.is_empty());
@@ -3468,6 +3622,7 @@ mod tests {
                 private_space_id: self.space,
                 image: self.image.as_deref(),
                 rust: None,
+                elixir: None,
             })
         }
     }
@@ -3501,6 +3656,7 @@ mod tests {
             taking_up: None,
             rust: None,
             prebuilt: None,
+            elixir: None,
         }
     }
 
@@ -4065,7 +4221,11 @@ mod tests {
             assert!(!kind_uses_libc(kind));
         }
         // The environment of one program is: the program runs with it.
-        for kind in [EnvKind::RustCargo, EnvKind::PrebuiltBinary] {
+        for kind in [
+            EnvKind::RustCargo,
+            EnvKind::PrebuiltBinary,
+            EnvKind::ElixirMix,
+        ] {
             let mut program = with.clone();
             program.kind = kind;
             assert!(kind_uses_libc(kind));
@@ -4080,6 +4240,75 @@ mod tests {
                 ..now(Some(glibc("2.39")))
             }
         ));
+    }
+
+    /// G-6: the keys as the release before `elixir_mix` made them. A change
+    /// to one means that every environment of the kind is built again.
+    #[test]
+    fn the_keys_of_the_other_kinds_are_what_they_were() {
+        let python = Parts::new();
+        assert_eq!(
+            python.key(),
+            "d0bcf799d6098272c891f65b0a0a4519d0e1bab87c6401f03f193aaa27b374a9"
+        );
+        let mut r = Parts::new();
+        r.kind = EnvKind::RRenv;
+        r.version = "4.4.1".into();
+        r.path = "/opt/R/4.4.1/bin/Rscript".into();
+        r.repositories = vec!["https://packagemanager.example/cran".into()];
+        r.tool = "renv 1.1.5".into();
+        assert_eq!(
+            r.key(),
+            "b8f8b0bac685dd26040d009684baa5e3cfdf19f9358444eace4759adfd49f1ff"
+        );
+        let registries = ["crates-io https://index.crates.io".to_owned()];
+        let program = |kind, version, path, tool, rust| {
+            environment_key(&KeyInput {
+                kind,
+                procedure_version: 1,
+                lockfile_sha256: &"aa".repeat(32),
+                interpreter_version: version,
+                interpreter_path: path,
+                platform: &platform(),
+                backend: "systemd",
+                cache: &CacheScope::none(),
+                repositories: &registries,
+                tool_version: tool,
+                private_space_id: Some("0193a5b0-0000-7000-8000-000000000001".parse().unwrap()),
+                image: None,
+                rust: Some(rust),
+                elixir: None,
+            })
+        };
+        let source = "bb".repeat(32);
+        let rust = RustKey {
+            libc: "glibc 2.39",
+            source: &source,
+            selection: "package=\nbin=app\nfeatures=\ndefault_features=true\nprofile=release\n",
+            vendor: "",
+            registries: &registries,
+        };
+        assert_eq!(
+            program(
+                EnvKind::RustCargo,
+                "1.97.0",
+                "/opt/rust/1.97.0/bin/cargo",
+                "rustc 1.97.0",
+                rust
+            ),
+            "0260409ceccfea663118a8398e211bcc96a3166ebafaaa2766d683df5598282e"
+        );
+        let uploaded = RustKey {
+            libc: "glibc 2.39",
+            source: "",
+            selection: "hello",
+            vendor: "",
+            registries: &[],
+        };
+        assert_eq!(
+            program(EnvKind::PrebuiltBinary, "", "", "copy", uploaded),
+            "cfddb027521dbc8b013bf249828e4af7d928f5860f22c373e5bf232ed56c6b91"
+        );
     }
 
     #[test]
@@ -4597,6 +4826,7 @@ mod tests {
             private_space_id: plain.private_space_id,
             image,
             rust: None,
+            elixir: None,
         };
         assert_eq!(plain.key, environment_key(&input(None)));
         assert_eq!(inside.key, environment_key(&input(Some(&id))));
@@ -6051,7 +6281,7 @@ mod tests {
         let mut spec = shared_spec(space);
         spec.kind = EnvKind::PrebuiltBinary;
         // Every turn is taken: a build would wait for ever.
-        let _held = slots.take(true).await.unwrap();
+        let _held = slots.take(TurnKind::Rust).await.unwrap();
         refused(
             tokio::time::timeout(
                 Duration::from_secs(20),
@@ -6099,20 +6329,20 @@ mod tests {
         let slots = BuildSlots::with_rust(2, 1);
         assert_eq!(slots.available(), 2);
         assert_eq!(slots.available_rust(), 1);
-        let first = slots.take(true).await.unwrap();
+        let first = slots.take(TurnKind::Rust).await.unwrap();
         // A second Rust build waits for the first, and holds no turn of the
         // others while it waits.
         let waiting = {
             let slots = slots.clone();
             tokio::spawn(async move {
-                let _turn = slots.take(true).await.unwrap();
+                let _turn = slots.take(TurnKind::Rust).await.unwrap();
             })
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!waiting.is_finished());
         assert_eq!(slots.available(), 1, "the waiting build holds no turn");
         // A build that is not Rust still runs.
-        let other = slots.take(false).await.unwrap();
+        let other = slots.take(TurnKind::Common).await.unwrap();
         assert_eq!(slots.available(), 0);
         drop(other);
         drop(first);
@@ -6124,6 +6354,43 @@ mod tests {
         // Turns are shared by the clones.
         assert!(slots.shared_with(&slots.clone()));
         assert!(!slots.shared_with(&BuildSlots::with_rust(2, 1)));
+    }
+
+    /// An Elixir build and a Rust build have turns of their own, and each
+    /// takes one of all builds.
+    #[tokio::test]
+    async fn elixir_builds_have_their_own_turns_beside_rust() {
+        let settings = BuildSettings {
+            max_concurrent: 4,
+            max_elixir_concurrent: 2,
+            ..BuildSettings::default()
+        };
+        let slots = BuildSlots::for_settings(&settings);
+        assert_eq!((slots.available_rust(), slots.available_elixir()), (1, 2));
+        let first = slots.take(TurnKind::Elixir).await.unwrap();
+        let _second = slots.take(TurnKind::Elixir).await.unwrap();
+        assert_eq!((slots.available(), slots.available_elixir()), (2, 0));
+        // A third waits, and holds no turn of the others.
+        let waiting = {
+            let slots = slots.clone();
+            tokio::spawn(async move {
+                let _turn = slots.take(TurnKind::Elixir).await.unwrap();
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished());
+        assert_eq!(slots.available(), 2);
+        let _rust = slots.take(TurnKind::Rust).await.unwrap();
+        let _other = slots.take(TurnKind::Common).await.unwrap();
+        assert_eq!((slots.available(), slots.available_rust()), (0, 0));
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(slots.available_elixir(), 1);
+        // One at a time unless the settings say more.
+        assert_eq!(BuildSlots::new(3).available_elixir(), 1);
     }
 
     #[tokio::test]

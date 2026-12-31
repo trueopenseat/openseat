@@ -1,7 +1,8 @@
 //! A Rust deployment waits until every member of the cluster knows the
 //! kind (RS-36): while a member of an earlier release is live, the plan of
 //! a `rust_cargo` environment is refused with `plan.cluster_mixed`. An
-//! uploaded program waits for a later release than a build does (D1).
+//! uploaded program waits for a later release than a build does (D1), and so
+//! does an Elixir project (EL-20).
 
 mod common;
 
@@ -11,7 +12,9 @@ use openseat_types::api::Phase;
 use openseat_types::api::deployments::DeploymentLogEvent;
 use openseat_types::error::ErrorCode;
 use openseat_types::id::SpaceId;
-use openseat_types::release::{PREBUILT_KINDS_SERIAL, RUST_KINDS_SERIAL, SERIAL};
+use openseat_types::release::{
+    ELIXIR_KINDS_SERIAL, PREBUILT_KINDS_SERIAL, RUST_KINDS_SERIAL, SERIAL,
+};
 
 const CARGO_TOML: &str = include_str!("../../../tests/fixtures/rust-std/Cargo.toml");
 const CARGO_LOCK: &str = include_str!("../../../tests/fixtures/rust-std/Cargo.lock");
@@ -286,4 +289,73 @@ async fn a_member_that_builds_rust_and_knows_no_uploaded_program_stops_only_thos
         message.contains("node `old` runs a release that does not know uploaded programs"),
         "{message}"
     );
+}
+
+/// An operator's type over the kind `elixir_mix`.
+const ELIXIR_TYPE: &str = r#"
+content_type(
+    name = "mix-app", api_version = 1, definition_version = "1.0.0",
+    kind = "service", slot_unit = "session", settings = {},
+)
+
+def detect(bundle):
+    return None
+
+def plan(ctx):
+    return service_plan(
+        environment = elixir_mix(),
+        launch = launch(command = ["{env}/bin/openseat-release", "start"], listen = unix_socket()),
+        readiness = http_get(path = "/", expect_status = [200], interval = "500ms"),
+        routing = routing(websocket = True),
+        defaults = capacity(slots_per_instance = 5),
+    )
+"#;
+
+/// A member of the release before `elixir_mix` keeps an Elixir project out,
+/// and a Rust one not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_member_refuses_an_elixir_deployment() {
+    use openseat_content::{DefinitionSource, Limits, Registry};
+    let rust = include_str!("../../openseat-content/builtin/rust.star");
+    let types = Registry::load(
+        &[
+            DefinitionSource::new("mix-app.star", ELIXIR_TYPE),
+            DefinitionSource::new("rust.star", rust),
+        ],
+        Limits::default(),
+    )
+    .unwrap();
+    let hub = Hub::with_types(config(), types).await;
+    let older = ELIXIR_KINDS_SERIAL - 1;
+    assert!(older >= RUST_KINDS_SERIAL, "the older member builds Rust");
+    join_member_of_serial(&hub.store.inner, "old-1", "old", false, older).await;
+
+    let space = rust_space(&hub, "hello", "mix-app").await;
+    let project = "schema_version = 1\n\n[space]\nname = \"hello\"\ntype = \"mix-app\"\n";
+    let files = [
+        ("openseat.toml", project),
+        ("mix.exs", "defmodule Hello.MixProject do\nend\n"),
+        ("mix.lock", "%{\n}\n"),
+    ];
+    let starts = hub.starts();
+    let (code, message) = refusal_of(&hub, space, &files).await.expect("refused");
+    assert_eq!(code, ErrorCode::PlanClusterMixed, "{message}");
+    assert!(
+        message.contains("node `old` runs a release that cannot build or start Elixir content"),
+        "{message}"
+    );
+    assert_eq!(hub.starts(), starts);
+    assert!(hub.store.list_versions(space).await.unwrap().is_empty());
+
+    let built = rust_space(&hub, "native", "rust").await;
+    assert_eq!(refusal(&hub, built).await, None);
+
+    // The member has left: the environment is planned, and this Hub lists no
+    // Elixir.
+    hub.store
+        .leave_member(&openseat_store::model::NodeId("old-1".to_owned()), false)
+        .await
+        .unwrap();
+    let (code, message) = refusal_of(&hub, space, &files).await.expect("refused");
+    assert_eq!(code, ErrorCode::RestoreInterpreterUnavailable, "{message}");
 }

@@ -224,6 +224,7 @@ mod tests {
             image: None,
             rust: None,
             prebuilt: None,
+            elixir: None,
         }
     }
 

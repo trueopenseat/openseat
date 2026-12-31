@@ -62,6 +62,13 @@
 #                       /usr/lib/openseat/shim, and says so; upgrade.sh
 #                       checks that the new package brings it. Every other
 #                       installation must have it.
+#   OPENSEAT_E2E_WITHOUT_MIX=1
+#                       The package is a release from before openseat-mix
+#                       (the type `elixir`), as tests/e2e/upgrade.sh may
+#                       install first. The script then checks that the
+#                       package has no /usr/lib/openseat/openseat-mix, and
+#                       says so; upgrade.sh checks that the new package
+#                       brings it. Every other installation must have it.
 #   OPENSEAT_E2E_READABLE_HELPER=1
 #                       The package is a release from before the helper's
 #                       program had mode 0711 (GX-29), as tests/e2e/upgrade.sh
@@ -86,6 +93,7 @@ dist=${1:-$repo/target/dist}
 rehearsal=${OPENSEAT_E2E_REHEARSAL:-0}
 without_pam=${OPENSEAT_E2E_WITHOUT_PAM:-0}
 without_shim=${OPENSEAT_E2E_WITHOUT_SHIM:-0}
+without_mix=${OPENSEAT_E2E_WITHOUT_MIX:-0}
 readable_helper=${OPENSEAT_E2E_READABLE_HELPER:-0}
 without_pages=${OPENSEAT_E2E_WITHOUT_PAGES:-0}
 port=${OPENSEAT_E2E_PORT:-8080}
@@ -247,6 +255,14 @@ if [ "$without_shim" = 1 ]; then
     fi
 else
     expect_path /usr/lib/openseat/shim root:root 755
+fi
+if [ "$without_mix" = 1 ]; then
+    say "NOT CHECKED: openseat-mix. OPENSEAT_E2E_WITHOUT_MIX=1 says that $package is from before it"
+    if dpkg-deb -c "$dist/$package" | awk '$NF == "./usr/lib/openseat/openseat-mix" { found = 1 } END { exit !found }'; then
+        fail "OPENSEAT_E2E_WITHOUT_MIX=1, but the package has /usr/lib/openseat/openseat-mix"
+    fi
+else
+    expect_path /usr/lib/openseat/openseat-mix root:root 755
 fi
 expect_path /usr/share/openseat/hub.toml.example root:root 644
 for unit in "${units[@]}"; do

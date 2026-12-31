@@ -6,16 +6,19 @@
 #       its checksum beside it in <file>.sha256. `docker load` reads it.
 #
 # The image is packaging/container/Containerfile: Ubuntu 24.04 pinned by
-# digest, tini, Python 3.12, the pinned uv of the package, the Hub and the
-# client from the release build, and packaging/container/hub.toml. Its tag
-# is openseat-hub-testing:<version>. Nothing is pushed to a registry.
+# digest, tini, Python 3.12, the pinned uv of the package, the Hub, the
+# client and openseat-mix from the release build, and
+# packaging/container/hub.toml. Its tag is
+# openseat-hub-testing:<version>. Nothing is pushed to a registry.
 #
 # Usage: scripts/build-image.sh [--bin <dir>] [--out <dir>]
 #
-#   --bin <dir>   Where the release binaries openseat-hub and openseat are.
+#   --bin <dir>   Where the release binaries openseat-hub, openseat and
+#                 openseat-mix are.
 #                 Default: target/release, or $CARGO_TARGET_DIR/release.
 #                 Build them first, with scripts/build-release.sh or with
-#                 `cargo build --release --locked -p openseat-hub -p openseat-cli`.
+#                 `cargo build --release --locked -p openseat-hub
+#                 -p openseat-cli -p openseat-mix`.
 #   --out <dir>   Where the archive goes. Default: target/dist.
 #
 # Environment:
@@ -47,7 +50,7 @@ while [ $# -gt 0 ]; do
         shift
         ;;
     -h | --help)
-        sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
     *) die "unknown argument '$1'; see --help" ;;
@@ -87,6 +90,9 @@ for name in openseat-hub openseat; do
     fi
 done
 
+# It reports no version: it is run by the Hub of its own release alone.
+[ -x "$bin/openseat-mix" ] || die "$bin/openseat-mix is missing; build the release binaries first"
+
 work="$(mktemp -d "${TMPDIR:-/tmp}/openseat-image.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 context="$work/context"
@@ -109,7 +115,8 @@ fi
 # --- 1. the build context: binaries, uv, configuration ---------------------
 install -m 0755 "$bin/openseat-hub" "$context/openseat-hub"
 install -m 0755 "$bin/openseat" "$context/openseat"
-strip --strip-unneeded "$context/openseat-hub" "$context/openseat"
+install -m 0755 "$bin/openseat-mix" "$context/openseat-mix"
+strip --strip-unneeded "$context/openseat-hub" "$context/openseat" "$context/openseat-mix"
 curl --fail --location --silent --show-error --retry 3 -o "$work/$UV_ARCHIVE" "$UV_URL"
 echo "${UV_SHA256}  $work/$UV_ARCHIVE" | sha256sum --check --status ||
     die "the downloaded $UV_ARCHIVE does not have the pinned SHA-256 $UV_SHA256"

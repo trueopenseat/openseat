@@ -1107,6 +1107,7 @@ async fn a_move_records_the_target_backend_and_its_image_together() {
                 .collect(),
             r: Vec::new(),
             rust: Vec::new(),
+            elixir: Vec::new(),
         },
         tools: std::collections::BTreeMap::from([(
             "uv".to_owned(),

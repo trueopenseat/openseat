@@ -7,9 +7,13 @@ use crate::state::{established_text, has_protection, warnings};
 use crate::{config, listener, startup};
 use openseat_exec::Capabilities;
 use openseat_exec::backend::{Established, REUSED_FOR_RUNS};
-use openseat_exec::env::{elf, toolchain};
-use openseat_types::config::{BackendConfig, HubConfig, Interpreter, Protection};
-use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome};
+use openseat_exec::env::{elf, elixir_toolchain, toolchain};
+use openseat_types::config::{
+    BackendConfig, ElixirInterpreter, ElixirTool, HubConfig, Interpreter, Protection,
+};
+use openseat_types::helper_protocol::{
+    BuildPhase, ElixirStart, ProbeCheck, ProbeOutcome, check_elixir_start,
+};
 use openseat_types::paths::Layout;
 use std::fmt::Write;
 use std::path::Path;
@@ -657,6 +661,160 @@ async fn check_rust(out: &mut String, list: &[Interpreter], problems: &mut u32) 
         None => {
             let _ = writeln!(out, "  C library: not glibc, or not found");
         }
+    }
+}
+
+/// The Elixir toolchains of `[[interpreters.elixir]]`: what each part is, and
+/// whether Mix finds them and compiles a small project of the Hub's own; and
+/// the C compiler that packages with C code need. Prints nothing when none is
+/// listed.
+///
+/// `avoid` are the Hub's own directories, where the helper takes no toolchain.
+async fn check_elixir(
+    out: &mut String,
+    list: &[ElixirInterpreter],
+    avoid: &[&Path],
+    problems: &mut u32,
+) {
+    if list.is_empty() {
+        return;
+    }
+    for entry in list {
+        let listed = &entry.version;
+        let asked = entry.clone();
+        let examined = tokio::task::spawn_blocking(move || {
+            let found = elixir_toolchain::probe(&asked)?;
+            let tried = Scratch::new().and_then(|dir| elixir_toolchain::try_out(&found, &dir.0));
+            Ok::<_, String>((found, tried))
+        })
+        .await
+        .unwrap_or_else(|_| Err("the check did not finish".to_owned()))
+        .and_then(|(found, tried)| {
+            // As the helper judges the places when a build starts.
+            let start = ElixirStart {
+                phase: BuildPhase::Compile,
+                elixir_dir: found.elixir_dir.clone(),
+                erlang_dir: found.erlang_dir.clone(),
+                mix_home: found.mix_home.clone(),
+                release: None,
+                assets: None,
+            };
+            check_elixir_start(&start, &found.elixir, avoid)?;
+            Ok((found, tried))
+        });
+        let (found, tried) = match examined {
+            Ok(examined) => examined,
+            Err(why) => {
+                *problems += 1;
+                let _ = writeln!(
+                    out,
+                    "  elixir {listed}: NOT USABLE: {why}. The entry is in [[interpreters.elixir]]"
+                );
+                continue;
+            }
+        };
+        let mix_home = found.mix_home.display();
+        let digest: String = found.rebar.chars().take(12).collect();
+        for line in [
+            format!("{} at {}", found.release, found.elixir_dir.display()),
+            format!("Erlang/OTP {} at {}", found.otp, found.erlang_dir.display()),
+            format!("Hex {} in {mix_home}", found.hex),
+            format!("Rebar, sha256 {digest}, in {mix_home}"),
+        ] {
+            let _ = writeln!(out, "  elixir {listed}: {line}");
+        }
+        if found.release != *listed && !found.release.starts_with(&format!("{listed}.")) {
+            *problems += 1;
+            let _ = writeln!(
+                out,
+                "  elixir {listed}: elixir reports {}, which is not this version; correct \
+                 `version` or `path` in [[interpreters.elixir]]",
+                found.release
+            );
+        }
+        match tried {
+            Ok(()) => {
+                let _ = writeln!(
+                    out,
+                    "  elixir {listed}: finds its Hex and Rebar, and compiles a small project offline"
+                );
+            }
+            Err(why) => {
+                *problems += 1;
+                let _ = writeln!(out, "  elixir {listed}: DOES NOT WORK: {why}");
+            }
+        }
+    }
+    match toolchain::find_linker() {
+        Some(compiler) => {
+            let _ = writeln!(out, "  C compiler: {}", compiler.display());
+        }
+        None => {
+            *problems += 1;
+            let _ = writeln!(
+                out,
+                "  C compiler: NOT FOUND: Elixir packages with C code are compiled with cc; \
+                 install the distribution's C compiler"
+            );
+        }
+    }
+}
+
+/// The asset tools of `[[elixir.tools]]`. A project looks for a tool of an
+/// exact version, so the listed one must be what the program says.
+async fn check_elixir_tools(out: &mut String, list: &[ElixirTool], problems: &mut u32) {
+    for tool in list {
+        let asked = tool.clone();
+        let said = tokio::task::spawn_blocking(move || elixir_toolchain::tool_version(&asked))
+            .await
+            .unwrap_or_else(|_| Err("the check did not finish".to_owned()));
+        let (name, version, path) = (tool.name, &tool.version, tool.path.display());
+        let _ = match said {
+            Ok(said) if said == *version => {
+                writeln!(out, "  {name} {version}: found at {path}")
+            }
+            Ok(said) => {
+                *problems += 1;
+                writeln!(
+                    out,
+                    "  {name} {version}: PROBLEM: {path} reports {said}; correct `version` or \
+                     `path` in [[elixir.tools]]"
+                )
+            }
+            Err(why) => {
+                *problems += 1;
+                writeln!(
+                    out,
+                    "  {name} {version}: NOT FOUND: {why}; `path` in [[elixir.tools]] is the \
+                     program itself"
+                )
+            }
+        };
+    }
+}
+
+/// A new directory of this process alone, removed when it is dropped.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new() -> Result<Self, String> {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!(
+            "openseat-check-{}",
+            openseat_types::id::BuildId::new()
+        ));
+        // It fails where the name exists, so it is never another's.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("cannot make {}: {}", dir.display(), e.kind()))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -2854,6 +3012,19 @@ async fn report_and_identity(
     .await;
     check_interpreters(&mut out, "r", &config.interpreters.r, &mut problems).await;
     check_rust(&mut out, &config.interpreters.rust, &mut problems).await;
+    let layout = config::layout(config);
+    check_elixir(
+        &mut out,
+        &config.interpreters.elixir,
+        &[
+            layout.data_dir(),
+            layout.run_dir(),
+            &layout.volumes_dir(),
+            &config.server.keys_dir,
+        ],
+        &mut problems,
+    )
+    .await;
     let _ = writeln!(out, "tools:");
     match tool_version(&config.tools.uv).await {
         Some(version) => {
@@ -2880,6 +3051,7 @@ async fn report_and_identity(
     }
 
     check_tools(&mut out, config, &mut problems).await;
+    check_elixir_tools(&mut out, &config.elixir.tools, &mut problems).await;
 
     if !config.interpreters.r.is_empty() {
         let _ = writeln!(out, "R packages:");
@@ -4219,6 +4391,162 @@ mod tests {
             text.contains("rust 1.95: rustc reports 1.97.0, which is not this version"),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn check_reports_elixir_erlang_hex_rebar_and_the_compiler() {
+        use openseat_types::config::{ElixirInterpreter, ElixirTool, ElixirToolName};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let script = |path: &str, body: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // It says its version, and does what a build asks of it.
+        let elixir = "case \"$*\" in --version) printf 'Erlang/OTP 27 [erts-15]\\n\\n\
+                      Elixir 1.18.4 (compiled with Erlang/OTP 27)\\n';; *--no-mix-exs*) echo \"rebar=$MIX_HOME/elixir/1-18-otp-27/rebar3\"; echo hex=2.8.0;; \
+                      *) test -f mix.exs;; esac";
+        script("elixir/bin/elixir", elixir);
+        script("elixir/bin/mix", "exit 1");
+        script("erlang/bin/erl", "exit 1");
+        std::fs::create_dir(root.join("elixir/lib")).unwrap();
+        std::fs::create_dir(root.join("erlang/lib")).unwrap();
+        script("mix/elixir/1-18-otp-27/rebar3", "exit 1");
+        let hex = root.join("mix/archives/hex-2.8.0");
+        std::fs::create_dir_all(hex.join("hex-2.8.0/ebin")).unwrap();
+        script("tools/esbuild", "echo 0.25.4");
+        script("tools/tailwindcss", "echo '= tailwindcss v4.1.0'");
+
+        let base = process_config(&root, "/nonexistent/python3");
+        let (plain, _) = report(&base).await;
+        assert!(!plain.contains("elixir"), "{plain}");
+        assert!(!plain.contains("C compiler"), "{plain}");
+        // The python that does not run is a problem of every report here.
+        let problems = |text: &str| -> u32 {
+            let line = text
+                .lines()
+                .rfind(|l| l.starts_with("result:"))
+                .unwrap_or("");
+            line.split_whitespace()
+                .find_map(|w| w.parse().ok())
+                .unwrap_or(0)
+        };
+
+        let mut with = base.clone();
+        with.interpreters.elixir.push(ElixirInterpreter {
+            version: "1.18.4".into(),
+            path: root.join("elixir/bin/elixir"),
+            erlang: root.join("erlang"),
+            mix_home: root.join("mix"),
+        });
+        let (one, _) = report(&with).await;
+        let at = root.display();
+        for line in [
+            format!("  elixir 1.18.4: 1.18.4 at {at}/elixir"),
+            format!("  elixir 1.18.4: Erlang/OTP 27 at {at}/erlang"),
+            format!("  elixir 1.18.4: Hex 2.8.0 in {at}/mix"),
+            "  elixir 1.18.4: Rebar, sha256 ".to_owned(),
+            "  elixir 1.18.4: finds its Hex and Rebar, and compiles a small project offline"
+                .to_owned(),
+            "  C compiler: ".to_owned(),
+        ] {
+            let count = one.lines().filter(|l| l.starts_with(&line)).count();
+            assert_eq!(count, 1, "`{line}` in {one}");
+        }
+        assert!(!one.contains("NOT USABLE"), "{one}");
+        assert_eq!(problems(&one), problems(&plain), "{one}");
+
+        // `1.1` is not a prefix of `1.18.4` in the sense of a version.
+        for listed in ["1.17", "1.1"] {
+            let mut wrong = with.clone();
+            wrong.interpreters.elixir[0].version = listed.into();
+            let (text, _) = report(&wrong).await;
+            assert!(
+                text.contains(&format!(
+                    "elixir {listed}: elixir reports 1.18.4, which is not this version"
+                )),
+                "{text}"
+            );
+            assert_eq!(problems(&text), problems(&plain) + 1, "{text}");
+        }
+        let mut short = with.clone();
+        short.interpreters.elixir[0].version = "1.18".into();
+        assert!(!report(&short).await.0.contains("not this version"));
+
+        // The asset tools: one that is what it says, one that is not, one
+        // that is not there.
+        let tool = |name, version: &str, file: &str| ElixirTool {
+            name,
+            version: version.into(),
+            path: root.join(file),
+        };
+        let mut tools = base.clone();
+        tools.elixir.tools = vec![
+            tool(ElixirToolName::Esbuild, "0.25.4", "tools/esbuild"),
+            tool(ElixirToolName::Tailwind, "4.3.3", "tools/tailwindcss"),
+            tool(ElixirToolName::Tailwind, "3.4.17", "tools/absent"),
+        ];
+        let (text, _) = report(&tools).await;
+        assert!(
+            text.contains(&format!("  esbuild 0.25.4: found at {at}/tools/esbuild")),
+            "{text}"
+        );
+        assert!(
+            text.contains("tailwind 4.3.3: PROBLEM:") && text.contains("reports 4.1.0"),
+            "{text}"
+        );
+        assert!(text.contains("tailwind 3.4.17: NOT FOUND:"), "{text}");
+        assert_eq!(problems(&text), problems(&plain) + 2, "{text}");
+
+        // What the helper would refuse: a part that is a link, and a place
+        // among the Hub's own.
+        std::fs::rename(root.join("mix/archives"), root.join("archives")).unwrap();
+        std::os::unix::fs::symlink(root.join("archives"), root.join("mix/archives")).unwrap();
+        let (text, _) = report(&with).await;
+        assert!(
+            text.contains(&format!(
+                "elixir 1.18.4: NOT USABLE: `{at}/mix` of the Elixir toolchain has no directory \
+                 `archives`, or it is a link"
+            )),
+            "{text}"
+        );
+        assert_eq!(problems(&text), problems(&plain) + 1, "{text}");
+        std::fs::remove_file(root.join("mix/archives")).unwrap();
+        std::fs::rename(root.join("archives"), root.join("mix/archives")).unwrap();
+        let mut inside = with.clone();
+        inside.server.keys_dir = root.join("erlang/keys");
+        let (text, _) = report(&inside).await;
+        assert!(
+            text.contains(
+                "elixir 1.18.4: NOT USABLE: `erlang_dir` holds or lies inside the Hub's own"
+            ),
+            "{text}"
+        );
+
+        // A project that does not compile, with what Elixir said.
+        script(
+            "elixir/bin/elixir",
+            &elixir.replace("test -f mix.exs", "echo 'no crypto' >&2; exit 1"),
+        );
+        let (text, _) = report(&with).await;
+        assert!(
+            text.contains("elixir 1.18.4: DOES NOT WORK:") && text.contains("no crypto"),
+            "{text}"
+        );
+        assert_eq!(problems(&text), problems(&plain) + 1, "{text}");
+
+        // No Hex.
+        std::fs::remove_dir_all(&hex).unwrap();
+        let (text, _) = report(&with).await;
+        assert!(text.contains("elixir 1.18.4: NOT USABLE:"), "{text}");
+        assert!(
+            text.contains("mix local.hex") && text.contains(&format!("MIX_HOME={at}/mix")),
+            "{text}"
+        );
+        assert_eq!(problems(&text), problems(&plain) + 1, "{text}");
     }
 
     #[test]

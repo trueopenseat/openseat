@@ -45,6 +45,9 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("openseat-agent", &["openseat-shim"]),
     // The root program of host-account sign-in (S3C-11).
     ("openseat-pam", &["openseat-types"]),
+    // The program of an Elixir build's fetch phase (EL-23): it opens
+    // archives of strangers in the build's sandbox, apart from the Hub.
+    ("openseat-mix", &[]),
     (
         "openseat-dispatch",
         &["openseat-types", "openseat-telemetry", "openseat-exec"],

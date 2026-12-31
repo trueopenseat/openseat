@@ -390,6 +390,7 @@ impl EnvBuilder {
                 vendor: "",
                 registries: &[],
             }),
+            elixir: None,
         });
         Ok(EnvironmentSpec {
             key,
@@ -414,6 +415,7 @@ impl EnvBuilder {
                 name: name.to_owned(),
                 checked: checked.clone(),
             }),
+            elixir: None,
         })
     }
 }

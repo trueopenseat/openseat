@@ -1373,6 +1373,30 @@ fn a_plan_that_another_process_answered_is_checked_again_by_the_registry() {
             "{refused:?}"
         );
     }
+    // An Elixir project whose texts `elixir_mix(...)` would have refused.
+    let elixir = |field: &str, value: &str| {
+        let mut made = serde_json::json!({"kind": "elixir_mix", "lockfile": "mix.lock"});
+        made[field] = value.into();
+        let mut plan = honest.clone();
+        plan.environment = serde_json::from_value(made).unwrap();
+        answer(VersionPlan::Service(plan))
+    };
+    for (field, good, bad, named) in [
+        ("elixir", ">=1.17", "1.18\n", "`elixir`"),
+        (
+            "tool_versions",
+            "1.18.2-otp-27",
+            "1.18 1.17",
+            "`.tool-versions`",
+        ),
+        ("release", "hello", "--eval", "`release`"),
+        ("assets", "assets.deploy", "a b", "`assets`"),
+    ] {
+        elixir(field, good).unwrap();
+        let refused = elixir(field, bad).expect_err(field);
+        assert_eq!(refused.code, ErrorCode::PlanScriptError);
+        assert!(refused.message.contains(named), "{refused:?}");
+    }
     // Build steps beside a program.
     let mut plan = honest.clone();
     plan.environment = uploaded(None);

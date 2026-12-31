@@ -19,6 +19,19 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   this migration does beside it is in
   [docs/upgrade.md](./docs/upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-52e2).
 
+### Elixir builds
+
+- The package and the image hold a new program,
+  `/usr/lib/openseat/openseat-mix`. It will fetch the packages of an Elixir
+  build, check them against `mix.lock` and unpack them inside the build's
+  sandbox. No content type uses it yet.
+- `openseat-helper` can run the two steps of an Elixir build, each in a unit
+  of its own: fetching without Elixir, and compiling without a way to the
+  network. It accepts only a toolchain that `[[interpreters.elixir]]` lists
+  and applies the limits of `[builds.elixir]`. The helper's protocol is now
+  version 10; requests for everything else are written as before. The Hub
+  does not ask for an Elixir build yet.
+
 ### Published outputs on an installed Hub
 
 - Fixed: the installed package could not publish an output. Its two services
@@ -306,6 +319,12 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Fixes
 
+- A Rust build gets the time that `builds.rust.timeout` says, an hour by
+  default. The restore step of a deployment ended after `builds.timeout` and
+  five minutes, 35 minutes by default, and with it any longer Rust build. The
+  step now waits for the longer of the two on a Hub that lists a Rust
+  toolchain or sets a key of `[builds.rust]`, and its message names the key
+  that limits the kind of build.
 - A Hub on PostgreSQL starts again on a database whose schema is between 21
   and 32. It joins such a database before it migrates it, and its join read
   what later migrations add (`nodes.drained_at`, and below 24 the tables of
@@ -361,6 +380,21 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Changes
 
+- The configuration lists Elixir toolchains (`[[interpreters.elixir]]`), the
+  tools that build a project's assets (`[[elixir.tools]]`), the Hex repository
+  (`repositories.hex`), the limits of a build (`[builds.elixir]`) and
+  `elixir.migrate_timeout`. `openseat-hub check` examines what is listed, and
+  `openseat-hub detect-interpreters` finds Elixir in `/usr` and `/opt`. Nothing
+  is built with them yet. In a cluster, upgrade every node before you set one:
+  an older Hub or helper refuses a file with a key it does not know.
+- A content type of the operator can name an Elixir project as its environment
+  with `elixir_mix(...)`, and read the listed versions from
+  `ctx.platform.elixir`
+  ([docs/content-type-authoring.md](docs/content-type-authoring.md)). Both are
+  unstable parts. The Hub reads `mix.lock`, chooses the toolchain and computes
+  the environment's key; the build comes later, and until then such a
+  deployment ends with `plan.tool_unavailable`. The keys of all other
+  environments are the same.
 - Galaxies: a group of spaces that belongs to a team, with members and
   roles of its own ([docs/galaxies.md](docs/galaxies.md)). An administrator
   makes one with `openseat galaxy create`. `openseat deploy --galaxy` makes
