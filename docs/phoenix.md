@@ -42,11 +42,11 @@ curl -fsSL https://builds.hex.pm/builds/otp/amd64/ubuntu-24.04/OTP-27.3.4.21.tar
 ```
 
 ```bash
-curl -fsSL -o /tmp/elixir.zip https://github.com/elixir-lang/elixir/releases/download/v1.18.4/elixir-otp-27.zip
+curl -fsSL -o /opt/elixir/elixir-1.18.4.zip https://github.com/elixir-lang/elixir/releases/download/v1.18.4/elixir-otp-27.zip
 ```
 
 ```bash
-unzip -q /tmp/elixir.zip -d /opt/elixir/1.18.4
+unzip -q /opt/elixir/elixir-1.18.4.zip -d /opt/elixir/1.18.4
 ```
 
 The checksums are in the
