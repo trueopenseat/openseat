@@ -729,13 +729,6 @@ impl Backends {
         &self.default
     }
 
-    /// The kind of the backend with this name, such as `systemd`; empty
-    /// when none has it.
-    pub fn kind_of(&self, name: &str) -> String {
-        self.get(name)
-            .map_or_else(String::new, |named| named.backend.capabilities().kind)
-    }
-
     pub fn names(&self) -> Vec<&str> {
         self.named.iter().map(|n| n.name.as_str()).collect()
     }

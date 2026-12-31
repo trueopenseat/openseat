@@ -6,11 +6,12 @@ fits a project. `plan` returns how a bundle is restored, launched and
 checked. A definition reads only the bundle and the type settings, and
 changes nothing.
 
-This release loads thirteen built-in types. Six are services, which keep
+This release loads fourteen built-in types. Seven are services, which keep
 instances running:
 
 | Type | Version of the definition | Slot unit | Default `slots_per_instance` |
 | --- | --- | --- | --- |
+| `elixir` | 1.0.0 | session | 100 |
 | `fastapi` | 1.0.0 | request | 50 |
 | `plumber` | 0.1.0 | request | 1 |
 | `shiny-python` | 1.0.0 | session | 20 |
@@ -89,6 +90,7 @@ What was tried:
 | `streamlit` | Works without being told the prefix: the page finds its scripts and `_stcore/stream` relative to its own address. Tested in Chromium with the fixture's one page, in same-origin mode and in `host` mode over TLS; `server.baseUrlPath` is not set. |
 | `shiny-r` | Works without being told the prefix: the page uses relative addresses. Tested in `host` mode with requests as a browser sends them, WebSocket included; not in a browser. |
 | `plumber` | Works: the router is asked without the prefix. Tested in `host` mode with plain requests. Plumber's documentation pages are not served. |
+| `elixir` | Not tried yet. The project must take its prefix from `OPENSEAT_BASE_PATH`: in `url: [path: ...]` of its endpoint and in the address of its LiveView socket. |
 | `quarto`, `rmarkdown` | The rendered files refer to each other with relative addresses. Tested in `host` mode with a Quarto document: every file the page names loads under the prefix. |
 
 Detection is used by `openseat init` only. A deployment always uses the type
@@ -358,6 +360,114 @@ A Rust web program, built by Cargo from `Cargo.lock`.
     runs.
 *   **Slots:** one slot is one request in progress, 100 for each instance.
     WebSocket connections are allowed.
+
+## `elixir`
+
+A web application made with Phoenix, Phoenix LiveView or Plug, built by Mix
+from `mix.lock` into a release. This release plans the type and does not
+build it yet: a deployment ends with `plan.tool_unavailable`.
+
+*   **Detects:** `mix.exs` and `mix.lock` at the top of the bundle, where
+    `mix.lock` has an entry `phoenix`, `bandit` or `plug_cowboy`. The
+    `mix.exs` of an umbrella project is at the top too. A Rust project with
+    an Elixir project in a directory of its own stays `rust`. Where the top
+    has both an Elixir and a Rust web project, both types fit and
+    `openseat init` asks.
+*   **Needs:** `mix.exs` and `mix.lock` at the top of the bundle. Without
+    them: `plan.lockfile_missing`.
+*   **Runs:** `{env}/bin/openseat-release start`, which starts the release
+    whatever its name is. The application listens on the Unix socket named
+    by the variable `OPENSEAT_SOCKET`; see below.
+*   **Settings in `[runtime]`:** `elixir`, `release`, `assets`, `migrate`
+    and `health`, in the table below. A value that cannot be right is
+    refused with `plan.invalid_project_file`.
+*   **Readiness:** `GET /` every 500 milliseconds until the answer is 200,
+    204, 301, 302, 303, 307, 308, 401, 403 or 404. With `health`, that path
+    must answer 200, and is checked every 10 seconds while the instance
+    runs. The request is for the host `localhost`, which the settings Phoenix
+    generates leave out of the redirect to HTTPS. Leave `health` unset in a
+    project that redirects `localhost` too.
+*   **Slots:** one slot is one visitor's session, 100 for each instance.
+    WebSocket connections are allowed.
+*   **Instances:** one, unless `[capacity] max_instances` says more.
+    Instances are not connected to each other. An application that uses
+    PubSub or Presence and needs more than one shares them through its
+    database or Redis.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `elixir` | unset | The Elixir version. Without it, the version for `elixir` in `.tool-versions`, else the newest one listed. |
+| `release` | unset | The release to build, for a project that defines more than one: a lower-case letter, then up to 63 lower-case letters, digits or `_`. |
+| `assets` | `"assets.deploy"` | The Mix task that builds the assets, used when the project names it. `""` builds none. |
+| `migrate` | unset | A function that changes the database, such as `"Hello.Release.migrate"`. Each deployment runs it once, before the first instance of the new version starts. See below. |
+| `health` | unset | A path that answers 200 when the application is well. |
+
+**Assets.** The Hub looks for the task in the `mix.exs` at the top and in
+those of `apps/*/`. It reads them as text: the task counts as named where its
+name stands in quotes, as in `"assets.deploy": [...]`, or, for a name without
+a dot, as a key such as `build: [...]`. A comment that holds the name in
+quotes counts too; set `assets = ""` if the build then fails for a task that
+does not exist. If no `mix.exs` names `assets.deploy`, no assets are built. A
+task that you set yourself and no `mix.exs` names is refused with
+`plan.invalid_project_file`.
+
+**The socket.** A Phoenix project adds these lines at the end of
+`config/runtime.exs`, with its own names:
+
+```elixir
+if socket = System.get_env("OPENSEAT_SOCKET") do
+  config :hello, HelloWeb.Endpoint,
+    http: [ip: {:local, socket}, port: 0],
+    server: true
+end
+```
+
+Without them the application starts on a port that nobody can reach, and the
+instance does not become ready. The files that Phoenix generates for an
+umbrella project do not read `PHX_HOST`. Such a project also adds
+`url: [host: System.get_env("PHX_HOST"), port: 443, scheme: "https"]`:
+without it LiveView refuses the visitors' WebSocket. A space with more than
+one address lists them in `check_origin`.
+
+**Variables.** Besides the [common ones](./project-file.md#launch), an
+instance gets:
+
+| Variable | Value | Can the space set another? |
+| --- | --- | --- |
+| `PHX_HOST` | The host of `OPENSEAT_URL` | yes |
+| `PHX_SERVER` | `true` | yes |
+| `LANG` | `C.UTF-8` | yes |
+| `RELEASE_TMP` | A private directory that goes with the instance | no |
+| `RELEASE_DISTRIBUTION` | `none`: the instance opens no port for other Erlang nodes | no |
+| `ERL_CRASH_DUMP_BYTES` | `0`: no crash dump, which would hold the secrets | no |
+
+A value for one of the last three in `[launch] env` or in a secret has no
+effect. A release may write its settings to `RELEASE_TMP` before it starts,
+secrets included. On the `systemd` backend the directory is in the `/tmp` of
+the instance's own unit, on `process` in the instance's runtime directory. A
+run, such as the migration, has a directory of its own.
+
+**The migration.** With `migrate`, each deployment runs
+`{env}/bin/openseat-release eval` with that function once, after the build and
+before the first instance of the new version starts. The function is written as
+`Module.function`, in at most 200 characters. It has the variables, the
+secrets, the volumes and the memory of an instance, but no `OPENSEAT_SOCKET`.
+Its output is in the deployment's log.
+
+The version before answers its visitors meanwhile, so it must be able to work
+with the changed database. If the function fails, or takes longer than the
+operator allows, the deployment fails and the version before stays active:
+see [`deploy.migration_failed`](./troubleshooting.md#deploymigration_failed).
+A part of the changes may then be in the database, and the next deployment
+runs the function again. The migrations of Ecto go on where they stopped.
+
+A rollback, a restart, a rebuild and a change of settings or secrets do not
+run it. A rollback does not undo what it changed.
+
+**Programs without cookies.** A session is recognised by its cookie. A
+program that calls the application and does not keep the cookie takes a new
+slot with each request, until `[session] session_idle_timeout`. For an API
+called this way, set more `slots_per_instance` or a shorter timeout.
 
 ## Job types
 

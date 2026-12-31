@@ -193,6 +193,13 @@ jobs:
           /opt/openseat-tools/pandoc-${PANDOC_VERSION}/bin/pandoc --version | head -n 1
           echo "OPENSEAT_TEST_QUARTO=/opt/openseat-tools/quarto-${QUARTO_VERSION}/bin/quarto" >> "$GITHUB_ENV"
           echo "OPENSEAT_TEST_PANDOC=/opt/openseat-tools/pandoc-${PANDOC_VERSION}/bin/pandoc" >> "$GITHUB_ENV"
+      # The tests of Elixir builds (elixir_build.rs) fail on a machine without
+      # an Elixir, unless OPENSEAT_SKIP_ELIXIR_TESTS=1 is set. This is the
+      # only job that runs them; their packages come from the tests themselves.
+      - name: Install Erlang, Elixir, Hex and Rebar
+        run: |
+          sudo scripts/install-elixir.sh /opt/openseat-elixir > "$RUNNER_TEMP/elixir.env"
+          cat "$RUNNER_TEMP/elixir.env" >> "$GITHUB_ENV"
       # The browser tests (acceptance test G-5) fail on a machine without
       # Node, Playwright and its Chromium, so that they are never silently
       # skipped. They run as the runner's user: the browser goes to that

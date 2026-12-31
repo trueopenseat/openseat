@@ -18,20 +18,43 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   than `elixir.migrate_timeout` (`deploy.migration_timeout`). A rollback, a
   rebuild, a restart and a change of settings or secrets do not run it. The
   deployment has the new state `migrating` and the new phase `migrate`, and
-  the run has the new trigger `migrate`. No content type uses it yet.
+  the run has the new trigger `migrate`.
 - On the `process` backend, a run past its time limit is now asked to end
   (`SIGTERM`) and has 10 seconds before it is ended by force, as on the
   `systemd` backend. It was ended by force at once.
+- A build that is cancelled, or stopped by the deployment's time limit, no
+  longer leaves its scratch directory until the Hub starts again. This is so
+  for every kind of environment.
+- On a `process` backend the Hub builds an environment of `elixir_mix(...)`:
+  it fetches the packages that `mix.lock` names, then compiles them, the
+  project and its assets without a proxy, and keeps the release that
+  `mix release` makes. The limits are those of `[builds.elixir]`. A step that
+  fails says what to change, for example an asset tool that is not listed. On
+  a `systemd` backend such a deployment still ends with
+  `plan.tool_unavailable`.
 - The package and the image hold a new program,
-  `/usr/lib/openseat/openseat-mix`. It will fetch the packages of an Elixir
-  build, check them against `mix.lock` and unpack them inside the build's
-  sandbox. No content type uses it yet.
+  `/usr/lib/openseat/openseat-mix`. It fetches the packages of an Elixir
+  build, checks them against `mix.lock` and unpacks them, in the first of the
+  build's two steps. No built-in content type uses it yet.
 - `openseat-helper` can run the two steps of an Elixir build, each in a unit
   of its own: fetching without Elixir, and compiling without a way to the
   network. It accepts only a toolchain that `[[interpreters.elixir]]` lists
   and applies the limits of `[builds.elixir]`. The helper's protocol is now
   version 10; requests for everything else are written as before. The Hub
   does not ask for an Elixir build yet.
+- The built-in content type `elixir`, for Phoenix, Phoenix LiveView and Plug.
+  `openseat init` offers it for a project whose `mix.lock` names `phoenix`,
+  `bandit` or `plug_cowboy`. It is planned and not built yet: a deployment
+  ends with `plan.tool_unavailable`. A slot is a session, and a space has one
+  instance unless it sets `max_instances`. `[runtime] migrate` names the
+  function that a deployment runs once. See [docs/content-types.md](./docs/content-types.md#elixir).
+- An instance of a release gets `RELEASE_TMP`, a private directory that is
+  gone with the instance. A run in an Elixir environment gets one too, which
+  is gone with the run.
+- A content type of the operator can let a text setting be empty, with
+  `setting(type = "string", allow_empty = True)`. This part is unstable.
+- An operator's own content type named `elixir` is no longer loaded, because
+  the name is now that of a built-in type. Give it another name.
 
 ### Published outputs on an installed Hub
 
@@ -385,17 +408,15 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   tools that build a project's assets (`[[elixir.tools]]`), the Hex repository
   (`repositories.hex`), the limits of a build (`[builds.elixir]`) and
   `elixir.migrate_timeout`. `openseat-hub check` examines what is listed, and
-  `openseat-hub detect-interpreters` finds Elixir in `/usr` and `/opt`. Nothing
-  is built with them yet. In a cluster, upgrade every node before you set one:
-  an older Hub or helper refuses a file with a key it does not know.
+  `openseat-hub detect-interpreters` finds Elixir in `/usr` and `/opt`. In a
+  cluster, upgrade every node before you set one: an older Hub or helper
+  refuses a file with a key it does not know.
 - A content type of the operator can name an Elixir project as its environment
   with `elixir_mix(...)`, and read the listed versions from
   `ctx.platform.elixir`
   ([docs/content-type-authoring.md](docs/content-type-authoring.md)). Both are
   unstable parts. The Hub reads `mix.lock`, chooses the toolchain and computes
-  the environment's key; the build comes later, and until then such a
-  deployment ends with `plan.tool_unavailable`. The keys of all other
-  environments are the same.
+  the environment's key. The keys of all other environments are the same.
 - Galaxies: a group of spaces that belongs to a team, with members and
   roles of its own ([docs/galaxies.md](docs/galaxies.md)). An administrator
   makes one with `openseat galaxy create`. `openseat deploy --galaxy` makes

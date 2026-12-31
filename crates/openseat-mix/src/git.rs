@@ -72,9 +72,8 @@ pub fn fetch(
         Ok(()) => {}
         // The server gives out no commit by its id, or does not have it.
         Err(Failed {
-            network: false,
-            failure,
-        }) if failure.code == Code::PackageBuildFailed => {
+            why: Why::Refused, ..
+        }) => {
             let all = [
                 &fetch[..],
                 &[
@@ -154,9 +153,19 @@ struct Git<'a> {
 }
 
 struct Failed {
-    /// Whether another try may succeed.
-    network: bool,
+    why: Why,
     failure: Failure,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Why {
+    /// Another try may succeed.
+    Network,
+    /// `git` itself ended and says that it cannot have what it was asked for.
+    Refused,
+    /// Anything else: it was stopped for its size, its time or another
+    /// package, it did not start, the host is denied, or the disk is full.
+    Final,
 }
 
 impl Git<'_> {
@@ -168,7 +177,9 @@ impl Git<'_> {
         let mut tried = 1;
         loop {
             match self.start(args) {
-                Err(Failed { network: true, .. }) if tried < TRIES => {
+                Err(Failed {
+                    why: Why::Network, ..
+                }) if tried < TRIES => {
                     crate::fetch::pause(tried);
                     tried += 1;
                 }
@@ -180,7 +191,7 @@ impl Git<'_> {
     fn start(&self, args: &[&str]) -> Result<(), Failed> {
         let app = &self.package.app;
         let fault = |failure| Failed {
-            network: false,
+            why: Why::Final,
             failure,
         };
         let mut command = Command::new(THIS_PROGRAM);
@@ -299,10 +310,12 @@ impl Git<'_> {
                 format!("`git` could not get `{app}`: {last}"),
             )
         };
-        Failed {
-            network: failure.code == Code::RepositoryUnreachable,
-            failure,
-        }
+        let why = match failure.code {
+            Code::RepositoryUnreachable => Why::Network,
+            Code::PackageBuildFailed => Why::Refused,
+            _ => Why::Final,
+        };
+        Failed { why, failure }
     }
 }
 
@@ -348,6 +361,16 @@ mod tests {
         assert_eq!(
             code("fatal: write error: No space left on device"),
             Code::DiskLow
+        );
+        let why = |said: &str| git.explain(said).why;
+        assert_eq!(
+            why("fatal: remote error: upload-pack: not our ref"),
+            Why::Refused
+        );
+        assert_eq!(why(&format!("{unable}: x")), Why::Network);
+        assert_eq!(
+            why("fatal: write error: No space left on device"),
+            Why::Final
         );
     }
 }

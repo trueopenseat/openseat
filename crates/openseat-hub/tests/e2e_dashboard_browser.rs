@@ -364,7 +364,6 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
             run_on_deploy: false,
             defaults: SpaceSettings::default(),
             build: Vec::new(),
-            before_start: None,
             params: None,
         });
         made.params = serde_json::from_value::<ParamDecls>(json!({

@@ -4474,7 +4474,7 @@ impl<S: Store + 'static> Deployer<S> {
         )
         .then(|| {
             crate::spec_builder::release_tmp_of_run(
-                &inner.backends.kind_of(on),
+                inner.config.kinds.get(on).map_or("", |kind| kind.as_str()),
                 &inner.layout,
                 &target.instance_id,
             )

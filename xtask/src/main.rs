@@ -131,7 +131,12 @@ const ALLOWED: &[(&str, &[&str])] = &[
 /// (dev-dependencies), beside what [`ALLOWED`] gives it. The dispatcher's
 /// tests check its in-memory places against the store's own rules
 /// (`tests/rules_agree.rs`); the dispatcher itself never reaches the store.
-const ALLOWED_IN_TESTS: &[(&str, &[&str])] = &[("openseat-dispatch", &["openseat-store"])];
+/// The tests of Elixir builds check that what the Hub writes is what
+/// `openseat-mix` reads; the Hub itself never links it (EL-23).
+const ALLOWED_IN_TESTS: &[(&str, &[&str])] = &[
+    ("openseat-dispatch", &["openseat-store"]),
+    ("openseat-exec", &["openseat-mix"]),
+];
 
 /// Outside crates that only the listed workspace crates may depend on.
 const RESTRICTED: &[(&str, &[&str])] = &[

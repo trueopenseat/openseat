@@ -121,7 +121,6 @@ fn axe_finds_nothing_on_any_screen_in_both_schemes_at_320_and_1280_pixels() {
             run_on_deploy: false,
             defaults: SpaceSettings::default(),
             build: Vec::new(),
-            before_start: None,
             params: None,
         });
         hub.app.store.insert_version(&made).await.unwrap();

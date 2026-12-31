@@ -4,7 +4,7 @@ use crate::bundle::BundleLimits;
 use openseat_content::Platform;
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::meta::ContentMode;
-use openseat_types::config::{HubConfig, IdRange, RustConfig};
+use openseat_types::config::{BackendKind, HubConfig, IdRange, RustConfig};
 use openseat_types::settings::{OperatorLimits, ServerDefaults};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -246,6 +246,9 @@ pub struct DeployConfig {
     /// groups whose members may deploy to it (C29). A backend not listed
     /// admits everyone who may deploy.
     pub publishers: BTreeMap<String, Vec<String>>,
+    /// `[[backends]].kind`: the kind of each backend, by its name. It
+    /// decides where an instance and a run have a directory of their own.
+    pub kinds: BTreeMap<String, BackendKind>,
     /// The `[rust]` table: whether a publisher may bring a finished
     /// program, and the largest one that is accepted.
     pub rust: RustConfig,
@@ -455,6 +458,11 @@ impl DeployConfig {
                 .filter(|b| !b.publishers.is_empty())
                 .map(|b| (b.name.clone(), b.publishers.clone()))
                 .collect(),
+            kinds: config
+                .backends
+                .iter()
+                .map(|b| (b.name.clone(), b.kind))
+                .collect(),
             rust: config.rust.clone(),
             volumes: VolumeRules {
                 measured_quotas: config.storage.measured_quotas,
@@ -538,6 +546,12 @@ mod tests {
         let (first, last) = openseat_types::podman::DEFAULT_VOLUME_GIDS;
         let mut groups = BTreeMap::from([("containers".to_owned(), [first, last])]);
         assert_eq!(config("").volumes.groups, groups);
+        let kinds: Vec<_> = config("")
+            .kinds
+            .iter()
+            .map(|(name, kind)| format!("{name}: {kind}"))
+            .collect();
+        assert_eq!(kinds, ["containers: podman", "units: systemd"]);
         groups.insert("units".to_owned(), [70_000, 70_999]);
         assert_eq!(
             config("volume_gids = [70000, 70999]").volumes.groups,

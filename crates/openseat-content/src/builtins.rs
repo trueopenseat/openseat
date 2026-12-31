@@ -245,7 +245,19 @@ fn interface(builder: &mut GlobalsBuilder) {
             )?,
         }
         want("setting", &kwargs, "doc", "a string", is_text_or_none)?;
-        construct(heap, "setting", &kwargs, &["type", "default"], &["doc"])
+        if kwargs.contains_key("allow_empty") {
+            Host::current().mark_unstable("setting(allow_empty = ...)");
+            want("setting", &kwargs, "allow_empty", "True or False", |v| {
+                v.unpack_bool().is_some()
+            })?;
+        }
+        construct(
+            heap,
+            "setting",
+            &kwargs,
+            &["type", "default"],
+            &["doc", "allow_empty"],
+        )
     }
 
     /// Returned by `detect` when the type fits.

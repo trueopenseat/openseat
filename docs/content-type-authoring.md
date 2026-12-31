@@ -224,6 +224,7 @@ it uses:
 | Part | In this release |
 | --- | --- |
 | `setting(type = "int" \| "bool")` | Provided. A publisher writes the value as text in `[runtime]` (`"8"`, `"true"`); the definition receives a number or a truth value. |
+| `setting(type = "string", allow_empty = True)` | Provided. The publisher may set the text to nothing (`""`), which is otherwise refused, and the default may be empty. For a setting whose empty text turns something off, such as `assets` of the built-in `elixir` type. |
 | `run(loopback = True)` | Provided. The run gets a loopback interface in a network namespace of its own. The built-in `quarto` type uses it. |
 | `build = [step(...)]` in a plan | Provided; see below. |
 | `health = http_get(...)`, `warmup = http_get(...)` in `service_plan` | Provided; see below. |
@@ -281,7 +282,10 @@ An instance and a run get these variables besides the common ones. `PATH`
 (`{env}/bin` and the system's directories), `RELEASE_DISTRIBUTION=none` and
 `ERL_CRASH_DUMP_BYTES=0` are fixed. `LANG=C.UTF-8`, `PHX_SERVER=true` and
 `PHX_HOST`, which is the host of `OPENSEAT_URL` without its port, are
-defaults: the plan, the server and the space can set others.
+defaults: the plan, the server and the space can set others. An instance also
+gets `RELEASE_TMP`, a private directory that goes with it and that nobody can
+set. The script `{env}/bin/openseat-release` makes the directory, so start the
+release with it.
 
 ### `health`: a check while the instance serves
 

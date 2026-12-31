@@ -835,6 +835,7 @@ pub fn config() -> DeployConfig {
         domains_per_space: 3,
         domains_upstream: false,
         publishers: Default::default(),
+        kinds: Default::default(),
         rust: Default::default(),
         volumes: openseat_deploy::VolumeRules::in_dir("/tmp"),
     }

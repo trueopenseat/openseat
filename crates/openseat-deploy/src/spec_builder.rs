@@ -158,6 +158,37 @@ fn kind_env(plan: &EnvironmentPlan, env_path: &Path, interpreter: &Path, url: &s
     (fixed, soft)
 }
 
+/// `RELEASE_TMP` of an instance of a release: a directory that goes with
+/// the instance (EL-24). A release may write its settings there before it
+/// starts, secrets included. `backend` is the kind of the backend.
+///
+/// A unit of the service manager has a `/tmp` of its own. Every other kind
+/// gets a directory in the instance's runtime directory, which only the
+/// Hub's user can enter and which is removed when the instance is stopped.
+/// `openseat-release` makes the directory.
+pub fn release_tmp(backend: &str, layout: &Layout, instance: &InstanceId) -> PathBuf {
+    if backend == "systemd" {
+        PathBuf::from("/tmp/openseat-release")
+    } else {
+        layout.instance_run_dir(instance).join("release")
+    }
+}
+
+/// `RELEASE_TMP` of a run in an environment of Elixir, a migration's or a
+/// job's: a directory that goes with the run, as [`release_tmp`] is for an
+/// instance. `backend` is the kind of the backend.
+///
+/// A run has a runtime directory of its own, which only the Hub's user can
+/// enter and which is removed with the run. A unit or a container has a
+/// `/tmp` of its own, and does not write to that directory.
+pub fn release_tmp_of_run(backend: &str, layout: &Layout, run: &InstanceId) -> PathBuf {
+    if matches!(backend, "systemd" | "podman" | "kubernetes") {
+        PathBuf::from("/tmp/openseat-release")
+    } else {
+        layout.run_run_dir(run).join("release")
+    }
+}
+
 /// The host of an address of a space, without the scheme, the port and the
 /// path. Where spaces share the Hub's own host, it is that host.
 fn host_of_url(url: &str) -> &str {
@@ -320,6 +351,9 @@ struct Template {
     network: openseat_types::settings::Network,
     image: Option<String>,
     volumes: Vec<VolumeMount>,
+    /// For a release alone: the kind of the backend the instance is on,
+    /// empty if it is not known.
+    release_on: Option<&'static str>,
 }
 
 impl SpecTemplate for Template {
@@ -355,6 +389,12 @@ impl SpecTemplate for Template {
             "OPENSEAT_SOCKET".into(),
             text(&self.layout.instance_socket(instance)),
         );
+        if let Some(kind) = self.release_on {
+            sources.provided.insert(
+                "RELEASE_TMP".into(),
+                text(&release_tmp(kind, &self.layout, instance)),
+            );
+        }
         Ok(InstanceSpec {
             instance_id: instance.clone(),
             space_id: self.space_id,
@@ -451,6 +491,8 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
         | EnvironmentPlan::PrebuiltBinary { .. }
         | EnvironmentPlan::ElixirMix { .. } => None,
     };
+    let release_on = matches!(inputs.plan.environment, EnvironmentPlan::ElixirMix { .. })
+        .then(|| config.kinds.get(&inputs.backend).map_or("", |k| k.as_str()));
     let template = Template {
         space_id: inputs.space_id,
         version_id: inputs.version_id,
@@ -484,6 +526,7 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
         network: effective.network,
         image: inputs.image,
         volumes,
+        release_on,
     };
     Ok(WantedSpec {
         space_name: inputs.space_name,
@@ -552,21 +595,6 @@ pub struct RunInputs {
     /// `RELEASE_TMP`, for a run in an environment of Elixir
     /// ([`release_tmp_of_run`]).
     pub release_tmp: Option<PathBuf>,
-}
-
-/// `RELEASE_TMP` of a run in an environment of Elixir, a migration's or a
-/// job's: a directory that goes with the run (EL-24). A release may write its
-/// settings there before it starts, secrets included. `backend` is the kind of the backend.
-///
-/// The unit or the container of a run has a `/tmp` of its own. The `process`
-/// kind has none, so there it is in the run's runtime directory, which only
-/// the Hub's user can enter and which is removed with the run.
-pub fn release_tmp_of_run(backend: &str, layout: &Layout, run: &InstanceId) -> PathBuf {
-    if backend == "process" {
-        layout.run_run_dir(run).join("release")
-    } else {
-        PathBuf::from("/tmp/openseat-release")
-    }
 }
 
 /// What a run of a service has as an instance does, and a job's has not.
@@ -863,7 +891,16 @@ mod tests {
             domains_upstream: false,
             publishers: Default::default(),
             rust: Default::default(),
+            kinds: BTreeMap::new(),
             volumes: crate::config::VolumeRules::in_dir("/data/volumes"),
+        }
+    }
+
+    /// The same, with the backend `default` of this kind.
+    fn config_on(kind: openseat_types::config::BackendKind) -> DeployConfig {
+        DeployConfig {
+            kinds: [("default".to_owned(), kind)].into(),
+            ..config()
         }
     }
 
@@ -1441,6 +1478,159 @@ mod tests {
             let spec = build(made, &config(), &layout()).unwrap();
             assert_eq!(spec.spec_hash, pinned, "{environment:?}");
         }
+    }
+
+    fn phoenix() -> SpecInputs {
+        let mut made = inputs(plan_of(
+            "elixir",
+            &[
+                ("mix.exs", "defmodule Hello.MixProject do\nend\n"),
+                (
+                    "mix.lock",
+                    "%{\n  \"phoenix\": {:hex, :phoenix, \"1.8.1\"},\n}\n",
+                ),
+            ],
+        ));
+        made.content_type = "elixir".into();
+        made.interpreter_path = "/opt/elixir/1.18.4/bin/elixir".into();
+        made
+    }
+
+    #[test]
+    fn the_hub_gives_phoenix_its_host_and_lets_the_space_override_it() {
+        let env_of = |own: &[(&str, &str)]| {
+            let mut made = phoenix();
+            made.settings.launch.env = env(own);
+            let spec = build(made, &config(), &layout()).unwrap();
+            let one = spec.template.instance_spec(&InstanceId::new()).unwrap();
+            assert_eq!(
+                one.command,
+                ["/data/envs/abab/bin/openseat-release", "start"]
+            );
+            one.env
+        };
+        let given = env_of(&[]);
+        assert_eq!(given["PHX_HOST"], "api.apps.example.com");
+        assert_eq!(given["PHX_SERVER"], "true");
+        assert_eq!(given["RELEASE_DISTRIBUTION"], "none");
+        let own = env_of(&[("PHX_HOST", "other"), ("RELEASE_DISTRIBUTION", "name")]);
+        assert_eq!(own["PHX_HOST"], "other");
+        assert_eq!(own["RELEASE_DISTRIBUTION"], "none");
+    }
+
+    /// EL-24: a release may write its settings there, secrets included.
+    #[test]
+    fn a_run_of_a_release_never_has_the_shared_tmp_or_the_directory_of_an_instance() {
+        let (layout, run) = (layout(), InstanceId::new());
+        let own = layout.run_run_dir(&run).join("release");
+        for kind in ["", "process"] {
+            assert_eq!(release_tmp_of_run(kind, &layout, &run), own);
+        }
+        // Their `/tmp` is the unit's or the container's.
+        for kind in ["systemd", "podman", "kubernetes"] {
+            assert_eq!(
+                release_tmp_of_run(kind, &layout, &run),
+                Path::new("/tmp/openseat-release")
+            );
+        }
+        assert_ne!(own, release_tmp("process", &layout, &run));
+    }
+
+    #[test]
+    fn a_release_has_a_private_directory_that_goes_with_its_instance() {
+        use openseat_types::config::BackendKind;
+        let instance = InstanceId::new();
+        let (config_systemd, config_process) = (
+            config_on(BackendKind::Systemd),
+            config_on(BackendKind::Process),
+        );
+        let in_run_dir = format!("/run/openseat/i/{instance}/release");
+        let mut hashes = Vec::new();
+        // A backend whose kind is not known gives the private one: only a
+        // unit of the service manager has a `/tmp` of its own.
+        for (config, expected) in [
+            (&config_systemd, "/tmp/openseat-release"),
+            (&config_process, in_run_dir.as_str()),
+            (&config(), in_run_dir.as_str()),
+        ] {
+            let mut made = phoenix();
+            made.space_id = "0193a5b0-0000-7000-8000-000000000001".parse().unwrap();
+            // Neither the space, its secrets nor the operator set it.
+            made.settings.launch.env = env(&[("RELEASE_TMP", "/tmp/plain")]);
+            made.secrets = env(&[("RELEASE_TMP", "/tmp/secret")]);
+            let spec = build(made, config, &layout()).unwrap();
+            let one = spec.template.instance_spec(&instance).unwrap();
+            assert_eq!(one.env["RELEASE_TMP"], expected);
+            hashes.push(spec.spec_hash);
+        }
+        // It is per instance, so it is not in the spec hash.
+        assert_eq!(hashes[0], hashes[1]);
+        assert_eq!(hashes[0], hashes[2]);
+    }
+
+    /// What a built-in type plans gives the hash it gave before the type
+    /// `elixir` was there: an upgrade replaces no running instance.
+    #[test]
+    fn no_spec_hash_of_another_type_moves() {
+        let python = |package: &str| {
+            format!(
+                "version = 1\n[[package]]\nname = \"{package}\"\n[[package]]\nname = \"uvicorn\"\n"
+            )
+        };
+        let renv = "{\"R\": {\"Version\": \"4.4.1\"}, \"Packages\": {\"shiny\": {\"Package\": \"shiny\"}, \"plumber\": {\"Package\": \"plumber\"}}}";
+        let cargo = "[package]\nname = \"web\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\naxum = \"0.8\"\n";
+        let lock = "version = 4\n[[package]]\nname = \"web\"\nversion = \"0.1.0\"\n";
+        let (fastapi, shiny, streamlit) = (python("fastapi"), python("shiny"), python("streamlit"));
+        type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+        let types: [Case<'_>; 6] = [
+            (
+                "fastapi",
+                &[("main.py", "app = None\n"), ("uv.lock", &fastapi)],
+                "d1882c7b9374f3e3a5b1a6f1f34cbb99ee7b81841adc3b8187106fe210cc4dff",
+            ),
+            (
+                "shiny-python",
+                &[("app.py", "app = None\n"), ("uv.lock", &shiny)],
+                "b81776504d2ad8561e5c0163fdab42d53aad674994cb9c3d6367c715cd79cbe2",
+            ),
+            (
+                "streamlit",
+                &[("app.py", "import streamlit\n"), ("uv.lock", &streamlit)],
+                "69aca05e1f6bebd97b650d68410518d4f75de2185554fb22503ee8193633e310",
+            ),
+            (
+                "shiny-r",
+                &[("app.R", "library(shiny)\n"), ("renv.lock", renv)],
+                "0f4971316fa34968c3b01a78308b5031172bf34d35d7b83480299c7e318bf96f",
+            ),
+            (
+                "plumber",
+                &[("plumber.R", "library(plumber)\n"), ("renv.lock", renv)],
+                "11ee8fd6d2b97a33667e89fffc0c30028c776b9cdea4c2bfd894384dd3528668",
+            ),
+            (
+                "rust",
+                &[
+                    ("Cargo.toml", cargo),
+                    ("Cargo.lock", lock),
+                    ("src/main.rs", "fn main() {}\n"),
+                ],
+                "b8fef78896685b5e5f9297194857d627118f5a40e80bf739613f850eb468970e",
+            ),
+        ];
+        let mut made_now = Vec::new();
+        let mut pins = Vec::new();
+        for (content_type, files, pinned) in types {
+            let mut made = inputs(plan_of(content_type, files));
+            made.space_id = "0193a5b0-0000-7000-8000-000000000001".parse().unwrap();
+            made.content_type = content_type.into();
+            let spec = build(made, &config(), &layout()).unwrap();
+            let env = spec.template.instance_spec(&InstanceId::new()).unwrap().env;
+            assert!(!env.contains_key("RELEASE_TMP"), "{content_type}");
+            made_now.push((content_type, spec.spec_hash.to_string()));
+            pins.push((content_type, pinned.to_owned()));
+        }
+        assert_eq!(made_now, pins);
     }
 
     /// A move into another galaxy or out of one is a new hash, so that the

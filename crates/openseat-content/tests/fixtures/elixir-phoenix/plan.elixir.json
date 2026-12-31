@@ -1,0 +1,50 @@
+{
+  "defaults": {
+    "capacity": {
+      "max_instances": 1,
+      "slots_per_instance": 100
+    },
+    "launch": {},
+    "resources": {},
+    "retention": {},
+    "session": {}
+  },
+  "environment": {
+    "assets": "assets.deploy",
+    "kind": "elixir_mix",
+    "lockfile": "mix.lock",
+    "tool_versions": "1.18.2-otp-27"
+  },
+  "launch": {
+    "command": [
+      "{env}/bin/openseat-release",
+      "start"
+    ],
+    "listen": {
+      "kind": "unix_socket"
+    },
+    "workdir": "{bundle}"
+  },
+  "plan_version": 1,
+  "readiness": {
+    "expect_status": [
+      200,
+      204,
+      301,
+      302,
+      303,
+      307,
+      308,
+      401,
+      403,
+      404
+    ],
+    "interval": "500ms",
+    "kind": "http_get",
+    "path": "/"
+  },
+  "routing": {
+    "websocket": true
+  },
+  "slot_unit": "session"
+}

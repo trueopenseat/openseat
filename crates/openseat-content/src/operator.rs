@@ -474,6 +474,8 @@ pub struct CheckInput<'a> {
     pub limits: &'a Limits,
 }
 
+/// A setting as the API lists it. `allow_empty` is left out while it is an
+/// unstable part of the interface: what the API shows has to stay.
 fn setting_out(setting: &SettingInfo) -> TypeSetting {
     TypeSetting {
         setting_type: match setting.kind {
