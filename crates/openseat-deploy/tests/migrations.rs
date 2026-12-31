@@ -29,6 +29,7 @@ use openseat_store::model::{
 use openseat_store::repo::{
     BackendRepo, DeploymentRepo, GalaxyRepo, IntegrationRepo, RunRepo, SpaceRepo, UserRepo,
 };
+use openseat_store::testing_postgres::StoreAt;
 use openseat_types::api::deployments::{DeploymentLogEvent, DeploymentTrigger};
 use openseat_types::api::integrations::{IntegrationKind, Template};
 use openseat_types::api::rebuilds::{RebuildRequest, RebuildState};
@@ -272,6 +273,8 @@ struct Place {
     dir: tempfile::TempDir,
     layout: Layout,
     user: UserId,
+    /// Its database, which the next Hub at the place opens again.
+    database: tokio::sync::OnceCell<StoreAt>,
 }
 
 impl Place {
@@ -286,6 +289,7 @@ impl Place {
             dir,
             layout,
             user: UserId::new(),
+            database: tokio::sync::OnceCell::new(),
         }
     }
 }
@@ -305,8 +309,9 @@ impl Real {
     /// A Hub at `place`, before it takes up what an earlier one left.
     async fn starting(place: &Place, runs: RunLimits) -> Self {
         let layout = place.layout.clone();
-        let store =
-            Arc::new(openseat_store::testing_postgres::store_at(&layout.database(), 0).await);
+        let file = layout.database();
+        let database = place.database.get_or_init(|| StoreAt::new(&file)).await;
+        let store = Arc::new(database.open(0).await.unwrap());
         if store.user(place.user).await.unwrap().is_none() {
             let user = User {
                 id: place.user,

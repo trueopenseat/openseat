@@ -1509,7 +1509,7 @@ def plan(ctx):
     return service_plan(
         environment = elixir_mix(lockfile = "mix.lock"),
         launch = launch(command = ["{{env}}/bin/x", "{{socket}}"], listen = unix_socket()),
-        readiness = http_get(path = "/"),
+        readiness = http_get(path = "/", expect_status = [200], interval = "1s"),
         routing = routing(websocket = True),
         before_start = ["{{env}}/bin/x", "eval"],
     )

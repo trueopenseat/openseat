@@ -33,9 +33,9 @@ function valueText(value: unknown): string {
   return visible(cut(text === undefined ? "" : text, 200));
 }
 
-// The runs of a deployment or a rollback, a migration too, are steps of it: to end one is to
-// make the deployment fail, which the dashboard's token may not do (it may
-// cancel a deployment on its own screen).
+// The runs of a deployment, its migration too, and of a rollback are steps of
+// it: to end one is to make the deployment fail, which the dashboard's token
+// may not do (it may cancel a deployment on its own screen).
 function mayCancel(run: RunRow): boolean {
   return (run.state === "queued" || run.state === "running") && run.trigger !== "deploy" && run.trigger !== "rollback" && run.trigger !== "migrate";
 }
