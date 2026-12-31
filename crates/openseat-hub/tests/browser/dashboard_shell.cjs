@@ -672,6 +672,25 @@ async function deploymentEnds(browser, out, step) {
   await page.evaluate(() => window.__end());
   await page.waitForTimeout(500);
   out.no_end = await read();
+  // The log ends after a cancel, and the deployment goes on.
+  await open('starting');
+  release = await asking();
+  now.cancel = answer(202, row('starting'));
+  await release();
+  await page.evaluate(() => window.__end());
+  await page.waitForTimeout(500);
+  out.no_end_asked = await read();
+  // The end takes the keyboard from the cancel, and leaves the page where the
+  // person has it.
+  await page.setViewportSize({ width: 1000, height: 300 });
+  await open('starting');
+  release = await asking();
+  await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+  const before = await page.evaluate(() => window.scrollY);
+  await push('result', { state: 'cancelled', error: { message: 'It was cancelled.' } });
+  out.scroll = { before, after: await page.evaluate(() => window.scrollY), active: (await read()).active };
+  await release();
+  await page.setViewportSize({ width: 1000, height: 800 });
   step('the ends');
 
   // A run: its message stays open when its end draws the facts again.
@@ -684,9 +703,20 @@ async function deploymentEnds(browser, out, step) {
   await see('runs/r9');
   await page.waitForFunction(() => window.__push !== undefined);
   await page.locator('#tab dl details.message summary').click();
+  // The keyboard is in the message, and has scrolled it.
+  await page.evaluate(() => {
+    const message = document.querySelector('#tab dl details.message pre');
+    message.style.maxHeight = '60px';
+    message.focus();
+    message.scrollTop = 40;
+  });
   await push('result', { state: 'failed', message: HINT });
   await page.waitForTimeout(500);
   out.run_open = await details();
+  out.run_focus = await page.evaluate(() => {
+    const message = document.querySelector('#tab dl details.message pre');
+    return { held: document.activeElement === message, at: message.scrollTop };
+  });
   step('a run');
   await context.close();
   normalised(out);

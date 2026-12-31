@@ -78,6 +78,8 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   files. A deployment whose Elixir instance is not ready in time shows the
   lines in its message. See
   [docs/content-types.md](./docs/content-types.md#elixir).
+- `openseat init` says when an ignore rule leaves out `config/releases.exs`, as
+  it does for `config/runtime.exs`, and says it to a Plug project as well.
 - For a project with SQLite that reads `DATABASE_PATH`, as Phoenix generates it,
   `openseat init` also prints the lines that put the database's file into the
   space's data directory. With `--json` they are in `database_lines`.

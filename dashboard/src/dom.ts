@@ -178,10 +178,11 @@ function focusHeading(): void {
 }
 
 // Puts the keyboard on a node that is not a control, such as a heading or a
-// region that holds an outcome.
-function focusNode(el: HTMLElement): void {
+// region that holds an outcome. `stay`: the page is not scrolled to it, for a
+// change that the person did not make.
+function focusNode(el: HTMLElement, stay = false): void {
   el.setAttribute("tabindex", "-1");
-  el.focus();
+  el.focus({ preventScroll: stay });
 }
 
 // ---- icons -----------------------------------------------------------------
