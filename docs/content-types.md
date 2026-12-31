@@ -90,7 +90,7 @@ What was tried:
 | `streamlit` | Works without being told the prefix: the page finds its scripts and `_stcore/stream` relative to its own address. Tested in Chromium with the fixture's one page, in same-origin mode and in `host` mode over TLS; `server.baseUrlPath` is not set. |
 | `shiny-r` | Works without being told the prefix: the page uses relative addresses. Tested in `host` mode with requests as a browser sends them, WebSocket included; not in a browser. |
 | `plumber` | Works: the router is asked without the prefix. Tested in `host` mode with plain requests. Plumber's documentation pages are not served. |
-| `elixir` | Not tried yet. The project must take its prefix from `OPENSEAT_BASE_PATH`: in `url: [path: ...]` of its endpoint and in the address of its LiveView socket. |
+| `elixir` | A Phoenix project works after four small changes, which are [below](#elixir) under "Under a path". Without them it loads none of its files. Tested in Chromium in same-origin mode over TLS, with LiveView over a WebSocket and by long polling; not tried in `host` mode. |
 | `quarto`, `rmarkdown` | The rendered files refer to each other with relative addresses. Tested in `host` mode with a Quarto document: every file the page names loads under the prefix. |
 
 Detection is used by `openseat init` only. A deployment always uses the type
@@ -492,6 +492,44 @@ came. Behind a proxy that ends TLS, the proxy must send
 [`server.trusted_proxies`](./configuration.md#server); else the browser is sent
 from `https` to `https` without end. On a Hub that serves plain HTTP only, take
 `force_ssl` out.
+
+**Under a path.** In `host` and `same-origin` mode the space is at a path of a
+host, and what Phoenix generates knows only a host of its own: without its
+files, its page is bare and LiveView does not connect. Four changes make it work
+in every mode, with the names of your project for `HelloWeb`. In
+`config/runtime.exs`, add `path:` to the endpoint's `url:`. It gives the prefix
+to everything written as `~p"/..."`, the files under `priv/static` included:
+
+```elixir
+url: [host: host, port: 443, scheme: "https", path: System.get_env("OPENSEAT_BASE_PATH", "/")],
+```
+
+In `lib/hello_web/components/layouts/root.html.heex`, below the line of
+`csrf-token`, tell the page where LiveView is:
+
+```heex
+<meta name="live-path" content={HelloWeb.Endpoint.path("/live")} />
+```
+
+In `assets/js/app.js`, connect there instead of to `"/live"`:
+
+```javascript
+const livePath = document.querySelector("meta[name='live-path']").getAttribute("content")
+const liveSocket = new LiveSocket(livePath, Socket, {
+```
+
+In `lib/hello_web/components/layouts.ex`, and wherever else a link is written as
+a plain `href="/"`, use `~p`:
+
+```heex
+<a href={~p"/"} class="flex-1 flex w-fit items-center gap-2">
+```
+
+The Hub puts the prefix in front of the path of the application's cookies.
+LiveView's check of the origin needs nothing: it compares the host, which is
+`PHX_HOST`. Give visitors the space's
+[primary address](./addresses.md#the-primary-address): the page names that one
+also for a visitor who came by an alias, and LiveView does not connect there.
 
 **Variables.** Besides the [common ones](./project-file.md#launch), an
 instance gets:

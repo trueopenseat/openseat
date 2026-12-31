@@ -883,7 +883,8 @@ pub(crate) fn elixir_failure(
         Step::Release => ("mix release", "Mix's message"),
     };
     let advice = advice(step, elixir, tail).unwrap_or_else(|| {
-        "A build has no network after the fetch, and downloads nothing".to_owned()
+        "After the fetch a build must download nothing, and a `systemd` backend closes the network to it"
+            .to_owned()
     });
     Error::new(
         ErrorCode::RestorePackageBuildFailed,
@@ -1779,12 +1780,12 @@ mod tests {
             (
                 Step::Deps,
                 "Generated rustler_precompiled app\ncould not compile dependency :other, \"mix compile\" failed.",
-                "A build has no network",
+                "After the fetch a build must download nothing",
             ),
             (
                 Step::Compile,
                 "lib/a.ex: include/a.h: No such file or directory",
-                "`mix compile` of the Elixir build failed: A build has no network",
+                "`mix compile` of the Elixir build failed: After the fetch a build must download nothing",
             ),
         ] {
             let message = says(step, tail);
@@ -1938,7 +1939,7 @@ mod tests {
                 2,
                 "** (CompileError) lib/a.ex",
                 ErrorCode::RestorePackageBuildFailed,
-                "`mix compile` of the Elixir build failed: A build has no network",
+                "`mix compile` of the Elixir build failed: After the fetch a build must download nothing",
             ),
             (
                 with("assets", "assets.deploy"),

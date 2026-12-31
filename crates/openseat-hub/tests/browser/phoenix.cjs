@@ -6,6 +6,8 @@
 //   part      "counts": the counter over a WebSocket, and in a second browser
 //             profile by long polling
 //             "visit": one visit, by the browser profile kept in `state`
+//             "path": the links, files and cookies of the project, which
+//             all belong below the path of `space`
 //             "held": a page that stays open until its LiveView is in another
 //             version, by the same profile
 //   space     the application's origin
@@ -126,7 +128,20 @@ run(input.hosts, async (browser, out, step) => {
   watchConsole(page, out);
   await open(page);
   step('opened the counter');
-  if (input.part === 'visit') {
+  if (input.part === 'path') {
+    out.outside = [];
+    page.on('request', (r) => {
+      if (!r.url().startsWith(input.space + '/') && !r.url().startsWith('data:')) out.outside.push(r.url());
+    });
+    await page.reload();
+    await page.locator('#visits').waitFor();
+    out.broken_images = await page.locator('img').evaluateAll(
+      (all) => all.filter((i) => !i.naturalWidth).map((i) => i.src));
+    await page.locator('header a').first().click();
+    await page.waitForLoadState('load');
+    out.home = page.url();
+    out.cookies = (await context.cookies()).map(({ name, path }) => ({ name, path }));
+  } else if (input.part === 'visit') {
     await countTo(page, 1);
     Object.assign(out, await shown(page));
   } else {

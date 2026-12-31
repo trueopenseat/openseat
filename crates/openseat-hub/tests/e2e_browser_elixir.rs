@@ -11,6 +11,8 @@ mod elixir;
 mod phoenix;
 #[path = "common/phoenix_git.rs"]
 mod phoenix_git;
+#[path = "common/phoenix_path.rs"]
+mod phoenix_path;
 #[path = "common/standin.rs"]
 mod standin;
 #[path = "common/world.rs"]
@@ -39,6 +41,41 @@ fn a_phoenix_project_deploys_and_its_liveview_counts() {
         return;
     };
     phoenix::counts(&Site::deployed(&tools, phoenix::TWO_INSTANCES));
+}
+
+#[test]
+fn a_phoenix_project_works_under_a_path() {
+    let Some(tools) = with_a_browser(phoenix::tools("a_phoenix_project_works_under_a_path")) else {
+        return;
+    };
+    phoenix_path::works_under_a_path(&phoenix_path::under_a_path(
+        &tools,
+        phoenix::TWO_INSTANCES,
+        phoenix_path::change_for_a_path,
+    ));
+}
+
+/// The filter of the messages of a page that stays open while its instance is
+/// replaced.
+#[test]
+fn only_a_closed_connection_is_left_out_of_what_the_browser_says() {
+    let said = |why: &str| {
+        phoenix::is_the_lost_connection(&format!(
+            "WebSocket connection to 'wss://hello.apps.test:1/live/websocket?vsn=2.0.0' failed: {why}"
+        ))
+    };
+    assert!(said(
+        "WebSocket is closed before the connection is established."
+    ));
+    assert!(said(
+        "Connection closed before receiving a handshake response"
+    ));
+    for status in ["403", "503"] {
+        assert!(!said(&format!(
+            "Error during WebSocket handshake: Unexpected response code: {status}"
+        )));
+    }
+    assert!(!phoenix::is_the_lost_connection("Uncaught Error: closed"));
 }
 
 #[test]

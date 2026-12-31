@@ -892,12 +892,12 @@ pub(crate) fn rust_failure(
         );
     }
     if step != 0 {
-        // The compile has no network: whatever it says about one is a build
-        // script that tried to download.
+        // The compile has no proxy, and in a sandbox no network: whatever it
+        // says about one is a build script that tried to download.
         return Error::new(
             ErrorCode::RestorePackageBuildFailed,
             format!(
-                "the compile of the Rust build failed. A build script cannot download during the compile; vendor what it needs. Cargo's message:\n{}",
+                "the compile of the Rust build failed. A build script must not download during the compile, and a `systemd` backend closes the network to it; vendor what it needs. Cargo's message:\n{}",
                 last_lines(tail)
             ),
         );
@@ -2276,7 +2276,7 @@ mod tests {
         );
         assert_eq!(e.code, ErrorCode::RestorePackageBuildFailed);
         assert!(
-            e.message.contains("cannot download during the compile"),
+            e.message.contains("must not download during the compile"),
             "{}",
             e.message
         );

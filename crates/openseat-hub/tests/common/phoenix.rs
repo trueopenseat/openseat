@@ -208,6 +208,10 @@ pub struct Site {
     pub hub: Hub,
     pub dir: PathBuf,
     cert: PathBuf,
+    /// `host:port` of the space, and the path it is served under, which is
+    /// empty on a host of its own.
+    host: String,
+    pub base: String,
 }
 
 impl Drop for Site {
@@ -225,7 +229,22 @@ impl Site {
     /// Starts the Hub and deploys the project. `more` is added to its
     /// `openseat.toml`.
     pub fn deployed(tools: &Tools, more: &str) -> Site {
-        let mut hub = Hub::new();
+        let hub = Hub::new();
+        let host = hub.space_host(SPACE);
+        Site::start(tools, more, hub, host, String::new(), |_| {})
+    }
+
+    /// The same with a Hub of its own mode, and the place where that mode
+    /// serves the space. `change` gets the directory of the project before it
+    /// is deployed.
+    pub fn start(
+        tools: &Tools,
+        more: &str,
+        mut hub: Hub,
+        host: String,
+        base: String,
+        change: impl FnOnce(&Path),
+    ) -> Site {
         let root = hub.dir.path().to_owned();
         let made = rcgen::generate_simple_self_signed(vec![
             "localhost".to_owned(),
@@ -243,10 +262,12 @@ impl Site {
             key.display()
         );
         let mut config = std::fs::read_to_string(hub.config_path()).unwrap();
+        // Under a path the Hub's own certificate serves the space too.
+        let of_content = if base.is_empty() { &*tls } else { "" };
         for (from, to) in [
             ("allow_insecure_cookies = true\n", String::new()),
             ("[server]\n", format!("[server]\n{tls}")),
-            ("[content]\n", format!("[content]\n{tls}")),
+            ("[content]\n", format!("[content]\n{of_content}")),
         ] {
             assert_eq!(config.matches(from).count(), 1, "`{from}` in\n{config}");
             config = config.replace(from, &to);
@@ -256,7 +277,14 @@ impl Site {
         let otp = hub.operator(&["init-admin"]).ok().stdout.trim().to_owned();
         hub.start_until(|hub| hub.log().contains("listening on"));
         let dir = typed_project(&hub, "elixir-phoenix", SPACE, "elixir", more);
-        let site = Site { hub, dir, cert };
+        change(&dir);
+        let site = Site {
+            hub,
+            dir,
+            cert,
+            host,
+            base,
+        };
         let server = site.origin();
         let login = [
             "login",
@@ -295,7 +323,7 @@ impl Site {
     }
 
     pub fn space_origin(&self) -> String {
-        format!("https://{}", self.hub.space_host(SPACE))
+        format!("https://{}", self.host)
     }
 
     /// The client, as the administrator, in the project's directory.
@@ -344,17 +372,20 @@ impl Site {
         rustls::StreamOwned::new(conn, tcp)
     }
 
+    fn connect_to_the_space(&self) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+        self.connect(self.host.rsplit_once(':').unwrap().0)
+    }
+
     /// `GET path` of the application, as the administrator.
     pub fn get(&self, path: &str, headers: &[(&str, &str)]) -> Reply {
         let bearer = format!("Bearer {}", self.hub.token("admin"));
         let mut all = vec![("Authorization", bearer.as_str())];
         all.extend_from_slice(headers);
-        let mut stream = self.connect(&format!("{SPACE}.{CONTENT_DOMAIN}"));
         exchange(
-            &mut stream,
+            &mut self.connect_to_the_space(),
             "GET",
-            &self.hub.space_host(SPACE),
-            path,
+            &self.host,
+            &format!("{}{path}", self.base),
             &all,
             None,
         )
@@ -363,13 +394,14 @@ impl Site {
     /// The status of the answer to LiveView's WebSocket from a page of
     /// `origin`.
     pub fn socket_from(&self, origin: &str) -> String {
-        let mut stream = self.connect(&format!("{SPACE}.{CONTENT_DOMAIN}"));
+        let mut stream = self.connect_to_the_space();
         write!(
             stream,
-            "GET /live/websocket?vsn=2.0.0 HTTP/1.1\r\nHost: {}\r\nOrigin: {origin}\r\n\
+            "GET {}/live/websocket?vsn=2.0.0 HTTP/1.1\r\nHost: {}\r\nOrigin: {origin}\r\n\
              Authorization: Bearer {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
              Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
-            self.hub.space_host(SPACE),
+            self.base,
+            self.host,
             self.hub.token("admin"),
         )
         .unwrap();
@@ -417,7 +449,7 @@ impl Site {
             "phoenix.cjs",
             &json!({
                 "part": part,
-                "space": self.space_origin(),
+                "space": format!("{}{}", self.space_origin(), self.base),
                 "user": "admin",
                 "password": ADMIN_PASSWORD,
                 "hosts": [format!("{SPACE}.{CONTENT_DOMAIN}")],
@@ -443,12 +475,21 @@ impl Site {
     }
 }
 
-/// What the browser says when the connection of a page that is open ends with
-/// its instance, and of nothing else: that LiveView's own WebSocket closed.
-fn is_the_lost_connection(said: &str) -> bool {
-    said.starts_with(&format!(
-        "WebSocket connection to 'wss://{SPACE}.{CONTENT_DOMAIN}:"
-    )) && said.contains("/live/websocket?")
+/// Whether the browser says that LiveView's own WebSocket was closed before it
+/// was open, as it may when the instance of an open page ends. An answer that
+/// refuses the connection (`Unexpected response code: 403`) is not that.
+pub fn is_the_lost_connection(said: &str) -> bool {
+    let address = format!("WebSocket connection to 'wss://{SPACE}.{CONTENT_DOMAIN}:");
+    said.strip_prefix(&address)
+        .and_then(|rest| rest.split_once("' failed: "))
+        .is_some_and(|(rest, why)| {
+            rest.contains("/live/websocket?")
+                && [
+                    "Connection closed before receiving a handshake response",
+                    "WebSocket is closed before the connection is established.",
+                ]
+                .contains(&why)
+        })
 }
 
 /// Ends the browser of `held` when the test fails beside it.
@@ -508,17 +549,21 @@ pub fn with_version(mix_exs: &str, version: &str) -> String {
 }
 
 /// The start of an instance's log holds nothing that a user would take for
-/// a fault. One line is known and left out: `exqlite` 0.44 sets the journal
+/// a fault. One line for each instance is known and left out: `exqlite` 0.44 sets the journal
 /// mode of a connection before its busy timeout, so in about one of forty
 /// first starts the connections of one pool meet on the new file. The one that
 /// fails connects again by itself. It happens without the Hub, and with one
 /// instance.
 fn starts_without_a_warning(log: &str) {
-    let known = |line: &str| {
+    let known = |line: &str| -> bool {
         line.contains("[error] Exqlite.Connection (")
             && line.ends_with("failed to connect: ** (Exqlite.Error) database is locked")
     };
-    for line in log.lines().filter(|line| !known(line)) {
+    let first = log.lines().position(known);
+    for (at, line) in log.lines().enumerate() {
+        if Some(at) == first {
+            continue;
+        }
         for word in ["[warning]", "[error]", "[critical]", "warning:"] {
             assert!(!line.contains(word), "`{word}` in\n{log}");
         }
@@ -566,7 +611,7 @@ pub fn counts(site: &Site) {
         "both visitors were given one instance"
     );
     let sockets = seen["websocket"]["sockets"].as_array().unwrap();
-    let live = format!("wss://{}/live/websocket", site.hub.space_host(SPACE));
+    let live = format!("wss://{}{}/live/websocket", site.host, site.base);
     assert!(
         sockets
             .iter()
