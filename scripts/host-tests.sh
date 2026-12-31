@@ -135,7 +135,8 @@
 #                        ostest-hub can read them; OPENSEAT_SKIP_BROWSER_TESTS=1
 #                        skips those in a browser. Their Hub runs
 #                        /usr/lib/openseat/openseat-mix: an installed one is
-#                        used, else the script puts the built one there and
+#                        used, and the tests fail if it is another one than
+#                        the built; else the script puts the built one there and
 #                        removes it at the end.
 #   OPENSEAT_TEST_ESBUILD, OPENSEAT_TEST_TAILWIND   the programs that build the
 #                        assets of that project, as scripts/install-elixir.sh
@@ -656,7 +657,13 @@ TOML
   # where the package installs it. An installation's own is not touched.
   installed_mix=/usr/lib/openseat/openseat-mix
   if [ -e "$installed_mix" ]; then
-    say "NOTE: $installed_mix is there already and is used as it is"
+    if cmp -s "$target/debug/openseat-mix" "$installed_mix"; then
+      say "NOTE: $installed_mix is there already, the same as the built one"
+    else
+      say "WARNING: $installed_mix is NOT the openseat-mix that was built from this checkout."
+      say "WARNING: it is an installation's and is left as it is. The tests of a Phoenix project"
+      say "WARNING: (e2e_systemd_elixir) FAIL with it: run them on a host without that package."
+    fi
   elif [ -n "$elixir_config" ]; then
     placed_mix=$installed_mix
     install -D -o root -g root -m 0755 "$target/debug/openseat-mix" "$installed_mix"

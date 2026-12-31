@@ -672,7 +672,7 @@ listed is taken. If none fits, the deployment fails with
 ### `[[elixir.tools]]`
 
 The programs that build a project's assets. A project would otherwise download
-them during its build, which has no network. One table for each version.
+them during its build, which has no network on a `systemd` backend. One table for each version.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |

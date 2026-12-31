@@ -13,6 +13,7 @@
 //   hosts     the names to resolve to 127.0.0.1
 //   state     the file with the cookies of the visitor
 //   opened    a file to write when the page of "held" is open
+//   stop      a file that ends the browser as soon as it is there
 'use strict';
 
 const fs = require('fs');
@@ -25,6 +26,24 @@ async function newContext(browser, options = {}) {
   const context = await browser.newContext({ ignoreHTTPSErrors: true, ...options });
   context.setDefaultTimeout(60000);
   return context;
+}
+
+// The generated app.js gives up a WebSocket after 2.5 seconds and begins to
+// poll, which a busy machine reaches. Raises that limit alone, and counts in
+// `out.raised` how often it was set.
+async function patientWithWebSockets(context, out) {
+  out.raised = 0;
+  await context.exposeFunction('openseatRaised', () => { out.raised += 1; });
+  await context.addInitScript(() => {
+    const set = window.setTimeout;
+    window.setTimeout = (action, after, ...rest) => {
+      if (after === 2500) {
+        window.openseatRaised();
+        return set(action, 60000, ...rest);
+      }
+      return set(action, after, ...rest);
+    };
+  });
 }
 
 // Opens the counter, signing in at the Hub when it asks, and waits until
@@ -53,9 +72,11 @@ async function countTo(page, count) {
   await page.locator('#count').filter({ hasText: new RegExp(`^${count}$`) }).waitFor();
 }
 
-async function counts(browser, sockets) {
+async function counts(browser, out, sockets) {
   const context = await newContext(browser);
-  if (!sockets) {
+  if (sockets) {
+    await patientWithWebSockets(context, out);
+  } else {
     // A network between the visitor and the Hub that lets no WebSocket
     // through: LiveView falls back by itself.
     await context.addInitScript(() => {
@@ -67,6 +88,7 @@ async function counts(browser, sockets) {
     });
   }
   const page = await context.newPage();
+  watchConsole(page, out);
   const seen = { sockets: [], polls: 0, failed: [], instances: [] };
   page.on('websocket', (ws) => seen.sockets.push(ws.url()));
   page.on('request', (r) => { if (r.url().includes('/live/longpoll')) seen.polls += 1; });
@@ -88,20 +110,23 @@ async function counts(browser, sockets) {
 }
 
 run(input.hosts, async (browser, out, step) => {
+  // The test failed meanwhile: whatever is waited for here ends with an error.
+  setInterval(() => { if (fs.existsSync(input.stop)) browser.close(); }, 250).unref();
   if (input.part === 'counts') {
-    out.websocket = await counts(browser, true);
+    out.websocket = await counts(browser, out, true);
     step('counted over a WebSocket');
-    out.longpoll = await counts(browser, false);
+    out.longpoll = await counts(browser, out, false);
     step('counted by long polling');
     return;
   }
   const known = fs.existsSync(input.state) ? { storageState: input.state } : {};
   const context = await newContext(browser, known);
+  await patientWithWebSockets(context, out);
   const page = await context.newPage();
+  watchConsole(page, out);
   await open(page);
   step('opened the counter');
   if (input.part === 'visit') {
-    watchConsole(page, out);
     await countTo(page, 1);
     Object.assign(out, await shown(page));
   } else {

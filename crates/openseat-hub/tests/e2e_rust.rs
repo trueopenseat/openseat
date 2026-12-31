@@ -68,7 +68,10 @@ fn rust_std_is_deployed_served_and_reused() {
     let dir = project(&hub, "rust-std", space, "rust", "");
 
     let first = admin(&hub, Some(&dir), &["deploy"]).ok();
-    for expected in ["compile  network closed", "binary   rust-std,"] {
+    for expected in [
+        "compile  this backend does not close the network",
+        "binary   rust-std,",
+    ] {
         assert!(
             first.all().contains(expected),
             "no `{expected}` in:\n{}",
@@ -97,7 +100,9 @@ fn rust_std_is_deployed_served_and_reused() {
         second.all()
     );
     assert!(
-        !second.all().contains("compile  network closed"),
+        !second
+            .all()
+            .contains("compile  this backend does not close the network"),
         "{}",
         second.all()
     );
@@ -109,7 +114,9 @@ fn rust_std_is_deployed_served_and_reused() {
     std::fs::write(&main, text.replace("\"hello\"", "\"hello again\"")).unwrap();
     let third = admin(&hub, Some(&dir), &["deploy"]).ok();
     assert!(
-        third.all().contains("compile  network closed"),
+        third
+            .all()
+            .contains("compile  this backend does not close the network"),
         "{}",
         third.all()
     );

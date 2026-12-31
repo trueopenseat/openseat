@@ -16,8 +16,8 @@
 
 use crate::browser::{drive, require_playwright, skipped};
 use crate::common::{
-    ADMIN_PASSWORD, CONTENT_DOMAIN, Hub, Ran, Reply, TestBackend, cli_command, exchange, run,
-    test_backend, typed_project,
+    ADMIN_PASSWORD, CONTENT_DOMAIN, Hub, Ran, Reply, TestBackend, cli_command, exchange,
+    hub_binary, run, test_backend, typed_project, wait_for_units,
 };
 use crate::elixir::{TestElixir, elixir_toolchain};
 use rustls::pki_types::pem::PemObject;
@@ -38,6 +38,9 @@ const PACKAGE_HOSTS: [&str; 2] = ["repo.hex.pm", "github.com"];
 /// The time a stop is given: longer than any stop here takes, so that what
 /// ends sooner was not killed.
 pub const STOP_GRACE: Duration = Duration::from_secs(40);
+
+/// The `stop_grace` of a project that sets none.
+const DEFAULT_GRACE: Duration = Duration::from_secs(10);
 
 /// Two instances from the start, each new visitor on the emptier one.
 pub const TWO_INSTANCES: &str =
@@ -98,15 +101,30 @@ pub fn tools(test: &str) -> Option<Tools> {
          On a test machine: `sudo install -D target/debug/openseat-mix {0}`",
         mix.display()
     );
+    let built = hub_binary().with_file_name("openseat-mix");
+    let same = |a: &Path, b: &Path| matches!((std::fs::read(a), std::fs::read(b)), (Ok(a), Ok(b)) if a == b);
+    assert!(
+        same(&built, mix),
+        "{test}: the Hub runs `{}`, which is not the program of this checkout, `{}`. Build that \
+         with `cargo build -p openseat-mix`; put it there if a test did so before, and never over \
+         an installation's: then run this test on another machine",
+        mix.display(),
+        built.display()
+    );
     // The Hub's proxy connects by itself, so the test does too.
     for host in PACKAGE_HOSTS {
         let reached = (host, 443)
             .to_socket_addrs()
             .map_err(|e| e.to_string())
-            .and_then(|mut all| all.next().ok_or_else(|| "no address".to_owned()))
-            .and_then(|address| {
-                TcpStream::connect_timeout(&address, Duration::from_secs(15))
-                    .map_err(|e| e.to_string())
+            .and_then(|all| {
+                let mut why = "no address".to_owned();
+                for address in all {
+                    match TcpStream::connect_timeout(&address, Duration::from_secs(15)) {
+                        Ok(_) => return Ok(()),
+                        Err(e) => why = format!("{address}: {e}"),
+                    }
+                }
+                Err(why)
             });
         if let Err(why) = reached {
             panic!(
@@ -198,6 +216,7 @@ impl Drop for Site {
         if test_backend() != TestBackend::Process {
             let deleted = self.cli(&["delete", "--space", SPACE, "--yes"], None);
             eprintln!("clean-up: {}", deleted.all().trim());
+            wait_for_units();
         }
     }
 }
@@ -254,7 +273,10 @@ impl Site {
         for expected in [
             "repo.hex.pm",
             "github.com",
-            "compile  network closed",
+            match test_backend() {
+                TestBackend::Process => "compile  this backend does not close the network",
+                TestBackend::Systemd | TestBackend::Podman => "compile  network closed",
+            },
             // What the assets' own programs say.
             "tailwindcss v4",
             "app.js",
@@ -401,6 +423,7 @@ impl Site {
                 "hosts": [format!("{SPACE}.{CONTENT_DOMAIN}")],
                 "state": self.hub.dir.path().join("browser.json"),
                 "opened": self.hub.dir.path().join("opened"),
+                "stop": self.hub.dir.path().join("stop"),
             }),
             || {
                 let instances = self.ready();
@@ -409,9 +432,65 @@ impl Site {
             },
         );
         eprintln!("browser, {part}: {seen:#}");
-        assert_eq!(seen["console_errors"], json!([]), "the browser objected");
+        let mut objections = seen["console_errors"].as_array().unwrap().clone();
+        if part == "held" {
+            objections.retain(|said| !is_the_lost_connection(said.as_str().unwrap()));
+        }
+        assert_eq!(objections, Vec::<Value>::new(), "the browser objected");
+        // Else the script no longer finds the limit it raises.
+        assert!(seen["raised"].as_u64().unwrap() > 0, "{seen}");
         seen
     }
+}
+
+/// What the browser says when the connection of a page that is open ends with
+/// its instance, and of nothing else: that LiveView's own WebSocket closed.
+fn is_the_lost_connection(said: &str) -> bool {
+    said.starts_with(&format!(
+        "WebSocket connection to 'wss://{SPACE}.{CONTENT_DOMAIN}:"
+    )) && said.contains("/live/websocket?")
+}
+
+/// Ends the browser of `held` when the test fails beside it.
+struct EndsTheBrowser(PathBuf);
+
+impl Drop for EndsTheBrowser {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = std::fs::write(&self.0, "");
+        }
+    }
+}
+
+/// Waits until the replaced instance is gone, and checks that it ended by
+/// itself on SIGTERM. `runs` says whether it still runs. It is killed
+/// [`STOP_GRACE`] after it was asked to stop, which was after `asked`; and by
+/// default a project has [`DEFAULT_GRACE`] from then on.
+pub fn ends_on_sigterm(site: &Site, instance: &str, asked: Instant, runs: impl Fn() -> bool) {
+    const SAYS: &str = "SIGTERM received - shutting down";
+    let mut told = None;
+    while runs() {
+        if told.is_none() && site.log_of(instance).contains(SAYS) {
+            told = Some(Instant::now());
+        }
+        assert!(
+            asked.elapsed() < STOP_GRACE,
+            "{instance} was killed, not ended by SIGTERM:\n{}",
+            site.log_of(instance)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let stop = told.map_or(Duration::ZERO, |since| since.elapsed());
+    eprintln!(
+        "MEASURED: ended {:?} after the restart, {stop:?} after SIGTERM",
+        asked.elapsed()
+    );
+    let log = site.log_of(instance);
+    assert!(log.contains(SAYS), "{log}");
+    assert!(
+        stop < DEFAULT_GRACE,
+        "{instance} took {stop:?} to end: it would be killed after {DEFAULT_GRACE:?}\n{log}"
+    );
 }
 
 /// Gives the project of `mix_exs` another version, which its page shows.
@@ -535,11 +614,16 @@ pub fn stays_signed_in(site: &Site, replaced: impl Fn(&Site, &str, Instant)) {
 
     let opened = site.hub.dir.path().join("opened");
     let held = std::thread::scope(|scope| {
+        let _ends = EndsTheBrowser(site.hub.dir.path().join("stop"));
         let page = scope.spawn(|| site.browse("held"));
         site.hub
-            .wait_for("the open page", Duration::from_secs(60), || {
+            .wait_for("the open page", Duration::from_secs(300), || {
                 (opened.exists() || page.is_finished()).then_some(())
             });
+        assert!(
+            opened.exists(),
+            "the browser ended before its page was open"
+        );
         site.deploy_version("0.2.0");
         page.join().unwrap()
     });

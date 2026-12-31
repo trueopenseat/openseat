@@ -20,7 +20,7 @@ config :hello, HelloWeb.Endpoint,
   check_origin: false,
   code_reloader: true,
   debug_errors: true,
-  secret_key_base: "sSFnmVULUKR1fxL/R8yagcCa2uN4bun1FJmJlZG/Vcgx9YvVK6r3FWNLsAbEgMOh",
+  secret_key_base: "a-test-value-of-this-fixture-that-protects-nothing-and-is-public-0",
   watchers: [
     esbuild: {Esbuild, :install_and_run, [:hello, ~w(--sourcemap=inline --watch)]},
     tailwind: {Tailwind, :install_and_run, [:hello, ~w(--watch)]}

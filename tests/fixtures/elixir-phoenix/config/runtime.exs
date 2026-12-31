@@ -42,7 +42,7 @@ end
 if config_env() == :prod do
   database_path =
     System.get_env("DATABASE_PATH") ||
-      Path.join(System.fetch_env!("OPENSEAT_DATA_DIR"), "hello.db")
+      Path.join(System.fetch_env!("OPENSEAT_DATA_DIR"), "app.db")
 
   config :hello, Hello.Repo,
     database: database_path,

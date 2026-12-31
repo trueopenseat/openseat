@@ -97,7 +97,10 @@ async fn rust_std_is_built_on_process_into_one_program() {
     let log = lines.lock().unwrap().join("\n");
     assert!(log.contains("restore  rust_cargo: Rust 1.97"), "{log}");
     assert!(log.contains("fetch    "), "{log}");
-    assert!(log.contains("compile  network closed"), "{log}");
+    assert!(
+        log.contains("compile  this backend does not close the network"),
+        "{log}"
+    );
     assert!(log.contains("binary   rust-std,"), "{log}");
     assert!(log.contains("peak scratch "), "{log}");
     assert!(log.contains("ELF "), "{log}");

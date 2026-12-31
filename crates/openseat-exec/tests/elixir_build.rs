@@ -268,7 +268,7 @@ async fn a_plug_project_builds_offline_and_starts() {
         "restore  elixir_mix: Elixir 1.",
         "warning: `.tool-versions` names Erlang 11.2",
         "fetch    4 packages from localhost",
-        "compile  network closed",
+        "compile  this backend does not close the network",
         "$ elixir -S mix deps.compile",
         "$ elixir -S mix release --no-deps-check --path ",
         "peak scratch ",
@@ -432,7 +432,9 @@ async fn no_project_code_runs_before_the_network_is_closed() {
     // The project does run its code, in each command of the compile.
     assert_eq!(seen.ran, ["ran-compile", "ran-deps.compile", "ran-release"]);
     assert_eq!(server.repository.requests().len(), seen.requests);
-    let (before, after) = log.split_once("compile  network closed").unwrap();
+    let (before, after) = log
+        .split_once("compile  this backend does not close the network")
+        .unwrap();
     assert!(!before.contains("hostile:"), "{log}");
     assert!(
         after.contains("hostile: run in the compiler: done"),

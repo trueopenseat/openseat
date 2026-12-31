@@ -33,7 +33,7 @@ die() { echo "install-elixir: $*" >&2; exit 1; }
 
 [ "$#" = 1 ] || die "name one directory"
 case "$1" in /*) dir=$1 ;; *) die "$1 is not an absolute path" ;; esac
-[ ! -e "$dir" ] || die "$dir exists"
+[ ! -e "$dir" ] || die "$dir exists: name another directory, or remove this one first if an earlier run made it"
 [ "$(uname -m)" = x86_64 ] || die "only x86_64 is pinned here"
 umask 022
 

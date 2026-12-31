@@ -25,10 +25,9 @@ mod standin;
 mod world;
 
 use common::{TestBackend, test_backend};
-use phoenix::{SPACE, STOP_GRACE, Site, Tools, with_a_browser};
+use phoenix::{SPACE, Site, Tools, with_a_browser};
 use std::os::unix::fs::MetadataExt;
 use std::process::Command;
-use std::time::Duration;
 
 /// [`phoenix::tools`], on a host with the helper.
 fn on_host(test: &str) -> Option<Tools> {
@@ -109,7 +108,7 @@ fn a_visitor_stays_signed_in_over_a_restart_and_a_new_version_on_systemd() {
         let unit = common::host_unit('i', old);
         // A unit that ended well is gone; one that was killed is `failed`
         // until somebody resets it, or said so while it was loaded.
-        loop {
+        phoenix::ends_on_sigterm(site, old, asked, || {
             let active = property(&unit, "ActiveState");
             let result = property(&unit, "Result");
             assert!(
@@ -117,15 +116,8 @@ fn a_visitor_stays_signed_in_over_a_restart_and_a_new_version_on_systemd() {
                 "{unit} was killed: {active}, {result}\n{}",
                 site.log_of(old)
             );
-            if active == "inactive" {
-                break;
-            }
-            assert!(asked.elapsed() < STOP_GRACE, "{unit} is {active}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        eprintln!("MEASURED: ended {:?} after the restart", asked.elapsed());
-        let log = site.log_of(old);
-        assert!(log.contains("SIGTERM received - shutting down"), "{log}");
+            active != "inactive"
+        });
     });
 }
 

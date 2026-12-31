@@ -1,6 +1,7 @@
 //! What the builds in two phases have in common, those of Rust and of
 //! Elixir: a fetch that reaches the allowed hosts through the build's proxy,
-//! and then a compile with no network, in which the project's own code runs.
+//! and then a compile without the proxy, in which the project's own code runs.
+//! A sandbox closes the network to it; on `process` nothing does.
 //!
 //! The scratch directory, the proxy, the follower of the log and the report
 //! are here. What is fetched, how it is compiled and what is handed over is
@@ -225,6 +226,11 @@ impl TwoPhase<'_> {
         let report_cell: Arc<std::sync::Mutex<Option<ProxyReport>>> = Arc::default();
         // When the compile began, and where in the log.
         let compile_cell: Arc<std::sync::Mutex<(Option<Instant>, u64)>> = Arc::default();
+        let network = if runner.sandboxed() {
+            "compile  network closed"
+        } else {
+            "compile  this backend does not close the network"
+        };
         let close = {
             let (proxy_cell, report_cell) = (Arc::clone(&proxy_cell), Arc::clone(&report_cell));
             let compile_cell = Arc::clone(&compile_cell);
@@ -237,7 +243,7 @@ impl TwoPhase<'_> {
                 compile_cell.lock().unwrap_or_else(|e| e.into_inner()).0 = Some(Instant::now());
                 let line = fetched(started).await?;
                 let _ = logs::append_line(&log_path, &line);
-                let _ = logs::append_line(&log_path, "compile  network closed");
+                let _ = logs::append_line(&log_path, network);
                 compile_cell.lock().unwrap_or_else(|e| e.into_inner()).1 =
                     std::fs::metadata(&log_path).map_or(0, |m| m.len());
                 Ok(())

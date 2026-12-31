@@ -243,9 +243,13 @@ jobs:
       - name: Build the tests
         run: cargo test --workspace --locked --no-run
       # The tests of a Phoenix project run the Hub's own program, which looks
-      # for `openseat-mix` where a package installs it.
+      # for `openseat-mix` where a package installs it, and fail when that is
+      # another one than the built. So it is built as the step `Test` builds it:
+      # with other packages Cargo gives it other features of its dependencies.
       - name: Put openseat-mix in its installed place
-        run: sudo install -D -m 0755 target/debug/openseat-mix /usr/lib/openseat/openseat-mix
+        run: |
+          cargo test --workspace --locked --exclude openseat-helper --no-run
+          sudo install -D -m 0755 target/debug/openseat-mix /usr/lib/openseat/openseat-mix
       # The shim of the `podman` kind (C82) is static, for musl, on both
       # architectures. rust-lld links the one this machine cannot run.
       - name: Build the shim static for both architectures

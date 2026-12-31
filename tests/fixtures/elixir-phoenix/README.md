@@ -29,4 +29,9 @@ What was changed or added:
 `assets/vendor/topbar.js` is topbar 3.0.0, copyright (c) 2024 Buu Nguyen, under
 the MIT licence. The other generated files come from Phoenix, copyright (c) 2014
 Chris McCord, under the MIT licence. daisyUI and heroicons are not here: they are
-Git dependencies, which a build fetches.
+Git dependencies, which a build fetches. The text of the licence is in
+`LICENSE-MIT`.
+
+The two `signing_salt` values and the `secret_key_base` of `config/dev.exs`
+protect nothing: they are in public, for this fixture alone. On the Hub a
+space gets a `SECRET_KEY_BASE` of its own.

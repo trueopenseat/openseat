@@ -1913,6 +1913,7 @@ mod tests {
         let (built, log) = on_units(&plan(), output, BuildOutcome::Succeeded).await;
         built.unwrap();
         assert!(log.contains("; peak scratch 3 GiB"), "{log}");
+        assert!(log.contains("compile  network closed\n"), "{log}");
     }
 
     /// The same words as on `process`, from the output of the command that

@@ -17,7 +17,6 @@ mod standin;
 mod world;
 
 use phoenix::{Site, with_a_browser};
-use std::time::Duration;
 
 /// Whether a process of this instance runs. Its command line does not name
 /// the instance; its environment does.
@@ -59,18 +58,7 @@ fn a_visitor_stays_signed_in_over_a_restart_and_a_new_version() {
     };
     let site = Site::deployed(&tools, &phoenix::soon_replaced());
     phoenix::stays_signed_in(&site, |site, old, asked| {
-        // The Hub kills after the grace, which began after `asked`.
-        while runs(old) {
-            assert!(
-                asked.elapsed() < phoenix::STOP_GRACE,
-                "{old} was killed, not ended by SIGTERM:\n{}",
-                site.log_of(old)
-            );
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        eprintln!("MEASURED: ended {:?} after the restart", asked.elapsed());
-        let log = site.log_of(old);
-        assert!(log.contains("SIGTERM received - shutting down"), "{log}");
+        phoenix::ends_on_sigterm(site, old, asked, || runs(old));
     });
 }
 
