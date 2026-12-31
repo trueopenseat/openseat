@@ -11,6 +11,8 @@ mod elixir;
 mod phoenix;
 #[path = "common/phoenix_git.rs"]
 mod phoenix_git;
+#[path = "common/phoenix_path.rs"]
+mod phoenix_path;
 #[path = "common/standin.rs"]
 mod standin;
 #[path = "common/world.rs"]
@@ -46,10 +48,10 @@ fn a_phoenix_project_works_under_a_path() {
     let Some(tools) = with_a_browser(phoenix::tools("a_phoenix_project_works_under_a_path")) else {
         return;
     };
-    phoenix::works_under_a_path(&Site::under_a_path(
+    phoenix_path::works_under_a_path(&phoenix_path::under_a_path(
         &tools,
         phoenix::TWO_INSTANCES,
-        phoenix::change_for_a_path,
+        phoenix_path::change_for_a_path,
     ));
 }
 
