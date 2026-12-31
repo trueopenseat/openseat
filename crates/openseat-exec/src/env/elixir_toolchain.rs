@@ -12,6 +12,7 @@ use super::toolchain::{run_hearing, run_with, sha256_of};
 use crate::backend::Interpreter;
 use openseat_types::config::{ElixirInterpreter, ElixirTool, ElixirToolName};
 use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::helper_protocol::{ELIXIR_PARTS, elixir_part_missing};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -92,6 +93,18 @@ pub fn probe(listed: &ElixirInterpreter) -> std::result::Result<ElixirToolchain,
         (Err(one), Err(other)) => return Err(format!("{one}; {other}")),
         (Err(why), _) | (_, Err(why)) => return Err(why),
     };
+    // The helper opens these without following a link, and refuses the
+    // build otherwise. Last, since what is missing above says how to get it.
+    for (whole, parts) in [&elixir_dir, &erlang_dir, &mix_home]
+        .into_iter()
+        .zip(ELIXIR_PARTS)
+    {
+        for part in parts {
+            if !std::fs::symlink_metadata(whole.join(part)).is_ok_and(|m| m.is_dir()) {
+                return Err(elixir_part_missing(whole, part));
+            }
+        }
+    }
     Ok(ElixirToolchain {
         release: release.to_owned(),
         otp: otp_version(&erlang_dir, major),
@@ -483,6 +496,8 @@ pub(crate) mod tests {
         script(&dir.join("elixir/bin/elixir"), &says(release, otp));
         script(&dir.join("elixir/bin/mix"), "exit 1");
         script(&dir.join("erlang/bin/erl"), "exit 1");
+        std::fs::create_dir_all(dir.join("elixir/lib")).unwrap();
+        std::fs::create_dir_all(dir.join("erlang/lib")).unwrap();
         let releases = dir.join("erlang/releases").join(otp);
         std::fs::create_dir_all(&releases).unwrap();
         std::fs::write(releases.join("OTP_VERSION"), format!("{otp}.3.4.21\n")).unwrap();
@@ -644,6 +659,32 @@ pub(crate) mod tests {
         refused(&listed, &["--version"]);
         script(&listed.path, "exit 3");
         refused(&listed, &["failed"]);
+    }
+
+    /// The helper opens these without following a link; a listed toolchain
+    /// that it would refuse is refused here, in the same words.
+    #[test]
+    fn a_part_that_is_missing_or_a_link_is_refused_as_the_helper_does() {
+        let (_tmp, dir) = place();
+        let listed = fake_toolchain(&dir, "1.18.4", "27");
+        for (whole, part) in [
+            ("elixir", "lib"),
+            ("erlang", "lib"),
+            ("mix", "archives"),
+            ("mix", "elixir"),
+        ] {
+            let (at, away) = (dir.join(whole).join(part), dir.join("away"));
+            let refused = elixir_part_missing(&dir.join(whole), part);
+            std::fs::rename(&at, &away).unwrap();
+            symlink(&away, &at).unwrap();
+            assert_eq!(probe(&listed).unwrap_err(), refused);
+            std::fs::remove_file(&at).unwrap();
+            if part == "lib" {
+                assert_eq!(probe(&listed).unwrap_err(), refused);
+            }
+            std::fs::rename(&away, &at).unwrap();
+            probe(&listed).unwrap();
+        }
     }
 
     fn listed(versions: &[&str]) -> Vec<ElixirInterpreter> {

@@ -275,6 +275,20 @@ fn meets(dir: &Path, avoid: &[&Path]) -> bool {
         .any(|hub| dir.starts_with(hub) || hub.starts_with(dir))
 }
 
+/// What an installation of Elixir, one of Erlang and a filled `mix_home`
+/// each have: plain directories, not links. A directory of another kind,
+/// such as a home with `~/bin/elixir`, is so not shown to a build. The
+/// helper requires them, and the Hub says so before it asks.
+pub const ELIXIR_PARTS: [&[&str]; 3] = [&["bin", "lib"], &["bin", "lib"], &["archives", "elixir"]];
+
+/// The refusal of a directory without one of [`ELIXIR_PARTS`].
+pub fn elixir_part_missing(dir: &Path, part: &str) -> String {
+    format!(
+        "`{}` of the Elixir toolchain has no directory `{part}`, or it is a link",
+        dir.display()
+    )
+}
+
 /// The checks of an [`ElixirStart`] that need no look at the disk; `avoid`
 /// as for [`check_rust_start`]. Whether the operator listed the toolchain
 /// is not among them: the entries of the configuration may be links, so the

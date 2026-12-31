@@ -942,13 +942,16 @@ mod tests {
             ),
         );
         script(&bin, "mix", "exit 1");
+        std::fs::create_dir_all(bin.with_file_name("lib")).unwrap();
         bin.join("elixir")
     }
 
     fn fake_erlang(root: &Path, at: &str) {
         let mut names: Vec<&str> = at.split('/').collect();
         names.push("bin");
-        script(&mkdirs(root, &names), "erl", "exit 1");
+        let bin = mkdirs(root, &names);
+        script(&bin, "erl", "exit 1");
+        std::fs::create_dir_all(bin.with_file_name("lib")).unwrap();
     }
 
     /// A `MIX_HOME` with Hex and the Rebar of 1.18 and 1.17.

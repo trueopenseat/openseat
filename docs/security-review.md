@@ -1804,9 +1804,29 @@ In the same trial the process was gone. If the children cannot be listed the
 command fails. A program that starts others faster than they are killed keeps
 the watch waiting until the build's time is over.
 
-The project's code runs as the same user and can signal the watch. That ends
-the unit as failed, with `SIGTERM` as with `SIGKILL` (both tried), and no
-later command starts.
+While the command runs, the watch also takes the end of every process that
+lost its parent. As zombies they would count against the unit's process limit.
+
+The project's code runs as the same user, as a descendant of the watch, but it
+cannot trace the watch or write into its memory:
+
+*   The first statement of the watch, before it starts the command, makes it
+    not dumpable (`project_filter::out_of_reach`). The kernel then gives its
+    files in `/proc`, `mem` among them, to root, and refuses `ptrace` and
+    `process_vm_writev` to its own user.
+*   Before that statement no process of the project is alive to try it: the
+    watch of the command before has ended them all. The mode of the installed
+    program, root's 0711, protects it too: the kernel makes a process not
+    dumpable when its user may not read the program it runs. The helper
+    insists on that mode only for a volume with a hard quota
+    (`project_filter::readable_by_others`), not for a build.
+
+A test tries `/proc/$PPID/mem` and `/proc/$PPID/environ` from a command under
+`watch-disk elixir-1`.
+
+What the project's code can do is signal the watch. That ends the unit as
+failed, with `SIGTERM` as with `SIGKILL` (both tried), and no later command
+starts.
 
 Builds of the other kinds have no such reaper. Rust's second command,
 `openseat-cargo install`, can therefore still run beside a process that a
