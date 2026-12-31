@@ -3,7 +3,7 @@
 // See e2e_dashboard_browser.rs, which decides from what this prints.
 //
 // Input: the environment variable OPENSEAT_BROWSER_TEST, a JSON object:
-//   part       "names" (the wordmark and the titles) "regions" (the live regions) "errors" (a refusal with its code) "empty" (empty lists) or "deployment" (the screen of a deployment that migrates)
+//   part       "names" (the wordmark and the titles) "regions" (the live regions) "errors" (a refusal with its code) "empty" (empty lists) "deployment" (the screen of a deployment that migrates) or "deployment ends" (how that screen ends)
 //   hub        the Hub's origin
 //   dashboard  the dashboard's origin
 //   cookie     the Hub's session cookie of a publisher, "name=value"
@@ -518,18 +518,20 @@ async function service_title(browser, out, step) {
 const LINES = 'if socket = System.get_env("OPENSEAT_SOCKET") do\n  config :hello, HelloWeb.Endpoint,\n    http: [ip: {:local, socket}, port: 0],\n    server: true\nend\n';
 const HINT = 'The instance was not ready in time. <img src=x onerror="window.__pwned=1"> ' + 'An Elixir application must listen on its socket. '.repeat(9) + 'Add these lines:\n\n' + LINES;
 
-// The screen of one deployment (EL5). The Hub's answers are made here: the
-// record, the answer to a cancel, and the log, to which `push` adds a frame.
-async function deployment(browser, out, step) {
+// A page for the screen of one deployment (EL5). The Hub's answers are made
+// here: the record, the answer to a cancel, and the log, to which `push` adds a
+// frame. `now.hold`, a promise, holds the answer to a cancel until it is done.
+async function deploymentPage(browser, out) {
   const context = await signedIn(browser, input.cookie);
   // The log is a stream that this script feeds.
   await context.addInitScript(() => {
     const real = window.fetch;
     window.fetch = (address, options) => {
-      if (!/\/deployments\/[^/]+\/log/.test(String(address))) return real(address, options);
+      if (!/\/(deployments\/[^/]+|runs\/r9)\/log/.test(String(address))) return real(address, options);
       const body = new ReadableStream({
         start(controller) {
           window.__push = (event, data) => controller.enqueue(new TextEncoder().encode('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n'));
+          window.__end = () => controller.close();
           options.signal.addEventListener('abort', () => controller.error(new DOMException('ended', 'AbortError')));
         },
       });
@@ -543,14 +545,15 @@ async function deployment(browser, out, step) {
     created_at: '2026-12-31T08:00:00.000Z', finished_at: null, error: null, ...more,
   });
   const ended = { finished_at: '2026-12-31T08:01:00.000Z' };
-  const now = { row: row('queued'), cancel: null, asked: 0, may: true, kind: 'service' };
-  const stub = (pattern, body) => page.route(pattern, (route) => {
+  const now = { row: row('queued'), cancel: null, asked: 0, may: true, kind: 'service', record: null, hold: null };
+  const stub = (pattern, body) => page.route(pattern, async (route) => {
     if (route.request().method() === 'OPTIONS') return route.continue();
-    return route.fulfill(body(route));
+    return route.fulfill(await body(route));
   });
-  await stub('**/api/v1/deployments/d1', () => answer(200, now.row));
-  await stub('**/api/v1/deployments/d1/cancel', () => {
+  await stub('**/api/v1/deployments/d1', () => now.record || answer(200, now.row));
+  await stub('**/api/v1/deployments/d1/cancel', async () => {
     now.asked += 1;
+    await now.hold;
     return now.cancel;
   });
   await page.route('**/api/v1/spaces/' + input.space, async (route) => {
@@ -579,7 +582,7 @@ async function deployment(browser, out, step) {
   const phase = (name, status) => push('phase', { name, status });
   const read = () => page.evaluate(() => ({
     text: document.querySelector('#tab').innerText,
-    state: document.querySelector('#tab .state').textContent,
+    state: document.querySelector('#tab .state') === null ? null : document.querySelector('#tab .state').textContent,
     phases: Array.from(document.querySelectorAll('.phases li')).map((l) => l.textContent),
     buttons: Array.from(document.querySelectorAll('#tab button')).map((b) => b.textContent),
     active: document.activeElement.textContent,
@@ -589,6 +592,109 @@ async function deployment(browser, out, step) {
     await page.getByRole('button', { name, exact: true }).focus();
     await page.keyboard.press('Enter');
   };
+
+  return { context, page, row, ended, now, stub, see, open, push, phase, read, press };
+}
+
+// What ends a deployment's screen, in every order it may come.
+async function deploymentEnds(browser, out, step) {
+  const { context, page, row, ended, now, stub, see, open, push, phase, read, press } = await deploymentPage(browser, out);
+  const resting = answer(503, { code: 'server.unavailable', message: 'The Hub is resting.' });
+  // Asks for the cancel; the answer comes when the returned function is called.
+  const asking = async () => {
+    let release;
+    now.hold = new Promise((done) => { release = done; });
+    const before = now.asked;
+    await press('Cancel the deployment');
+    await press('Cancel the deployment');
+    while (now.asked === before) await page.waitForTimeout(20);
+    return async () => {
+      release();
+      now.hold = null;
+      await page.waitForTimeout(500);
+    };
+  };
+  const details = () => page.evaluate(() => Array.from(document.querySelectorAll('#tab details.message')).map((d) => d.open));
+
+  // The end comes while the cancel is asked, and the answer after it.
+  await open('migrating');
+  let release = await asking();
+  now.cancel = answer(202, row('migrating'));
+  await push('result', { state: 'succeeded', error: null });
+  await release();
+  out.late = await read();
+  await open('migrating');
+  release = await asking();
+  now.cancel = resting;
+  now.record = resting;
+  await push('result', { state: 'cancelled', error: { message: 'It was cancelled.' } });
+  await release();
+  out.late_failure = await read();
+  // Without an end, it can be asked again.
+  now.record = null;
+  await open('migrating');
+  release = await asking();
+  now.record = resting;
+  await release();
+  out.both_failed = await read();
+  step('a late answer');
+
+  // The same end twice, and the message that was opened.
+  now.record = null;
+  await open('starting');
+  const end = { state: 'failed', error: { message: HINT } };
+  await push('result', end);
+  await page.locator('#tab details.message summary').click();
+  await push('result', end);
+  out.same_end = await details();
+  // The record cannot be read: the log's first phase says enough.
+  await see('settings');
+  now.record = resting;
+  await open('starting');
+  out.no_record = await read();
+  await phase('migrate', 'started');
+  out.no_record_phase = await read();
+  now.record = null;
+  // A state this dashboard does not know, while it asks; and then one it does.
+  await open('starting');
+  await press('Cancel the deployment');
+  await phase('rehearse', 'started');
+  out.cannot_tell = await read();
+  await phase('start', 'started');
+  out.can_again = await read();
+  // The log ends without the result.
+  await open('starting');
+  now.row = row('failed', { ...ended, error: { message: 'It fell over.' } });
+  await page.evaluate(() => window.__end());
+  await page.waitForTimeout(500);
+  out.no_result = await read();
+  await open('starting');
+  await page.evaluate(() => window.__end());
+  await page.waitForTimeout(500);
+  out.no_end = await read();
+  step('the ends');
+
+  // A run: its message stays open when its end draws the facts again.
+  const run = { id: 'r9', version: 1, trigger: 'api', attempt: 1, requested_by: 'alice', state: 'failed', exit_code: 1, reason: 'run.failed', message: HINT, created_at: '2026-12-31T08:00:00.000Z', started_at: null, finished_at: null };
+  await stub('**/api/v1/runs/r9', () => answer(200, run));
+  now.kind = 'job';
+  await see('settings');
+  await page.getByRole('heading', { name: 'Settings', level: 2 }).waitFor();
+  await page.evaluate(() => { window.__push = undefined; });
+  await see('runs/r9');
+  await page.waitForFunction(() => window.__push !== undefined);
+  await page.locator('#tab dl details.message summary').click();
+  await push('result', { state: 'failed', message: HINT });
+  await page.waitForTimeout(500);
+  out.run_open = await details();
+  step('a run');
+  await context.close();
+  normalised(out);
+}
+
+// The screen of a deployment that migrates, and the words of the lists.
+async function deployment(browser, out, step) {
+  const { context, page, row, ended, now, stub, see, open, push, phase, read, press } = await deploymentPage(browser, out);
 
   // From the wait to the migration, and asked with the keyboard alone.
   await open('queued');
@@ -754,6 +860,7 @@ run([], async (browser, out, step) => {
   else if (input.part === 'alerts') await alerts(browser, out, step);
   else if (input.part === 'long') await long(browser, out, step);
   else if (input.part === 'deployment') await deployment(browser, out, step);
+  else if (input.part === 'deployment ends') await deploymentEnds(browser, out, step);
   else if (input.part === 'title') await service_title(browser, out, step);
   else throw new Error('unknown part ' + input.part);
 });

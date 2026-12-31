@@ -336,7 +336,9 @@ function stateWords(state) {
     return state === "migrating" ? "migrating the database" : words(state);
 }
 function tooLateWords(state) {
-    return "It is too late to cancel it: it is " + stateWords(state) + ".";
+    return state === "activating"
+        ? "It is too late to cancel it: it is activating."
+        : "This dashboard does not know the state \"" + stateWords(state) + "\", so it cannot tell whether the deployment can still be cancelled.";
 }
 function stepWords(name) {
     return name === "migrate" ? "database migration" : words(name);
@@ -1493,6 +1495,16 @@ function endParts(state, error) {
     const { line, whole } = messageParts(error?.message ?? "");
     return ["Ended: " + stateWords(state) + "." + (line === "" ? "" : " " + line), whole];
 }
+function endView(place) {
+    let shown = null;
+    return (state, error) => {
+        const end = JSON.stringify([state, error?.message ?? ""]);
+        if (end !== shown) {
+            shown = end;
+            mount(place, ...endParts(state, error));
+        }
+    };
+}
 function canceller(mine, id, ended) {
     const path = "/api/v1/deployments/" + encodeURIComponent(id);
     const place = h("div", null);
@@ -1500,6 +1512,7 @@ function canceller(mine, id, ended) {
     const question = h("p", { "aria-live": "polite" });
     let at = { state: "", migrated: false };
     let step = "none";
+    let isEnded = false;
     const offer = on(h("button", { type: "button" }, "Cancel the deployment"), {
         click: () => {
             step = "ask";
@@ -1526,17 +1539,15 @@ function canceller(mine, id, ended) {
         mount(place);
         mount(said, "Asking the Hub to cancel it.");
         focusNode(said);
-        const over = (row) => {
-            if (!isOver(row)) {
-                return false;
+        const done = (row) => {
+            if (!stale(mine) && !isEnded && row !== null && isOver(row)) {
+                ended(row);
             }
-            mount(said);
-            ended(row);
-            return true;
+            return stale(mine) || isEnded;
         };
         try {
             const row = await send(path + "/cancel", null);
-            if (stale(mine) || over(row)) {
+            if (done(row)) {
                 return;
             }
             mount(said, CANCELLABLE.includes(row.state)
@@ -1545,13 +1556,11 @@ function canceller(mine, id, ended) {
         }
         catch (e) {
             const row = await call(path).catch(() => null);
-            if (stale(mine) || (row !== null && over(row))) {
+            if (done(row)) {
                 return;
             }
             mount(said, ...failureParts(e));
-            if (step === "asked") {
-                show();
-            }
+            show();
         }
     };
     const yes = on(h("button", { type: "button" }, "Cancel the deployment"), {
@@ -1587,12 +1596,16 @@ function canceller(mine, id, ended) {
                 if (held) {
                     focusNode(said);
                 }
+                else if (step === "offer") {
+                    mount(said);
+                }
             }
         },
         over() {
-            const held = step === "ask" || place.contains(document.activeElement);
-            step = "asked";
-            close(held ? "It has ended: there is nothing to cancel." : "");
+            isEnded = true;
+            step = "none";
+            mount(place);
+            mount(said);
         },
     };
 }
@@ -1605,22 +1618,28 @@ async function deploymentTab(mine, body, space, name, id) {
     const log = h("pre", { class: "log tall", role: "region", tabindex: "0", "aria-label": "Deployment log" });
     const state = h("p", null);
     const result = h("div", { class: "result", "aria-live": "polite" }, "Following the log.");
+    const path = "/api/v1/deployments/" + encodeURIComponent(id);
+    const showEnd = endView(result);
     let over = false;
+    let ended = false;
     const end = (row) => {
+        const held = cancel.box.contains(document.activeElement);
         over = true;
+        ended = true;
+        cancel.over();
         mount(state, stateMark(row.state));
-        mount(result, ...endParts(row.state, row.error));
+        showEnd(row.state, row.error);
+        if (held) {
+            focusNode(result);
+        }
     };
-    const cancel = canceller(mine, id, (row) => {
-        end(row);
-        focusNode(result);
-    });
+    const cancel = canceller(mine, id, end);
     mount(body, back, h("h2", null, "Deployment"), state, result, cancel.box, h("h3", null, "Phases"), phases, h("h3", null, "Log"), log);
-    const row = await call("/api/v1/deployments/" + encodeURIComponent(id)).catch(() => null);
+    const row = await call(path).catch(() => null);
     if (stale(mine)) {
         return;
     }
-    const offers = row !== null && can(space, "space.deploy");
+    const offers = can(space, "space.deploy");
     if (row !== null) {
         over = isOver(row);
         mount(state, stateMark(row.state));
@@ -1632,8 +1651,23 @@ async function deploymentTab(mine, body, space, name, id) {
     stopCurrent = () => controller.abort();
     const lines = logView(log, MAX_LINES, null);
     let migrated = false;
+    const closed = async (...otherwise) => {
+        if (ended) {
+            return;
+        }
+        const last = await call(path).catch(() => null);
+        if (stale(mine) || ended) {
+            return;
+        }
+        if (last !== null && isOver(last)) {
+            end(last);
+        }
+        else {
+            mount(result, ...otherwise);
+        }
+    };
     try {
-        await follow("/api/v1/deployments/" + encodeURIComponent(id) + "/log?follow=true", controller.signal, (frame) => {
+        await follow(path + "/log?follow=true", controller.signal, (frame) => {
             let data;
             try {
                 data = JSON.parse(frame.data);
@@ -1657,16 +1691,13 @@ async function deploymentTab(mine, body, space, name, id) {
             }
             else if (frame.event === "result") {
                 end({ state: data.state ?? "", error: data.error });
-                cancel.over();
             }
         });
-        if (result.textContent === "Following the log.") {
-            mount(result, "The log has ended.");
-        }
+        await closed("The log has ended.");
     }
     catch (e) {
         if (!controller.signal.aborted) {
-            mount(result, ...failureParts(e));
+            await closed(...failureParts(e));
         }
     }
 }
@@ -2065,6 +2096,8 @@ async function runTab(mine, body, space, name, id) {
     const result = h("div", { class: "result", "aria-live": "polite" }, "Following the log.");
     const log = h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": "Run log" });
     mount(body, back, h("h2", null, "Run"), facts, message, h("h3", null, "Log"), result, log);
+    const showEnd = endView(result);
+    let why = null;
     const draw = (run) => {
         const rows = [
             h("dt", null, "State"),
@@ -2091,7 +2124,9 @@ async function runTab(mine, body, space, name, id) {
             rows.push(h("dt", null, "Exit code"), h("dd", null, String(run.exit_code)));
         }
         if (run.reason) {
-            const { line, whole } = messageParts(run.message ?? "");
+            const message = run.message ?? "";
+            why = why?.message === message ? why : { message, ...messageParts(message) };
+            const { line, whole } = why;
             rows.push(h("dt", null, "Why it did not succeed"), h("dd", null, bdi(run.reason), line === "" ? null : " ", line === "" ? null : h("bdi", null, line), whole));
         }
         const params = run.params ? Object.keys(run.params).sort() : [];
@@ -2150,7 +2185,7 @@ async function runTab(mine, body, space, name, id) {
                 lines.push((data.stream === undefined ? "" : words(data.stream) + " ") + lineText(data.text));
             }
             else if (frame.event === "result") {
-                mount(result, ...endParts(data.state ?? "", { message: data.message ?? "" }));
+                showEnd(data.state ?? "", { message: data.message ?? "" });
                 void read();
             }
         });

@@ -2,7 +2,7 @@
 //! [`Target`], the `/meta` check, and errors decoded into the API's type.
 
 use crate::config::Target;
-use crate::output::{Failure, Result, UnknownError};
+use crate::output::{Failure, Result, UnknownError, clean};
 use openseat_types::api::device::{DeviceTokenError, DeviceTokenRequest, DeviceTokenResponse};
 use openseat_types::api::meta::Meta;
 use openseat_types::api::{
@@ -54,7 +54,9 @@ impl Reply {
     pub fn parse<T: DeserializeOwned>(&self) -> Result<T> {
         serde_json::from_str(&self.body).map_err(|e| {
             Failure::unreachable(format!(
-                "the server's answer could not be read ({e}); the server and this CLI may be of different releases"
+                "the server's answer could not be read ({}); the server and this CLI may be of different releases",
+                // It quotes what the server sent.
+                clean(&e.to_string())
             ))
         })
     }

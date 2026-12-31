@@ -50,6 +50,8 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   failed with an unreadable answer before. An error that has such a word keeps
   its phase, its log and all its fields.
 - A cancelled deployment is no longer called failed by `openseat deploy`.
+- The CLI shows control characters as visible signs when it says that an answer
+  of the server could not be read, as it does in other messages.
 
 ### Elixir builds
 

@@ -110,8 +110,11 @@ function stateWords(state: string): string {
   return state === "migrating" ? "migrating the database" : words(state);
 }
 
+// Why a deployment in this state is not cancelled.
 function tooLateWords(state: string): string {
-  return "It is too late to cancel it: it is " + stateWords(state) + ".";
+  return state === "activating"
+    ? "It is too late to cancel it: it is activating."
+    : "This dashboard does not know the state \"" + stateWords(state) + "\", so it cannot tell whether the deployment can still be cancelled.";
 }
 
 // A phase of a deployment, and what started a run, in words: the Hub's own

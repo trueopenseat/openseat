@@ -12,7 +12,7 @@ use openseat_types::api::deployments::{
 use openseat_types::api::roles::Answered;
 use openseat_types::api::runs::{RunLogEvent, RunState, RunTrigger};
 use openseat_types::api::sources::DeployedSource;
-use openseat_types::api::{ErrorBody, Phase, SseFrame};
+use openseat_types::api::{ErrorBody, Phase, SseFrame, Timestamp};
 use openseat_types::id::{DeploymentId, RunId, SpaceName};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
@@ -29,7 +29,7 @@ pub struct Deployment {
     #[serde(default)]
     pub trigger: DeploymentTrigger,
     pub error: Option<Json>,
-    pub finished_at: Option<String>,
+    pub finished_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(flatten)]
@@ -111,11 +111,11 @@ pub struct Run {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     pub output_id: Option<String>,
-    pub created_at: String,
-    pub started_at: Option<String>,
-    pub finished_at: Option<String>,
+    pub created_at: Timestamp,
+    pub started_at: Option<Timestamp>,
+    pub finished_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scheduled_for: Option<String>,
+    pub scheduled_for: Option<Timestamp>,
     #[serde(default)]
     pub params: Option<Map<String, Json>>,
     #[serde(default)]

@@ -1021,12 +1021,26 @@ function endParts(state: string, error: { message?: string } | null | undefined)
   return ["Ended: " + stateWords(state) + "." + (line === "" ? "" : " " + line), whole];
 }
 
+// Shows an end in `place`. The same end again changes nothing: a message that
+// was opened stays open.
+function endView(place: Element): (state: string, error: { message?: string } | null | undefined) => void {
+  let shown: string | null = null;
+  return (state, error) => {
+    const end = JSON.stringify([state, error?.message ?? ""]);
+    if (end !== shown) {
+      shown = end;
+      mount(place, ...endParts(state, error));
+    }
+  };
+}
+
 // The cancelling of one deployment, for who may deploy and only while the Hub
 // would still do it. It asks first.
 interface Canceller {
   box: HTMLElement;
   // The state it is in now; `migrated` when its migration has succeeded.
   now(state: string, migrated: boolean): void;
+  // It has ended: nothing is offered or said here from then on.
   over(): void;
 }
 
@@ -1037,6 +1051,7 @@ function canceller(mine: number, id: string, ended: (row: DeploymentRow) => void
   const question = h("p", { "aria-live": "polite" });
   let at: { state: string; migrated: boolean } = { state: "", migrated: false };
   let step: "offer" | "ask" | "asked" | "none" = "none";
+  let isEnded = false;
 
   const offer = on(h("button", { type: "button" }, "Cancel the deployment"), {
     click: () => {
@@ -1064,18 +1079,17 @@ function canceller(mine: number, id: string, ended: (row: DeploymentRow) => void
     mount(place);
     mount(said, "Asking the Hub to cancel it.");
     focusNode(said);
-    // An end is shown as it was, whatever was asked.
-    const over = (row: DeploymentRow): boolean => {
-      if (!isOver(row)) {
-        return false;
+    // Whether the answer is of no use any more: the page shows another screen,
+    // or the end, which is shown as it was, whatever was asked.
+    const done = (row: DeploymentRow | null): boolean => {
+      if (!stale(mine) && !isEnded && row !== null && isOver(row)) {
+        ended(row);
       }
-      mount(said);
-      ended(row);
-      return true;
+      return stale(mine) || isEnded;
     };
     try {
       const row = await send<DeploymentRow>(path + "/cancel", null);
-      if (stale(mine) || over(row)) {
+      if (done(row)) {
         return;
       }
       mount(
@@ -1087,13 +1101,11 @@ function canceller(mine: number, id: string, ended: (row: DeploymentRow) => void
     } catch (e) {
       // It may have ended meanwhile, and then there is nothing to refuse.
       const row = await call<DeploymentRow>(path).catch(() => null);
-      if (stale(mine) || (row !== null && over(row))) {
+      if (done(row)) {
         return;
       }
       mount(said, ...failureParts(e));
-      if (step === "asked") {
-        show();
-      }
+      show();
     }
   };
   const yes = on(h("button", { type: "button" }, "Cancel the deployment"), {
@@ -1127,13 +1139,16 @@ function canceller(mine: number, id: string, ended: (row: DeploymentRow) => void
         show();
         if (held) {
           focusNode(said);
+        } else if (step === "offer") {
+          mount(said);
         }
       }
     },
     over() {
-      const held = step === "ask" || place.contains(document.activeElement);
-      step = "asked";
-      close(held ? "It has ended: there is nothing to cancel." : "");
+      isEnded = true;
+      step = "none";
+      mount(place);
+      mount(said);
     },
   };
 }
@@ -1148,24 +1163,31 @@ async function deploymentTab(mine: number, body: HTMLElement, space: SpaceRow, n
   const log = h("pre", { class: "log tall", role: "region", tabindex: "0", "aria-label": "Deployment log" });
   const state = h("p", null);
   const result = h("div", { class: "result", "aria-live": "polite" }, "Following the log.");
+  const path = "/api/v1/deployments/" + encodeURIComponent(id);
+  const showEnd = endView(result);
   let over = false;
+  let ended = false;
   const end = (row: { state: string; error?: { message?: string } | null | undefined }): void => {
+    // The keyboard goes from what is taken away to the end.
+    const held = cancel.box.contains(document.activeElement);
     over = true;
+    ended = true;
+    cancel.over();
     mount(state, stateMark(row.state));
-    mount(result, ...endParts(row.state, row.error));
+    showEnd(row.state, row.error);
+    if (held) {
+      focusNode(result);
+    }
   };
-  const cancel = canceller(mine, id, (row) => {
-    end(row);
-    focusNode(result);
-  });
+  const cancel = canceller(mine, id, end);
   mount(body, back, h("h2", null, "Deployment"), state, result, cancel.box, h("h3", null, "Phases"), phases, h("h3", null, "Log"), log);
   // The log says each phase, but not that the deployment waits for its turn or
-  // that it is over; without this answer nothing is offered.
-  const row = await call<DeploymentRow>("/api/v1/deployments/" + encodeURIComponent(id)).catch(() => null);
+  // that it is over. Without this answer, its first phase says the state.
+  const row = await call<DeploymentRow>(path).catch(() => null);
   if (stale(mine)) {
     return;
   }
-  const offers = row !== null && can(space, "space.deploy");
+  const offers = can(space, "space.deploy");
   if (row !== null) {
     over = isOver(row);
     mount(state, stateMark(row.state));
@@ -1177,9 +1199,24 @@ async function deploymentTab(mine: number, body: HTMLElement, space: SpaceRow, n
   stopCurrent = () => controller.abort();
   const lines = logView(log, MAX_LINES, null);
   let migrated = false;
+  // The log is over. Without its result, the record says whether there is an end.
+  const closed = async (...otherwise: Kid[]): Promise<void> => {
+    if (ended) {
+      return;
+    }
+    const last = await call<DeploymentRow>(path).catch(() => null);
+    if (stale(mine) || ended) {
+      return;
+    }
+    if (last !== null && isOver(last)) {
+      end(last);
+    } else {
+      mount(result, ...otherwise);
+    }
+  };
   try {
     await follow(
-      "/api/v1/deployments/" + encodeURIComponent(id) + "/log?follow=true",
+      path + "/log?follow=true",
       controller.signal,
       (frame) => {
         let data: { name?: string; status?: string; text?: string; state?: string; error?: { message?: string } | null };
@@ -1202,16 +1239,13 @@ async function deploymentTab(mine: number, body: HTMLElement, space: SpaceRow, n
           lines.push(lineText(data.text));
         } else if (frame.event === "result") {
           end({ state: data.state ?? "", error: data.error });
-          cancel.over();
         }
       },
     );
-    if (result.textContent === "Following the log.") {
-      mount(result, "The log has ended.");
-    }
+    await closed("The log has ended.");
   } catch (e) {
     if (!controller.signal.aborted) {
-      mount(result, ...failureParts(e));
+      await closed(...failureParts(e));
     }
   }
 }

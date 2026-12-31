@@ -2126,15 +2126,13 @@ fn a_deployment_in_progress_is_refused_unless_wait_is_given() {
 }
 
 #[cfg(unix)]
-#[test]
-fn interrupting_deploy_leaves_the_deployment_running_and_says_how_to_follow() {
+/// What `openseat deploy` says when Ctrl-C ends it. The first connection to
+/// the log gives these frames and ends; the next one stays open and silent.
+fn interrupted(first: Vec<SseFrame>) -> String {
     use std::io::Read;
     use std::process::Stdio;
-    // The first connection gives the start of the migration and ends; the
-    // next one stays open and silent.
-    let events = vec![phase(Phase::Migrate, PhaseStatus::Started)];
     let mock = deploy_mock(true, succeeded(), move |n, _| match n {
-        0 => Reply::Sse(frames(&events, false)),
+        0 => Reply::Sse(first.clone()),
         _ => Reply::Hang,
     });
     let home = Home::new();
@@ -2173,6 +2171,15 @@ fn interrupting_deploy_leaves_the_deployment_running_and_says_how_to_follow() {
         .read_to_string(&mut stderr)
         .unwrap();
     assert_eq!(status.code(), Some(130), "{stderr}");
+    // Nothing asked the server to cancel.
+    assert!(mock.requests().iter().all(|r| !r.path.ends_with("/cancel")));
+    stderr
+}
+
+#[test]
+fn interrupting_deploy_leaves_the_deployment_running_and_says_how_to_follow() {
+    let events = vec![phase(Phase::Migrate, PhaseStatus::Started)];
+    let stderr = interrupted(frames(&events, false));
     assert!(stderr.contains("continues on the server"), "{stderr}");
     assert!(stderr.contains("openseat deploy --follow"), "{stderr}");
     assert!(
@@ -2187,8 +2194,25 @@ fn interrupting_deploy_leaves_the_deployment_running_and_says_how_to_follow() {
         ),
         "{stderr}"
     );
-    // Nothing asked the server to cancel.
-    assert!(mock.requests().iter().all(|r| !r.path.ends_with("/cancel")));
+}
+
+#[test]
+fn interrupting_a_migration_warns_after_a_status_it_does_not_know() {
+    let status = |name: &str, status: &str| {
+        SseFrame::json(
+            "phase",
+            &serde_json::json!({ "name": name, "status": status }),
+        )
+    };
+    const WARNING: &str = "It is migrating the database";
+    for (then, warns) in [
+        (status("migrate", "paused"), true),
+        (status("migrate", "succeeded"), false),
+        (status("start", "started"), false),
+    ] {
+        let stderr = interrupted(vec![status("migrate", "started"), then]);
+        assert_eq!(stderr.contains(WARNING), warns, "{stderr}");
+    }
 }
 
 /// EL5: the migration is a phase with its log lines, and a failure shows the
@@ -2464,6 +2488,51 @@ fn a_migration_among_the_runs_is_named_and_unknown_words_are_shown() {
         ),
         "{ran:#?}"
     );
+}
+
+/// A time is read as one, so nothing else that the Hub sends in its place
+/// reaches the terminal.
+#[test]
+fn a_time_of_a_run_that_is_none_is_not_printed() {
+    let id = RunId::new();
+    for field in ["created_at", "started_at", "finished_at", "scheduled_for"] {
+        let mut sent = worded_run(id, "api", "succeeded");
+        sent[field] = "\u{1b}[2J\u{1b}[31m".into();
+        let mock = Mock::start(move |r| {
+            r.is("GET", &format!("/api/v1/runs/{id}"))
+                .then(|| json(200, &sent))
+                .flatten()
+        });
+        let home = Home::new();
+        let id = id.to_string();
+        let ran = run(home.signed_in(&mock).args(["runs", "show", &id]), "");
+        assert_ne!(ran.code, 0, "{field}: {ran:#?}");
+        let all = format!("{}{}", ran.stdout, ran.stderr);
+        assert!(!all.contains('\u{1b}'), "{field}: {ran:#?}");
+    }
+}
+
+/// The error of a deployment that is no object of ours is still said.
+#[test]
+fn an_error_of_a_deployment_that_is_no_object_is_shown() {
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    for (error, says) in [
+        (
+            serde_json::json!("The cast\u{1b}[31m ran away."),
+            "ran away.",
+        ),
+        (serde_json::json!(["gone", 7]), "[\"gone\",7]"),
+        (serde_json::json!(7), "7"),
+    ] {
+        let mock = newer_hub(serde_json::json!({ "state": "failed", "error": error }));
+        let ran = run(home.signed_in(&mock).arg("deploy").current_dir(&dir), "").expect(1);
+        assert!(ran.stderr.contains("error: unknown: "), "{ran:#?}");
+        assert!(ran.stderr.contains(says), "{ran:#?}");
+        assert!(ran.stderr.contains("  phase: rehearse"), "{ran:#?}");
+        assert!(!ran.stderr.contains('\u{1b}'), "{ran:#?}");
+        assert!(!ran.stderr.contains("panicked"), "{ran:#?}");
+    }
 }
 
 #[test]

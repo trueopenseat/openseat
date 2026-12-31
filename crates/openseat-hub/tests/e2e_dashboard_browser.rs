@@ -2942,6 +2942,54 @@ fn a_deployment_shows_its_migration_and_is_cancelled_while_the_hub_would() {
 }
 
 #[test]
+fn a_deployments_end_is_shown_once_and_nothing_writes_over_it() {
+    if skipped() {
+        return;
+    }
+    let seen = shell("deployment ends");
+    let text = |key: &str| seen[key]["text"].as_str().unwrap().to_owned();
+    let offers = |key: &str| !seen[key]["buttons"].as_array().unwrap().is_empty();
+    // What the Hub answers to a cancel after the end changes nothing.
+    for (key, end) in [
+        ("late", "Ended: succeeded."),
+        ("late_failure", "Ended: cancelled. It was cancelled."),
+    ] {
+        assert!(text(key).contains(end), "{key}: {seen:#}");
+        for later in ["Cancel asked", "Asking the Hub", "resting"] {
+            assert!(!text(key).contains(later), "{key}: {seen:#}");
+        }
+        assert!(!offers(key), "{key}: {seen:#}");
+    }
+    assert!(text("both_failed").contains("The Hub is resting."));
+    assert!(offers("both_failed"), "{seen:#}");
+
+    assert_eq!(seen["same_end"], json!([true]), "{seen:#}");
+    // The run's facts and its end each hold the message; the first was opened.
+    assert_eq!(seen["run_open"], json!([true, false]), "{seen:#}");
+
+    assert!(!offers("no_record"), "{seen:#}");
+    assert!(offers("no_record_phase"), "{seen:#}");
+    assert_eq!(seen["no_record_phase"]["state"], "migrating the database");
+
+    const CANNOT_TELL: &str = "This dashboard does not know the state \"rehearse\", so it \
+                               cannot tell whether the deployment can still be cancelled.";
+    assert!(text("cannot_tell").contains(CANNOT_TELL), "{seen:#}");
+    assert!(!text("cannot_tell").contains("too late"), "{seen:#}");
+    assert!(!offers("cannot_tell"), "{seen:#}");
+    assert!(!text("can_again").contains("cannot tell"), "{seen:#}");
+    assert!(offers("can_again"), "{seen:#}");
+
+    assert!(
+        text("no_result").contains("Ended: failed. It fell over."),
+        "{seen:#}"
+    );
+    assert_eq!(seen["no_result"]["state"], "failed", "{seen:#}");
+    assert!(!offers("no_result"), "{seen:#}");
+    assert!(text("no_end").contains("The log has ended."), "{seen:#}");
+    complaints_are(&seen, vec![refused("503 (Service Unavailable)"); 5]);
+}
+
+#[test]
 fn a_part_a_space_does_not_show_is_titled_as_the_part_that_is() {
     if skipped() {
         return;

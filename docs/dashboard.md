@@ -224,6 +224,7 @@ runs, the state is "migrating the database".
 
 A person with `space.deploy` has **Cancel the deployment** there, for as long
 as the Hub would still cancel it: not once the new version is being activated.
+In a state that the dashboard does not know it is not offered.
 It asks first. While the database is migrated, the question says that a part
 of the changes may already be in the database and that the Hub does not undo
 them. A deployment that ends before the cancel arrives is shown with its true

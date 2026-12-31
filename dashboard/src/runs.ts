@@ -220,6 +220,9 @@ async function runTab(mine: number, body: HTMLElement, space: SpaceRow, name: st
   const result = h("div", { class: "result", "aria-live": "polite" }, "Following the log.");
   const log = h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": "Run log" });
   mount(body, back, h("h2", null, "Run"), facts, message, h("h3", null, "Log"), result, log);
+  const showEnd = endView(result);
+  // The message as it was drawn last: drawn again, it stays open.
+  let why: { message: string; line: string; whole: Kid } | null = null;
   const draw = (run: RunRow): void => {
     const rows: Kid[] = [
       h("dt", null, "State"),
@@ -246,7 +249,9 @@ async function runTab(mine: number, body: HTMLElement, space: SpaceRow, name: st
       rows.push(h("dt", null, "Exit code"), h("dd", null, String(run.exit_code)));
     }
     if (run.reason) {
-      const { line, whole } = messageParts(run.message ?? "");
+      const message = run.message ?? "";
+      why = why?.message === message ? why : { message, ...messageParts(message) };
+      const { line, whole } = why;
       rows.push(
         h("dt", null, "Why it did not succeed"),
         h("dd", null, bdi(run.reason), line === "" ? null : " ", line === "" ? null : h("bdi", null, line), whole),
@@ -323,7 +328,7 @@ async function runTab(mine: number, body: HTMLElement, space: SpaceRow, name: st
       if (frame.event === "line" && typeof data.text === "string") {
         lines.push((data.stream === undefined ? "" : words(data.stream) + " ") + lineText(data.text));
       } else if (frame.event === "result") {
-        mount(result, ...endParts(data.state ?? "", { message: data.message ?? "" }));
+        showEnd(data.state ?? "", { message: data.message ?? "" });
         void read();
       }
     });

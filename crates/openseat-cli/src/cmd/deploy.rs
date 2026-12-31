@@ -234,8 +234,10 @@ impl Follow {
         match event {
             DeploymentEvent::Phase(phase) => {
                 let started = phase.status == Answered::Known(PhaseStatus::Started);
+                // A status of a later release need not be the end of it.
+                let goes_on = started || phase.status.known().is_none();
                 self.migrating
-                    .store(started && is_migrate(&phase.name), Ordering::SeqCst);
+                    .store(goes_on && is_migrate(&phase.name), Ordering::SeqCst);
                 if started {
                     let note = phase_note(&phase.name).map(|note| format!("({note})"));
                     phase_line(out, &phase.name, "...", note);
@@ -459,6 +461,14 @@ fn follow(ctx: &Ctx, client: &Client, deployment: &Deployment, had_version: bool
         };
         serde_json::json!(ErrorBody::from(Error::new(code, message)))
     });
+    if !error.is_object() {
+        // Of a later release, or of no Hub: what it says is kept.
+        let message = match error {
+            serde_json::Value::String(text) => text,
+            other => other.to_string(),
+        };
+        error = serde_json::json!({ "code": "unknown", "message": message });
+    }
     if error["phase"].is_null() {
         error["phase"] = record.as_ref().and_then(|d| d.phase.clone()).into();
     }
