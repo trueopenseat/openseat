@@ -36,12 +36,15 @@ space_uid=$((build_uid + 1))
 # has for itself.
 if [ -n "${OPENSEAT_TRIAL_DIR:-}" ]; then
   dir=$OPENSEAT_TRIAL_DIR
+  # Only a directory of an earlier trial is emptied.
+  [ ! -e "$dir" ] || [ -e "$dir/.openseat-trial" ] || { echo "$dir exists and is no trial's" >&2; exit 2; }
   rm -rf "$dir"
   mkdir -p "$dir"
 else
   dir=$(mktemp -d /var/tmp/openseat-trial.XXXXXX)
 fi
 chmod 755 "$dir"
+touch "$dir/.openseat-trial"
 log=$dir/build.log
 build=$dir/build env=$dir/env
 mkdir -p "$build"/{project,home,tmp} "$env" "$dir"/{proxy,bin,data,run,result}
@@ -203,7 +206,7 @@ compile() { # NAME COMMAND...
   local name=$1
   shift
   props=()
-  sandbox $build_uid $memory "$build" "$env"
+  sandbox "$build_uid" $memory "$build" "$env"
   read_only "$elixir_root" "$erlang_root" "$mix_home"
   limits 4 $memory
   compile_network
@@ -231,14 +234,14 @@ build_project() {
     cp -a "$OPENSEAT_TRIAL_DEPS" "$build/project/deps"
     echo "packages taken from an earlier fetch"
   fi
-  chown -R $build_uid:$build_uid "$build" "$env"
+  chown -R "$build_uid:$build_uid" "$build" "$env"
   if [ -z "${OPENSEAT_TRIAL_DEPS:-}" ]; then
     say "fetch (unit with the proxy)"
     python3 -I "$here/proxy.py" "$dir/proxy/proxy.sock" "$dir/proxy.log" repo.hex.pm github.com &
     proxy_pid=$!
     for _ in $(seq 50); do [ -S "$dir/proxy/proxy.sock" ] && break; sleep 0.1; done
     props=()
-    sandbox $build_uid $memory "$build" "$env"
+    sandbox "$build_uid" $memory "$build" "$env"
     read_only "$dir/proxy" "$dir/bin/fetch.py"
     limits 4 $memory
     build_network
@@ -259,13 +262,13 @@ build_project() {
   fi
 
   # --- The asset tools, where the packages look for them (EL-9).
-  place() { install -D -o $build_uid -g $build_uid -m 0755 "$1" "$build/project/_build/$2"; }
+  place() { install -D -o "$build_uid" -g "$build_uid" -m 0755 "$1" "$build/project/_build/$2"; }
   machine=x64
   [ "$(uname -m)" = x86_64 ] || machine=arm64
   [ -z "${OPENSEAT_TRIAL_ESBUILD:-}" ] || place "$OPENSEAT_TRIAL_ESBUILD" "esbuild-linux-$machine"
   [ -z "${OPENSEAT_TRIAL_TAILWIND:-}" ] ||
     place "${OPENSEAT_TRIAL_TAILWIND#*=}" "tailwind-linux-$machine-${OPENSEAT_TRIAL_TAILWIND%%=*}"
-  chown $build_uid:$build_uid "$build/project/_build" 2>/dev/null || true
+  chown "$build_uid:$build_uid" "$build/project/_build" 2>/dev/null || true
 
   # --- Step 5: compile, with no network.
   if [ -n "${OPENSEAT_TRIAL_FIRST:-}" ]; then
@@ -287,8 +290,9 @@ build_project() {
   compile release "$mix" release ${OPENSEAT_TRIAL_RELEASE:-} --no-deps-check --path "$env"
 
   # --- Step 6: the start script, and the environment read-only.
-  releases=$(cd "$env" && ls releases/*/*.rel | sed 's|.*/||; s|\.rel$||')
+  releases=$(find "$env/releases" -name '*.rel' -printf '%f\n' | sed 's|\.rel$||')
   [ "$(wc -w <<< "$releases")" = 1 ] || { echo "not one release: $releases" >&2; exit 1; }
+  # shellcheck disable=SC2016  # the script expands them
   printf '#!/bin/sh\nexec "$(dirname "$0")/%s" "$@"\n' "$releases" > "$env/bin/openseat-release"
   chmod 0755 "$env/bin/openseat-release"
   chown -R root:root "$env"
@@ -306,7 +310,7 @@ fi
 [ -z "${OPENSEAT_TRIAL_BUILD_ONLY:-}" ] || exit 0
 
 # --- The start: a run for the migration, then an instance.
-chown $space_uid:$space_uid "$dir/data" "$dir/run"
+chown "$space_uid:$space_uid" "$dir/data" "$dir/run"
 chmod 0700 "$dir/data"
 chmod 0770 "$dir/run"
 chmod 0700 "$dir/result"
@@ -314,7 +318,8 @@ memory=$((2 * 1024 * 1024 * 1024))
 release_tmp=${OPENSEAT_TRIAL_RELEASE_TMP-/tmp/openseat-release}
 variables() { # NAME=value...: as the Hub writes them, each ended by a NUL
   # PATH as a Rust program has it; LANG is the trial's correction, EL-27.
-  printf '%s\0' "PATH=$env/bin:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 "HOME=$dir/data" "OPENSEAT_DATA_DIR=$dir/data" OPENSEAT_URL=https://hello.example.org/ \
+  printf '%s\0' "PATH=$env/bin:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 \
+    "HOME=$dir/data" "OPENSEAT_DATA_DIR=$dir/data" OPENSEAT_URL=https://hello.example.org/ \
     OPENSEAT_BASE_PATH= PHX_HOST=hello.example.org PHX_SERVER=true RELEASE_DISTRIBUTION=none ERL_CRASH_DUMP_BYTES=0 \
     "SECRET_KEY_BASE=$(head -c 48 /dev/urandom | base64 -w0)" "$@"
   [ -z "$release_tmp" ] || printf 'RELEASE_TMP=%s\0' "$release_tmp"
@@ -344,7 +349,7 @@ if [ -n "$migrate" ]; then
   say "migration: $migrate (a run)"
   variables > "$dir/run.env"
   props=()
-  sandbox $space_uid $memory "$dir/data"
+  sandbox "$space_uid" $memory "$dir/data"
   read_only "$env"
   limits 1 $memory 256
   instance_network
@@ -365,7 +370,7 @@ say "instance"
 socket=$dir/run/app.sock name=$prefix-instance.service
 variables "OPENSEAT_SOCKET=$socket" > "$dir/instance.env"
 props=()
-sandbox $space_uid $memory "$dir/data" "$dir/run"
+sandbox "$space_uid" $memory "$dir/data" "$dir/run"
 read_only "$env"
 limits 1 $memory 256
 instance_network
