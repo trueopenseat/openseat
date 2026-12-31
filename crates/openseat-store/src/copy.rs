@@ -916,6 +916,17 @@ pub const TABLES: &[TableSpec] = &[
         ],
     },
     TableSpec {
+        name: "space_generated_values",
+        key: &["space_id", "name"],
+        columns: &[
+            col("space_id", Text, true),
+            col("name", Text, true),
+            col("created_at", Integer, false),
+            col("key_id", Text, false),
+            col("ciphertext", Bytes, false),
+        ],
+    },
+    TableSpec {
         name: "space_hooks",
         key: &["id"],
         columns: &[

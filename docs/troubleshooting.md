@@ -2954,6 +2954,17 @@ probe that finds one missing later withholds as above, writes the event
 again while `distinct_identity` or `fs_isolation` is undecided, whatever
 `require` says.
 
+**Values the Hub made.** The Hub can hold values that it made for a space
+itself, such as the `SECRET_KEY_BASE` of a Phoenix application (this release
+makes none yet). They are sealed like secrets, but these rules do not count
+them: such a value does not stop the start, does not hold a space back from a
+move, and is not in the counts that `check` and `admin status` show. Nobody
+entrusted the Hub with one, and it opens nothing outside its own
+application. A Hub that counted them would refuse to start again after it had
+made one. They are not safe there, though: content on an unprotected backend
+can read them, and with a `SECRET_KEY_BASE` it can forge sessions of that
+application.
+
 **What a probe decided stays decided until a probe decides it again.**
 A probe that fails (the helper stopped or does not answer) or that does
 not get to a protection's attempts changes nothing the safeguards read,
@@ -2987,7 +2998,9 @@ event (`detail.held`), `openseat-hub check` and the warnings of
 how many integrations and users' connections the Hub holds, never a
 value or a secret's name. Treat them as readable by any content there
 and replace them: new values for the secrets, a new client secret at
-each provider, and each user connecting again.
+each provider, and each user connecting again. None of these warnings names
+the values the Hub made; treat those of every space as read too. `openseat-hub
+rotate-keys` does not replace them: it seals the same values under a new key.
 
 To watch for it: the gauge `openseat.backend.unprotected` counts, for
 each backend (attribute `backend`), the protections it lacks; it is 6
