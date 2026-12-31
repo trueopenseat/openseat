@@ -65,6 +65,15 @@ pub(super) struct Ended {
     peak: Peak,
 }
 
+impl Ended {
+    /// The end of the log, as [`super::log_tail`], and nothing of it from
+    /// before the compile.
+    pub(super) fn tail(&self, log: &Path, bytes: u64) -> String {
+        let len = std::fs::metadata(log).map_or(0, |m| m.len());
+        super::log_tail(log, bytes.min(len.saturating_sub(self.mark)))
+    }
+}
+
 /// What is known of a compile that succeeded.
 pub(super) struct Compiled {
     /// How many lines of its log began as asked.

@@ -1041,7 +1041,7 @@ pub(super) async fn build(
             ));
         }
         BuildOutcome::Failed { step, code } => {
-            let tail = super::log_tail(log_path, TAIL);
+            let tail = ended.tail(log_path, TAIL);
             let tail = if runner.sandboxed() {
                 last_command_of_unit(&tail)
             } else {
@@ -1876,6 +1876,14 @@ mod tests {
     #[tokio::test]
     async fn a_failed_command_of_a_unit_is_named_with_its_advice() {
         let failed = |step, code| BuildOutcome::Failed { step, code };
+        // Of the first command nothing but its own words.
+        let output = format!("** (RuntimeError) broken\n{}", "openseat: peak scratch 2\n");
+        let failed_first = failed(1, Some(91));
+        let (built, _) = on_units(&plan(), &output, failed_first).await;
+        let e = built.unwrap_err();
+        assert!(e.message.contains("`mix deps.compile` of the"), "{e}");
+        assert!(e.message.contains("(RuntimeError) broken"), "{e}");
+        assert!(!e.message.contains("network closed"), "{e}");
         let before = "make: gcc: No such file or directory\nopenseat-mix: restore.disk_low: x\n\
                       openseat: peak scratch 1\n";
         let peak = "openseat: peak scratch 2\n";

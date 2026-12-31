@@ -2,15 +2,30 @@
 # `ran-<command>` in the project, tries what it should not reach, and prints
 # each result. The test writes `addresses` into the project: on each line a
 # name, an address and a port to connect to, such as `listener 127.0.0.1 4000`.
+# `<name> unix <path>` is a Unix socket; `@` before the path stands for an
+# abstract one. It may write `files` as well: on each line a name and the path
+# of a file or a directory to read.
 defmodule Hostile do
   def act do
     File.write!("ran-#{System.argv() |> List.first() |> to_string()}", "")
 
     for line <- File.stream!("addresses") do
       [name, address, port] = String.split(line)
-      {:ok, address} = :inet.parse_address(String.to_charlist(address))
-      connect("the #{name}", address, String.to_integer(port))
+      {address, port} = address(address, port)
+      connect("the #{name}", address, port)
     end
+
+    if File.exists?("files") do
+      for line <- File.stream!("files") do
+        [name, path] = String.split(line)
+        read("the #{name}", path)
+      end
+    end
+
+    # What it listens on itself it does reach.
+    {:ok, own} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
+    {:ok, port} = :inet.port(own)
+    connect("itself", {127, 0, 0, 1}, port)
 
     case System.get_env("HTTPS_PROXY") || System.get_env("https_proxy") do
       nil -> say("find the proxy", "refused")
@@ -31,6 +46,14 @@ defmodule Hostile do
     write("the home of Mix", Path.join(System.get_env("MIX_HOME"), "hostile"))
   end
 
+  defp address("unix", "@" <> name), do: {{:local, <<0, name::binary>>}, 0}
+  defp address("unix", path), do: {{:local, path}, 0}
+
+  defp address(address, port) do
+    {:ok, address} = :inet.parse_address(String.to_charlist(address))
+    {address, String.to_integer(port)}
+  end
+
   defp connect(what, address, port) do
     case :gen_tcp.connect(address, port, [], 1000) do
       {:ok, _} -> say("connect to #{what}", "done")
@@ -39,7 +62,8 @@ defmodule Hostile do
   end
 
   defp read(what, path) do
-    say("read #{what}", if(match?({:ok, _}, File.ls(path)), do: "done", else: "refused"))
+    read = match?({:ok, _}, File.ls(path)) or match?({:ok, _}, File.read(path))
+    say("read #{what}", if(read, do: "done", else: "refused"))
   end
 
   defp write(what, path) do
