@@ -8,7 +8,8 @@
 # The image is packaging/container/Containerfile: Ubuntu 24.04 pinned by
 # digest, tini, Python 3.12, the pinned uv of the package, the Hub, the
 # client and openseat-mix from the release build, and
-# packaging/container/hub.toml. Its tag is openseat-hub-testing:<version>. Nothing is pushed to a registry.
+# packaging/container/hub.toml. Its tag is
+# openseat-hub-testing:<version>. Nothing is pushed to a registry.
 #
 # Usage: scripts/build-image.sh [--bin <dir>] [--out <dir>]
 #
@@ -16,8 +17,8 @@
 #                 openseat-mix are.
 #                 Default: target/release, or $CARGO_TARGET_DIR/release.
 #                 Build them first, with scripts/build-release.sh or with
-#                 `cargo build --release --locked -p openseat-hub -p openseat-cli
-#                 -p openseat-mix`.
+#                 `cargo build --release --locked -p openseat-hub
+#                 -p openseat-cli -p openseat-mix`.
 #   --out <dir>   Where the archive goes. Default: target/dist.
 #
 # Environment:
@@ -49,7 +50,7 @@ while [ $# -gt 0 ]; do
         shift
         ;;
     -h | --help)
-        sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
     *) die "unknown argument '$1'; see --help" ;;

@@ -5,29 +5,34 @@
 //! release's own program.
 
 use crate::{Code, Failure, RELEASE_SCRIPT};
-use std::fs::{DirEntry, OpenOptions, Permissions};
+use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, openat, statat};
+use std::fs::{File, Permissions};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 /// Writes `bin/openseat-release` into the environment. The project's code
-/// ran before: no link is followed, and nothing that is there is replaced.
+/// ran before, and a process of it may still run: every directory is opened
+/// once, without following a link, and used by its handle. Nothing that is
+/// there is replaced.
 pub fn finish(environment: &Path) -> Result<(), Failure> {
     let refuse = |why: String| Err(Failure::new(Code::PackageBuildFailed, why));
-    let bin = environment.join("bin");
-    for (dir, what) in [(environment, "the release"), (&bin, "`bin` of the release")] {
-        let is_dir = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
-        if !is_dir {
-            return refuse(format!("{what} is not there, or is not a directory"));
-        }
-    }
+    let missing = |what: &str| {
+        Failure::new(
+            Code::PackageBuildFailed,
+            format!("{what} is not there, or is not a directory"),
+        )
+    };
+    let environment = open_dir(CWD, environment).ok_or_else(|| missing("the release"))?;
+    let bin = open_dir(&environment, "bin").ok_or_else(|| missing("`bin` of the release"))?;
     let programs = programs(&bin)?;
     // `mix phx.gen.release` adds the scripts `server` and `migrate` beside
     // the release's program. Mix writes `releases/<version>/<name>.rel` for
     // the release alone.
     let mut releases = programs.clone();
     if programs.len() > 1 {
-        releases.retain(|name| has_release_file(environment, name));
+        releases.retain(|name| has_release_file(&environment, name));
     }
     let name = match releases.as_slice() {
         [name] => name,
@@ -54,32 +59,35 @@ pub fn finish(environment: &Path) -> Result<(), Failure> {
          if [ -n \"$RELEASE_TMP\" ]; then mkdir -p -m 0700 \"$RELEASE_TMP\" || exit 1; fi\n\
          exec \"$(dirname \"$0\")/{name}\" \"$@\"\n"
     );
-    let path = bin.join(RELEASE_SCRIPT);
     let failed =
         |e: std::io::Error| Failure::io(&format!("cannot write `bin/{RELEASE_SCRIPT}`"), &e);
-    // `create_new` fails on whatever has the name, a link too.
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o500)
-        .open(&path)
-        .map_err(failed)?;
+    // `EXCL` fails on whatever has the name, a link too.
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+    let mut file: File = openat(&bin, RELEASE_SCRIPT, flags, Mode::RWXU)
+        .map_err(|e| failed(e.into()))?
+        .into();
     file.write_all(script.as_bytes()).map_err(failed)?;
     // Set on the open file, whatever the mask.
     file.set_permissions(Permissions::from_mode(0o555))
         .map_err(failed)
 }
 
+/// Opens a directory, but not through a link in the last part of its path.
+fn open_dir(beneath: impl AsFd, path: impl rustix::path::Arg) -> Option<OwnedFd> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    openat(beneath, path, flags, Mode::empty()).ok()
+}
+
 /// The names of the programs in `bin` that a release may have, sorted.
 /// Whatever else is there is left out: links, other names, `hello.bat`.
-fn programs(bin: &Path) -> Result<Vec<String>, Failure> {
-    let failed = |e: std::io::Error| Failure::io("cannot read `bin` of the release", &e);
+fn programs(bin: &OwnedFd) -> Result<Vec<String>, Failure> {
+    let failed = |e: rustix::io::Errno| Failure::io("cannot read `bin` of the release", &e.into());
     let mut names = Vec::new();
-    for entry in std::fs::read_dir(bin).map_err(failed)? {
+    for entry in Dir::read_from(bin).map_err(failed)? {
         let entry = entry.map_err(failed)?;
-        if let Some(name) = entry.file_name().to_str()
+        if let Ok(name) = entry.file_name().to_str()
             && is_release_name(name)
-            && is_program(&entry)
+            && file_mode(bin, name).is_some_and(|mode| mode & 0o111 != 0)
         {
             names.push(name.to_owned());
         }
@@ -88,11 +96,10 @@ fn programs(bin: &Path) -> Result<Vec<String>, Failure> {
     Ok(names)
 }
 
-/// `metadata` of a directory entry does not follow a link.
-fn is_program(entry: &DirEntry) -> bool {
-    entry
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+/// The mode of a regular file. None for anything else, a link too.
+fn file_mode(beneath: &OwnedFd, name: &str) -> Option<u32> {
+    let stat = statat(beneath, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    (FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile).then_some(stat.st_mode)
 }
 
 /// What Mix itself demands of a release's name, and a limit. It goes into a
@@ -105,12 +112,17 @@ fn is_release_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-fn has_release_file(environment: &Path, name: &str) -> bool {
-    let Ok(versions) = std::fs::read_dir(environment.join("releases")) else {
+fn has_release_file(environment: &OwnedFd, name: &str) -> bool {
+    let Some(releases) = open_dir(environment, "releases") else {
         return false;
     };
+    let Ok(versions) = Dir::read_from(&releases) else {
+        return false;
+    };
+    let file = format!("{name}.rel");
     versions.flatten().any(|version| {
-        let file = version.path().join(format!("{name}.rel"));
-        std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file())
+        !version.file_name().to_bytes().starts_with(b".")
+            && open_dir(&releases, version.file_name())
+                .is_some_and(|version| file_mode(&version, &file).is_some())
     })
 }

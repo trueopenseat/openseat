@@ -19,6 +19,8 @@ tar.workspace = true
 flate2.workspace = true
 ureq.workspace = true
 rustls.workspace = true
+# `git` in a process group of its own, and files opened beneath a handle.
+rustix.workspace = true
 
 [dev-dependencies]
 # The certificates of the stand-in repository.

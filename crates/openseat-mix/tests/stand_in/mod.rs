@@ -113,6 +113,12 @@ enum Answer {
     /// `302` to this address.
     Redirect(String),
     Status(u16),
+    /// This status, once the other path was asked for.
+    StatusAfter(u16, String),
+    /// Nothing, for as long as the client waits.
+    Stall,
+    /// An answer without end, one byte at a time.
+    Trickle,
 }
 
 #[derive(Default)]
@@ -123,6 +129,8 @@ struct Shared {
     broken: Mutex<u32>,
     /// `method path` of each request.
     requests: Mutex<Vec<String>>,
+    /// How many clients of a stalled answer went away.
+    gone: Mutex<u32>,
     /// The directory of the Git repositories under `/git/`, and whether
     /// they give out a commit by its id.
     git: Mutex<Option<(PathBuf, bool)>>,
@@ -189,6 +197,24 @@ impl Repository {
 
     pub fn refuse(&self, path: &str, status: u16) {
         self.answer(path, Answer::Status(status));
+    }
+
+    /// Refuses `path`, but not before `other` was asked for.
+    pub fn refuse_after(&self, path: &str, status: u16, other: &str) {
+        self.answer(path, Answer::StatusAfter(status, other.to_owned()));
+    }
+
+    pub fn stall(&self, path: &str) {
+        self.answer(path, Answer::Stall);
+    }
+
+    pub fn trickle(&self, path: &str) {
+        self.answer(path, Answer::Trickle);
+    }
+
+    /// How many clients of a stalled answer went away.
+    pub fn gone(&self) -> u32 {
+        *self.shared.gone.lock().unwrap()
     }
 
     fn answer(&self, path: &str, answer: Answer) {
@@ -280,6 +306,26 @@ fn serve(stream: TcpStream, tls: Arc<ServerConfig>, shared: &Shared) -> std::io:
         match answer {
             Answer::Bytes(bytes) => plain(&mut stream, "200 OK", &bytes)?,
             Answer::Status(status) => plain(&mut stream, &format!("{status} No"), b"")?,
+            Answer::StatusAfter(status, other) => {
+                let asked = |line: &String| line.contains(&other);
+                while !shared.requests.lock().unwrap().iter().any(asked) {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                plain(&mut stream, &format!("{status} No"), b"")?;
+            }
+            Answer::Stall => {
+                // Ends with the client, with or without a farewell.
+                let _ = stream.read(&mut [0]);
+                *shared.gone.lock().unwrap() += 1;
+            }
+            Answer::Trickle => {
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n")?;
+                loop {
+                    stream.write_all(b"0")?;
+                    stream.flush()?;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
             Answer::Redirect(to) => write!(
                 stream,
                 "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n"

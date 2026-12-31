@@ -22,10 +22,12 @@ mod fetch;
 mod finish;
 mod git;
 mod names;
+mod tether;
 mod unpack;
 
 pub use fetch::fetch;
 pub use finish::finish;
+pub use tether::{COMMAND as GIT_COMMAND, run as run_git};
 
 /// The file of the build's scratch directory that holds a [`FetchPlan`].
 pub const FETCH_PLAN: &str = "fetch.json";
@@ -103,6 +105,26 @@ impl Code {
     }
 }
 
+/// The longest name that a message repeats, and the longest line of an
+/// error. Both are measured as written, after escaping.
+const MAX_QUOTED: usize = 200;
+const MAX_LINE: usize = 8 * 1024 - 64;
+
+/// A stranger's text for a message: control characters are written out, and
+/// it is cut after [`MAX_QUOTED`] bytes of that.
+fn quoted(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        let written = c.escape_debug();
+        if out.len() + written.clone().map(char::len_utf8).sum::<usize>() > MAX_QUOTED {
+            out.push_str("...");
+            break;
+        }
+        out.extend(written);
+    }
+    out
+}
+
 /// Why the program ends with status 1.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
@@ -134,11 +156,20 @@ impl Failure {
     }
 }
 
-/// One line, whatever a stranger's text in the message holds.
+/// One line of at most 8 KiB, whatever a stranger's text in the message holds.
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: ", self.code.as_str())?;
+        let mut length = 0;
         for c in self.message.chars() {
+            length += if c.is_control() {
+                c.escape_default().len()
+            } else {
+                c.len_utf8()
+            };
+            if length > MAX_LINE {
+                return f.write_str("...");
+            }
             if c.is_control() {
                 write!(f, "{}", c.escape_default())?;
             } else {
@@ -152,6 +183,18 @@ impl fmt::Display for Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_is_cut_by_its_written_length() {
+        assert_eq!(quoted("lib/a\n"), "lib/a\\n");
+        for text in ["\u{1}", "x", "\u{e9}", "\u{202e}"] {
+            let written = quoted(&text.repeat(1_000_000));
+            assert!(written.len() <= MAX_QUOTED + 3, "{written}");
+            assert!(written.len() > MAX_QUOTED - 10 && written.ends_with("..."));
+            let line = Failure::new(Code::DiskLow, text.repeat(1_000_000)).to_string();
+            assert!(line.len() <= 8 * 1024 - "openseat-mix: \n".len());
+        }
+    }
 
     #[test]
     fn a_full_disk_has_its_own_code_and_a_message_is_one_line() {

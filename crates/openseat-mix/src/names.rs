@@ -1,7 +1,7 @@
 //! The checks of a plan's names, before one becomes a path, an address or
 //! an argument. The Hub's reader of `mix.lock` has the same rules.
 
-use crate::{Code, Failure, FetchPlan};
+use crate::{Code, Failure, FetchPlan, quoted};
 use std::collections::BTreeSet;
 
 /// The longest application name, package name and version.
@@ -24,7 +24,10 @@ pub fn check(plan: &FetchPlan) -> Result<(), Failure> {
     let mut seen = BTreeSet::new();
     for app in apps {
         if !is_name(app) {
-            return refuse(format!("{app:?} is not the name of an application"));
+            return refuse(format!(
+                "`{}` is not the name of an application",
+                quoted(app)
+            ));
         }
         if !seen.insert(app) {
             return refuse(format!("`{app}` is named twice"));

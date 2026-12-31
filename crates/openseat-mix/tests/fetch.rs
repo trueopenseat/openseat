@@ -413,6 +413,154 @@ fn an_archive_that_is_too_large_is_refused() {
     assert!(why.contains("too long"), "{why}");
 }
 
+/// Directories that no entry names cost disk too.
+#[test]
+fn an_archive_with_too_deep_a_path_is_refused() {
+    let archive = |parts: usize| {
+        let mut contents = tar::Builder::new(Vec::new());
+        let mut header = header(0, tar::EntryType::Regular);
+        contents
+            .append_data(&mut header, vec!["d"; parts].join("/"), &[][..])
+            .unwrap();
+        hex_archive("bad", "1.0.0", &gzip(&contents.into_inner().unwrap()))
+    };
+    let why = refuse_archive(archive(65));
+    assert!(why.contains("64 parts"), "{why}");
+
+    let repository = Repository::start(&[]);
+    repository.serve(&tarball("bad", "1.0.0"), archive(64));
+    let proxy = Proxy::start(&["localhost"]);
+    let list = vec![hex("bad", "bad", "1.0.0", sha256(&archive(64)))];
+    done(&Build::new().fetch(&plan(&repository, list), &repository, &proxy));
+}
+
+/// Every name in a message is a stranger's, and may be a MiB of control
+/// characters, each of which is written out as several.
+#[test]
+fn a_message_is_short_whatever_name_it_repeats() {
+    let long = |kind: tar::EntryType| {
+        let mut contents = tar::Builder::new(Vec::new());
+        contents
+            .append_pax_extensions([("path", vec![1; 1_000_000].as_slice())])
+            .unwrap();
+        let mut contents = contents.into_inner().unwrap();
+        contents.truncate(contents.len() - 1024);
+        contents.extend(entry("a", kind, "", b""));
+        contents
+    };
+    for archive in [
+        long(tar::EntryType::Regular),
+        hex_archive("bad", "1.0.0", &gzip(&long(tar::EntryType::Regular))),
+        hex_archive("bad", "1.0.0", &gzip(&long(tar::EntryType::Symlink))),
+    ] {
+        let why = refuse_archive(archive);
+        assert!(why.contains("\\u{1}") && why.len() < 600, "{}", why.len());
+    }
+
+    let repository = Repository::start(&[]);
+    let proxy = Proxy::start(&["localhost"]);
+    let app = "\u{1}".repeat(1_000_000);
+    let list = vec![hex(&app, "a", "1.0.0", "0".repeat(64))];
+    let output = Build::new().fetch(&plan(&repository, list), &repository, &proxy);
+    let why = refused(&output, "restore.unsupported_source");
+    assert!(why.len() < 600, "{}", why.len());
+    // A fault whose text comes from elsewhere is cut as a whole.
+    let build = Build::new();
+    let text = format!("{{\"{}\":1}}", "x".repeat(1_000_000));
+    std::fs::write(build.path(FETCH_PLAN), text).unwrap();
+    let output = program()
+        .arg("fetch")
+        .arg(build.path(FETCH_PLAN))
+        .arg(build.path("project"))
+        .output()
+        .unwrap();
+    refused(&output, "restore.package_build_failed");
+    assert!(output.stderr.len() <= 8192, "{}", output.stderr.len());
+}
+
+/// A plan of a package that is refused, once the other one was asked for,
+/// and of that other one.
+fn beside(repository: &Repository, other: &str) -> FetchPlan {
+    repository.refuse_after(&tarball("foo_ex", "1.0.0"), 404, other);
+    let mut plan = git_plan(repository, &"a".repeat(40), None);
+    plan.hex.push(hex("foo", "foo_ex", "1.0.0", "0".repeat(64)));
+    if other.starts_with("/tarballs/") {
+        plan.git.clear();
+        plan.hex.push(hex("slow", "slow", "1.0.0", "0".repeat(64)));
+    }
+    plan
+}
+
+#[test]
+fn a_server_that_stalls_or_trickles_does_not_hold_back_a_failure() {
+    for other in ["/git/icons.git/info/refs", "/tarballs/slow-1.0.0.tar"] {
+        for stall in [true, false] {
+            let repository = Repository::start(&[]);
+            if stall {
+                repository.stall(other);
+            } else {
+                repository.trickle(other);
+            }
+            let proxy = Proxy::start(&["localhost"]);
+            let build = Build::new();
+            let started = std::time::Instant::now();
+            let output = build.fetch(&beside(&repository, other), &repository, &proxy);
+            let took = started.elapsed();
+            let why = refused(&output, "restore.package_build_failed");
+            assert!(why.contains("404"), "{why}");
+            assert!(took.as_secs() < 20, "{other}: {took:?}");
+            assert!(build.has_no_deps());
+        }
+    }
+}
+
+/// The Hub cancels a build on `process` by killing this program's process
+/// group; `git` has one of its own.
+#[test]
+fn git_ends_with_the_program() {
+    let other = "/git/icons.git/info/refs";
+    let repository = Repository::start(&[]);
+    repository.stall(other);
+    let proxy = Proxy::start(&["localhost"]);
+    let build = Build::new();
+    let plan = git_plan(&repository, &"a".repeat(40), None);
+    let mut child = build
+        .command(&plan, &repository, &proxy)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let until = |what: &str, met: &dyn Fn() -> bool| {
+        let started = std::time::Instant::now();
+        while !met() {
+            assert!(started.elapsed().as_secs() < 20, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    until("git asks", &|| !repository.requests().is_empty());
+    assert_eq!(repository.gone(), 0);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    until("git ends", &|| repository.gone() == 1);
+}
+
+#[test]
+fn a_missing_git_is_named() {
+    let repository = Repository::start(&[]);
+    let proxy = Proxy::start(&["localhost"]);
+    let build = Build::new();
+    let output = build
+        .command(
+            &git_plan(&repository, &"a".repeat(40), None),
+            &repository,
+            &proxy,
+        )
+        .env("PATH", build.path("tmp"))
+        .output()
+        .unwrap();
+    let why = refused(&output, "restore.package_build_failed");
+    assert!(why.contains("The operator installs it"), "{why}");
+}
+
 #[test]
 fn a_redirect_to_another_host_goes_through_the_proxy() {
     let repository = Repository::start(&[]);

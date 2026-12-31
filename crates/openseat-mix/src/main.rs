@@ -8,7 +8,9 @@
 //!
 //! Exit status: 0; 1 with the line `openseat-mix: <code>: <message>` on
 //! standard error, where the code is one of the Hub's; 2 for a wrong
-//! command line. What it does goes to standard output, the build's log.
+//! command line. `fetch` starts the program once more, as
+//! `openseat-mix git ...`, to be the leader of `git`'s process group.
+//! What it does goes to standard output, the build's log.
 
 #[cfg(unix)]
 fn main() -> std::process::ExitCode {
@@ -23,6 +25,10 @@ fn main() -> std::process::ExitCode {
         }
         [command, environment] if *command == "finish" => {
             openseat_mix::finish(Path::new(environment))
+        }
+        // Started by `fetch` alone.
+        [command, args @ ..] if *command == openseat_mix::GIT_COMMAND => {
+            return openseat_mix::run_git(args);
         }
         _ => {
             eprintln!(

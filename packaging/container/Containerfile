@@ -5,8 +5,8 @@
 # container's limits. See README.md beside this file.
 #
 # scripts/build-image.sh builds it from a directory that holds the release
-# binaries of the Hub, the client and openseat-mix, the pinned uv and hub.toml. Nothing is
-# compiled here.
+# binaries of the Hub, the client and openseat-mix, the pinned uv and
+# hub.toml. Nothing is compiled here.
 
 # Ubuntu 24.04, the distribution of the package, pinned by digest (the
 # index of every architecture).

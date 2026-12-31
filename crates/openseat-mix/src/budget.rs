@@ -1,7 +1,7 @@
 //! How much a build may download and unpack, for one package and for all.
 
 use crate::{Code, Failure};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const MIB: u64 = 1 << 20;
 
@@ -9,10 +9,38 @@ const MIB: u64 = 1 << 20;
 pub struct Limits {
     /// Bytes of the archive as it is downloaded.
     pub packed: u64,
-    /// Bytes of its files.
+    /// Bytes its files and directories take on disk.
     pub unpacked: u64,
     /// Files and directories.
     pub entries: u64,
+}
+
+/// What a file or a directory of this size takes on disk: whole blocks,
+/// and one for an empty file, whose name and record cost too.
+pub fn on_disk(bytes: u64) -> u64 {
+    const BLOCK: u64 = 4096;
+    bytes
+        .max(1)
+        .checked_next_multiple_of(BLOCK)
+        .unwrap_or(u64::MAX)
+}
+
+impl Limits {
+    /// Refuses a package with more files and directories, or more bytes on
+    /// disk, than one may have.
+    pub fn check(&self, entries: u64, bytes: u64, label: &str) -> Result<(), Failure> {
+        let more = if entries > self.entries {
+            format!("{} files and directories", self.entries)
+        } else if bytes > self.unpacked {
+            format!("{} MiB when it is unpacked", self.unpacked / MIB)
+        } else {
+            return Ok(());
+        };
+        Err(Failure::new(
+            Code::PackageBuildFailed,
+            format!("{label} has more than {more}"),
+        ))
+    }
 }
 
 pub const PACKAGE: Limits = Limits {
@@ -35,6 +63,13 @@ pub struct Budget {
     packed: AtomicU64,
     unpacked: AtomicU64,
     entries: AtomicU64,
+    stopped: AtomicBool,
+}
+
+/// What a package that is given up says. Nobody reads it: another one has
+/// failed, and that one is told.
+pub fn stopped() -> Failure {
+    Failure::new(Code::PackageBuildFailed, "another package failed")
 }
 
 impl Budget {
@@ -44,19 +79,39 @@ impl Budget {
             packed: AtomicU64::new(0),
             unpacked: AtomicU64::new(0),
             entries: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
         }
+    }
+
+    /// Nothing more is downloaded or written: a package has failed.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    fn go_on(&self) -> Result<(), Failure> {
+        if self.is_stopped() {
+            return Err(stopped());
+        }
+        Ok(())
     }
 
     /// Counts bytes of a download.
     pub fn download(&self, bytes: u64) -> Result<(), Failure> {
+        self.go_on()?;
         add(&self.packed, bytes, self.limits.packed, || {
             format!("{} MiB of packages", self.limits.packed / MIB)
         })
     }
 
-    /// Counts a file or a directory before it is written.
-    pub fn write(&self, bytes: u64) -> Result<(), Failure> {
-        add(&self.entries, 1, self.limits.entries, || {
+    /// Counts files and directories, and their size on disk, before they
+    /// are written.
+    pub fn write(&self, entries: u64, bytes: u64) -> Result<(), Failure> {
+        self.go_on()?;
+        add(&self.entries, entries, self.limits.entries, || {
             format!("{} files", self.limits.entries)
         })?;
         add(&self.unpacked, bytes, self.limits.unpacked, || {
@@ -98,14 +153,21 @@ mod tests {
         assert_eq!(full.download(1).unwrap_err().code, Code::DiskLimit);
 
         let full = budget();
-        full.write(10).unwrap();
-        assert_eq!(full.write(1).unwrap_err().code, Code::DiskLimit);
+        full.write(1, 10).unwrap();
+        assert_eq!(full.write(1, 1).unwrap_err().code, Code::DiskLimit);
 
         let full = budget();
         for _ in 0..3 {
-            full.write(0).unwrap();
+            full.write(1, 0).unwrap();
         }
-        let failure = full.write(0).unwrap_err();
+        let failure = full.write(1, 0).unwrap_err();
         assert!(failure.message.contains("3 files"), "{failure}");
+
+        let full = budget();
+        full.stop();
+        full.write(1, 1).unwrap_err();
+        full.download(1).unwrap_err();
+        assert_eq!([0, 1, 4096, 4097].map(on_disk), [4096, 4096, 4096, 8192]);
+        assert_eq!(on_disk(u64::MAX), u64::MAX);
     }
 }

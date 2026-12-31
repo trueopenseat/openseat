@@ -5,8 +5,8 @@
 //! are taken. No link is ever made and the directory is new, so a plain
 //! relative path cannot leave it.
 
-use crate::budget::{Budget, Limits};
-use crate::{Code, Failure};
+use crate::budget::{self, Budget, Limits};
+use crate::{Code, Failure, quoted};
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
@@ -20,8 +20,9 @@ const METADATA: &str = "hex_metadata.config";
 /// The largest `metadata.config`, and the most that one entry may have
 /// beside its data: its header and its long name, which are held in memory.
 const MAX_HEAD: u64 = 1 << 20;
-/// The longest path in a package.
+/// The longest path in a package, and the most parts it may have.
 const MAX_PATH: usize = 1024;
+const MAX_DEPTH: usize = 64;
 
 /// Unpacks `archive` into the new directory `into`. `label` names the
 /// package in messages.
@@ -55,7 +56,8 @@ pub fn unpack(
         if !known || entry.header().entry_type() != EntryType::Regular || !seen.insert(name.clone())
         {
             return Err(refuse(format!(
-                "the archive of {label} is not one Hex makes: `{name}` does not belong in it, or is there twice"
+                "the archive of {label} is not one Hex makes: `{name}` does not belong in it, or is there twice",
+                name = quoted(&name)
             )));
         }
         match name.as_str() {
@@ -86,7 +88,7 @@ pub fn unpack(
             "the archive of {label} cannot be read: a part that Hex writes is missing"
         ))
     })?;
-    budget.write(metadata.len() as u64)?;
+    budget.write(1, budget::on_disk(metadata.len() as u64))?;
     // The package may hold a file of this name; Hex too writes over it.
     std::fs::write(into.join(METADATA), metadata)
         .map_err(|e| Failure::io(&format!("cannot unpack {label}"), &e))
@@ -107,16 +109,20 @@ fn contents(
     let unreadable = |e: io::Error| unreadable(label, &meter, limits, &e);
     let mut entries = inner.entries().map_err(unreadable)?;
     let mut seen = BTreeSet::new();
-    let (mut count, mut bytes) = (0u64, 0u64);
+    let mut used = Used {
+        entries: 0,
+        bytes: 0,
+        limits,
+        budget,
+        label,
+    };
     loop {
         meter.head();
         let Some(mut entry) = entries.next().transpose().map_err(unreadable)? else {
             return Ok(());
         };
         meter.data();
-        let written = String::from_utf8_lossy(&entry.path_bytes())
-            .escape_debug()
-            .to_string();
+        let written = quoted(&String::from_utf8_lossy(&entry.path_bytes()));
         let kind = entry.header().entry_type();
         let is_dir = kind == EntryType::Directory;
         if !is_dir && kind != EntryType::Regular {
@@ -126,20 +132,10 @@ fn contents(
         }
         let Some(path) = plain_path(&entry.path_bytes(), is_dir) else {
             return refuse(format!(
-                "{label} holds `{written}`, which is not a plain path inside the package"
+                "{label} holds `{written}`, which is not a plain path of at most {MAX_DEPTH} parts inside the package"
             ));
         };
-        count += 1;
-        bytes = bytes.saturating_add(entry.size());
-        if count > limits.entries {
-            return refuse(format!(
-                "{label} has more than {} files and directories",
-                limits.entries
-            ));
-        }
-        if bytes > limits.unpacked {
-            return refuse(too_large(label, limits));
-        }
+        used.take(entry.size())?;
         // The package's own directory, as `./`.
         if path.is_empty() {
             continue;
@@ -147,16 +143,22 @@ fn contents(
         if !seen.insert(path.clone()) {
             return refuse(format!("{label} holds `{written}` twice"));
         }
-        budget.write(entry.size())?;
         let target = into.join(&path);
         let failed =
             |e: io::Error| Failure::io(&format!("cannot unpack `{written}` of {label}"), &e);
-        if is_dir {
-            std::fs::create_dir_all(&target).map_err(failed)?;
-            continue;
+        // One by one: a long path names many directories that have no entry.
+        for (at, _) in path.match_indices('/') {
+            let parent = into.join(&path[..at]);
+            if !is_there(&parent).map_err(failed)? {
+                used.take(0)?;
+                std::fs::create_dir(&parent).map_err(failed)?;
+            }
         }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(failed)?;
+        if is_dir {
+            if !is_there(&target).map_err(failed)? {
+                std::fs::create_dir(&target).map_err(failed)?;
+            }
+            continue;
         }
         let runs = entry.header().mode().is_ok_and(|mode| mode & 0o111 != 0);
         let mut file = OpenOptions::new()
@@ -179,18 +181,47 @@ fn contents(
     }
 }
 
-fn too_large(label: &str, limits: &Limits) -> String {
-    format!(
-        "{label} is larger than {} MiB when it is unpacked",
-        limits.unpacked >> 20
-    )
+/// Whether the directory is there. A file of that name is an error.
+fn is_there(dir: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(io::ErrorKind::NotADirectory.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// What a package has used so far.
+struct Used<'a> {
+    entries: u64,
+    bytes: u64,
+    limits: &'a Limits,
+    budget: &'a Budget,
+    label: &'a str,
+}
+
+impl Used<'_> {
+    /// Counts a file or a directory before it is made, for the package and
+    /// for the build.
+    fn take(&mut self, size: u64) -> Result<(), Failure> {
+        let size = budget::on_disk(size);
+        self.entries += 1;
+        self.bytes = self.bytes.saturating_add(size);
+        self.limits.check(self.entries, self.bytes, self.label)?;
+        self.budget.write(1, size)
+    }
 }
 
 fn unreadable(label: &str, meter: &Meter, limits: &Limits, error: &io::Error) -> Failure {
     let why = if meter.head_spent.get() {
         format!("{label} holds a name that is too long")
     } else if meter.left.get() == 0 {
-        too_large(label, limits)
+        // Over the limit of files or of bytes: more was read than both
+        // allow.
+        return limits
+            .check(0, u64::MAX, label)
+            .err()
+            .unwrap_or_else(budget::stopped);
     } else {
         format!("the archive of {label} cannot be read: {error}")
     };
@@ -215,7 +246,7 @@ fn plain_path(raw: &[u8], is_dir: bool) -> Option<String> {
             part => parts.push(part),
         }
     }
-    (is_dir || !parts.is_empty()).then(|| parts.join("/"))
+    (parts.len() <= MAX_DEPTH && (is_dir || !parts.is_empty())).then(|| parts.join("/"))
 }
 
 /// Limits what is read from an archive: in all, and between the data of two
@@ -270,5 +301,70 @@ impl<R: Read> Read for Metered<'_, R> {
             self.meter.head_left.set(head - n as u64);
         }
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::budget::BUILD;
+
+    const LIMITS: Limits = Limits {
+        packed: 1 << 20,
+        unpacked: 1 << 20,
+        entries: 1000,
+    };
+
+    /// Unpacks empty files with these paths, and returns how many files and
+    /// directories were made.
+    fn files(paths: &[String], limits: &Limits, build: Limits) -> (Result<(), Failure>, u64) {
+        let mut tar = tar::Builder::new(Vec::new());
+        for path in paths {
+            let mut header = tar::Header::new_ustar();
+            header.set_size(0);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, path, io::empty()).unwrap();
+        }
+        let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        packed.write_all(&tar.into_inner().unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let result = contents(
+            &mut packed.finish().unwrap().as_slice(),
+            dir.path(),
+            "`a`",
+            limits,
+            &Budget::new(build),
+        );
+        let made = crate::tether::within(dir.path(), &BUILD, "`a`").unwrap().0;
+        (result, made)
+    }
+
+    #[test]
+    fn directories_that_have_no_entry_are_counted_before_they_are_made() {
+        // Four files, each beneath nine directories of its own: 40 in all.
+        let paths: Vec<String> = (0..4).map(|n| format!("{n}/{}f", "d/".repeat(8))).collect();
+        let with = |entries: u64, unpacked: u64| Limits {
+            entries,
+            unpacked,
+            ..LIMITS
+        };
+        let (result, made) = files(&paths, &with(40, 40 * 4096), with(40, 40 * 4096));
+        result.unwrap();
+        assert_eq!(made, 40);
+        for (package, build, code) in [
+            (with(39, 1 << 20), LIMITS, Code::PackageBuildFailed),
+            (with(1000, 39 * 4096), LIMITS, Code::PackageBuildFailed),
+            (LIMITS, with(39, 1 << 20), Code::DiskLimit),
+            (LIMITS, with(1000, 39 * 4096), Code::DiskLimit),
+        ] {
+            let (result, made) = files(&paths, &package, build);
+            assert_eq!(result.unwrap_err().code, code);
+            assert!(made < 40, "{made}");
+        }
+        // Directories that are there already are not counted again.
+        let paths: Vec<String> = (0..20).map(|n| format!("a/b/{n}")).collect();
+        let (result, made) = files(&paths, &with(22, 1 << 20), LIMITS);
+        result.unwrap();
+        assert_eq!(made, 22);
     }
 }
