@@ -257,7 +257,7 @@ pub(crate) fn compile_network() -> Vec<Property> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::unit::tests::{
         after_relay, binds, build_params, dir, environment_of, exec_of, families_of, host,
@@ -306,7 +306,12 @@ mod tests {
         build(&host(), &params)
     }
 
-    pub(crate) fn unit(start: &ElixirStart) -> Unit {
+    /// For the tests of what every unit has in common.
+    pub(crate) fn both_phases() -> [Unit; 2] {
+        [BuildPhase::Fetch, BuildPhase::Compile].map(|phase| unit(&start(phase)))
+    }
+
+    fn unit(start: &ElixirStart) -> Unit {
         try_unit(start, |_| {}).unwrap()
     }
 

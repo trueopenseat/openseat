@@ -4296,6 +4296,7 @@ pub(crate) mod tests {
             )
             .unwrap(),
         );
+        units.extend(unit_elixir::tests::both_phases());
         units.push(volume_step(
             &host(),
             Path::new("/var/lib/openseat/volumes"),
