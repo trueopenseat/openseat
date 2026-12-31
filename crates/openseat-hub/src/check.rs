@@ -11,7 +11,9 @@ use openseat_exec::env::{elf, elixir_toolchain, toolchain};
 use openseat_types::config::{
     BackendConfig, ElixirInterpreter, ElixirTool, HubConfig, Interpreter, Protection,
 };
-use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome};
+use openseat_types::helper_protocol::{
+    BuildPhase, ElixirStart, ProbeCheck, ProbeOutcome, check_elixir_start,
+};
 use openseat_types::paths::Layout;
 use std::fmt::Write;
 use std::path::Path;
@@ -666,7 +668,14 @@ async fn check_rust(out: &mut String, list: &[Interpreter], problems: &mut u32) 
 /// whether Mix finds them and compiles a small project of the Hub's own; and
 /// the C compiler that packages with C code need. Prints nothing when none is
 /// listed.
-async fn check_elixir(out: &mut String, list: &[ElixirInterpreter], problems: &mut u32) {
+///
+/// `avoid` are the Hub's own directories, where the helper takes no toolchain.
+async fn check_elixir(
+    out: &mut String,
+    list: &[ElixirInterpreter],
+    avoid: &[&Path],
+    problems: &mut u32,
+) {
     if list.is_empty() {
         return;
     }
@@ -679,7 +688,20 @@ async fn check_elixir(out: &mut String, list: &[ElixirInterpreter], problems: &m
             Ok::<_, String>((found, tried))
         })
         .await
-        .unwrap_or_else(|_| Err("the check did not finish".to_owned()));
+        .unwrap_or_else(|_| Err("the check did not finish".to_owned()))
+        .and_then(|(found, tried)| {
+            // As the helper judges the places when a build starts.
+            let start = ElixirStart {
+                phase: BuildPhase::Compile,
+                elixir_dir: found.elixir_dir.clone(),
+                erlang_dir: found.erlang_dir.clone(),
+                mix_home: found.mix_home.clone(),
+                release: None,
+                assets: None,
+            };
+            check_elixir_start(&start, &found.elixir, avoid)?;
+            Ok((found, tried))
+        });
         let (found, tried) = match examined {
             Ok(examined) => examined,
             Err(why) => {
@@ -2990,7 +3012,19 @@ async fn report_and_identity(
     .await;
     check_interpreters(&mut out, "r", &config.interpreters.r, &mut problems).await;
     check_rust(&mut out, &config.interpreters.rust, &mut problems).await;
-    check_elixir(&mut out, &config.interpreters.elixir, &mut problems).await;
+    let layout = config::layout(config);
+    check_elixir(
+        &mut out,
+        &config.interpreters.elixir,
+        &[
+            layout.data_dir(),
+            layout.run_dir(),
+            &layout.volumes_dir(),
+            &config.server.keys_dir,
+        ],
+        &mut problems,
+    )
+    .await;
     let _ = writeln!(out, "tools:");
     match tool_version(&config.tools.uv).await {
         Some(version) => {
@@ -4378,6 +4412,8 @@ mod tests {
         script("elixir/bin/elixir", elixir);
         script("elixir/bin/mix", "exit 1");
         script("erlang/bin/erl", "exit 1");
+        std::fs::create_dir(root.join("elixir/lib")).unwrap();
+        std::fs::create_dir(root.join("erlang/lib")).unwrap();
         script("mix/elixir/1-18-otp-27/rebar3", "exit 1");
         let hex = root.join("mix/archives/hex-2.8.0");
         std::fs::create_dir_all(hex.join("hex-2.8.0/ebin")).unwrap();
@@ -4464,6 +4500,31 @@ mod tests {
         );
         assert!(text.contains("tailwind 3.4.17: NOT FOUND:"), "{text}");
         assert_eq!(problems(&text), problems(&plain) + 2, "{text}");
+
+        // What the helper would refuse: a part that is a link, and a place
+        // among the Hub's own.
+        std::fs::rename(root.join("mix/archives"), root.join("archives")).unwrap();
+        std::os::unix::fs::symlink(root.join("archives"), root.join("mix/archives")).unwrap();
+        let (text, _) = report(&with).await;
+        assert!(
+            text.contains(&format!(
+                "elixir 1.18.4: NOT USABLE: `{at}/mix` of the Elixir toolchain has no directory \
+                 `archives`, or it is a link"
+            )),
+            "{text}"
+        );
+        assert_eq!(problems(&text), problems(&plain) + 1, "{text}");
+        std::fs::remove_file(root.join("mix/archives")).unwrap();
+        std::fs::rename(root.join("archives"), root.join("mix/archives")).unwrap();
+        let mut inside = with.clone();
+        inside.server.keys_dir = root.join("erlang/keys");
+        let (text, _) = report(&inside).await;
+        assert!(
+            text.contains(
+                "elixir 1.18.4: NOT USABLE: `erlang_dir` holds or lies inside the Hub's own"
+            ),
+            "{text}"
+        );
 
         // A project that does not compile, with what Elixir said.
         script(

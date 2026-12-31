@@ -42,9 +42,10 @@ use crate::users;
 use crate::volumes::{PodmanEntry, QuotaTools, VolumeLimits};
 use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::{
-    BuildPhase, ENV_FILE_NAME, ElixirStart, HelperErrorCode, OLDEST_PROTOCOL_VERSION, Operation,
-    Outcome, PROTOCOL_VERSION, Procedure, Reply, Request, Response, RustPhase, ValidationContext,
-    check_elixir_start, check_rust_start, is_supported_version, toolchain_dir_refused,
+    BuildPhase, ELIXIR_PARTS, ENV_FILE_NAME, ElixirStart, HelperErrorCode, OLDEST_PROTOCOL_VERSION,
+    Operation, Outcome, PROTOCOL_VERSION, Procedure, Reply, Request, Response, RustPhase,
+    ValidationContext, check_elixir_start, check_rust_start, elixir_part_missing,
+    is_supported_version, toolchain_dir_refused,
 };
 use openseat_types::id::{BuildId, BundleId, InstanceId, SpaceId};
 use openseat_types::paths::{BUILD_PROXY_SOCKET_NAME, Layout, Prefix, SOCKET_NAME};
@@ -1702,10 +1703,7 @@ impl Helper {
             }
         }
         let hubs: Vec<&Path> = hubs.iter().map(PathBuf::as_path).collect();
-        // What every installation has, so that a directory of another kind,
-        // such as a home with `~/bin/elixir`, is not shown to a build.
-        let parts: [&[&str]; 3] = [&["bin", "lib"], &["bin", "lib"], &["archives", "elixir"]];
-        for ((dir, fd), parts) in wanted.iter().zip(&opened).zip(parts) {
+        for ((dir, fd), parts) in wanted.iter().zip(&opened).zip(ELIXIR_PARTS) {
             if toolchain_dir_refused(dir, &hubs).is_some() || lies_in_or_is(dir, &stats) {
                 return Err(Refusal::refused(format!(
                     "`{}` of the Elixir toolchain is too near the root of the host, or holds or \
@@ -1714,12 +1712,8 @@ impl Helper {
                 )));
             }
             for part in parts {
-                files::open_dir(fd, OsStr::new(part)).map_err(|_| {
-                    Refusal::refused(format!(
-                        "`{}` of the Elixir toolchain has no directory `{part}`",
-                        dir.display()
-                    ))
-                })?;
+                files::open_dir(fd, OsStr::new(part))
+                    .map_err(|_| Refusal::refused(elixir_part_missing(dir, part)))?;
             }
         }
         Ok(opened)

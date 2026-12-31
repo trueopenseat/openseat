@@ -173,7 +173,7 @@ fn walk(dir: &Path, prefix: &str, left_out: &LeftOut, out: &mut Vec<SourceFile>)
             });
         } else if !anywhere {
             return Err(invalid(format!(
-                "the bundle holds `{relative}`, which is not a regular file or a directory; {} copies files and directories only",
+                "the bundle holds `{relative}`, which is not a regular file or a directory; {} copies files and directories only: replace it with the file itself, or leave it out with `.openseatignore`",
                 left_out.build
             )));
         }
@@ -1609,7 +1609,10 @@ mod tests {
         std::os::unix::fs::symlink("/etc/passwd", root.join("src/l")).unwrap();
         let e = walk_source(&root, &RUST_LEFT_OUT).unwrap_err();
         assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
-        assert!(e.message.contains("src/l"), "{}", e.message);
+        assert_eq!(
+            e.message,
+            "the bundle holds `src/l`, which is not a regular file or a directory; a Rust build copies files and directories only: replace it with the file itself, or leave it out with `.openseatignore`"
+        );
     }
 
     #[test]

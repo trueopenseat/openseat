@@ -8,7 +8,8 @@ use crate::convert::{Declaration, SettingInfo, match_from, no_steps_for_programs
 use crate::engine::{self, Failed, Failure, Limits, Listing, PlanInput};
 use openseat_types::params::ParamDecls;
 use openseat_types::plan::{
-    EnvironmentPlan, ParamDelivery, SlotUnit, VersionPlan, uploaded_path_refused,
+    EnvironmentPlan, ParamDelivery, SlotUnit, VersionPlan, mix_options_refused,
+    uploaded_path_refused,
 };
 use openseat_types::ports::BundleFacts;
 use openseat_types::project::RuntimeTable;
@@ -139,7 +140,8 @@ fn tools_listed(subject: &str, plan: &VersionPlan, platform: &Platform) -> Resul
 /// What `convert.rs` holds a plan made in this process to about its
 /// program, asked again of a plan that another process made: only the Hub
 /// says that an uploaded program was checked, its path is a plain one of the
-/// bundle, and neither it nor a build of the Hub's own takes steps. Whether the bundle
+/// bundle, the options of an Elixir project are ones that `elixir_mix(...)`
+/// accepts, and none of these environments takes steps. Whether the bundle
 /// has the file is seen when the Hub opens it.
 fn program_as_declared(subject: &str, plan: &VersionPlan) -> Result<()> {
     let refused = |why: String| {
@@ -164,6 +166,22 @@ fn program_as_declared(subject: &str, plan: &VersionPlan) -> Result<()> {
                 path.escape_default()
             ));
         }
+    }
+    if let EnvironmentPlan::ElixirMix {
+        lockfile: _,
+        elixir,
+        tool_versions,
+        release,
+        assets,
+    } = environment
+        && let Some(why) = mix_options_refused(
+            elixir.as_deref(),
+            tool_versions.as_deref(),
+            release.as_deref(),
+            assets.as_deref(),
+        )
+    {
+        return refused(why);
     }
     no_steps_for_programs(environment, plan.build().len()).or_else(refused)
 }

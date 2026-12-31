@@ -330,14 +330,20 @@ impl Kind {
 /// A program that goes on starting others faster than they are ended keeps
 /// this waiting, until the build's time is over; the next command does not
 /// start then.
-fn end_what_is_left() -> Result<(), String> {
+///
+/// `reap` takes the end of one child if there is one, and `children` lists
+/// them: [`reap_any`] and [`children`], but in a test.
+fn end_what_is_left(
+    mut reap: impl FnMut() -> rustix::io::Result<bool>,
+    mut children: impl FnMut() -> std::io::Result<Vec<i32>>,
+) -> Result<(), String> {
     use rustix::io::Errno;
-    use rustix::process::{Pid, Signal, WaitOptions, kill_process, wait};
+    use rustix::process::{Pid, Signal, kill_process};
     loop {
-        match wait(WaitOptions::NOHANG) {
+        match reap() {
             Err(Errno::CHILD) => return Ok(()),
-            Ok(Some(_)) | Err(Errno::INTR) => continue,
-            Ok(None) => {}
+            Ok(true) | Err(Errno::INTR) => continue,
+            Ok(false) => {}
             Err(e) => return Err(format!("cannot wait for them: {e}")),
         }
         // Children not yet waited for: their numbers are nobody else's.
@@ -347,6 +353,45 @@ fn end_what_is_left() -> Result<(), String> {
             }
         }
         std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn reap_any() -> rustix::io::Result<bool> {
+    rustix::process::wait(rustix::process::WaitOptions::NOHANG).map(|ended| ended.is_some())
+}
+
+/// Takes the end of every child but the command itself, whose status is
+/// [`Child::try_wait`]'s to take. Those are processes that lost their
+/// parent: as zombies they would count against the unit's process limit
+/// until the command ends. What fails here is left to
+/// [`end_what_is_left`].
+///
+/// [`Child::try_wait`]: std::process::Child::try_wait
+fn reap_adopted(command: u32) {
+    use rustix::process::{Pid, WaitOptions, waitpid};
+    let others = children().unwrap_or_default();
+    for pid in others
+        .into_iter()
+        .filter(|pid| pid.unsigned_abs() != command)
+    {
+        let _ = waitpid(Pid::from_raw(pid), WaitOptions::NOHANG);
+    }
+}
+
+/// The status the watch ends with: the command's, or a failure where what it
+/// left behind could not be ended, since the next command would then run
+/// beside it. A numbered command of an Elixir build is named by it.
+fn final_status(kind: Kind, command: u8, left: Result<(), String>) -> u8 {
+    let status = match left {
+        Ok(()) => command,
+        Err(why) => {
+            eprintln!("openseat-helper: the command left processes behind, and {why}");
+            1
+        }
+    };
+    match kind {
+        Kind::Elixir(step) if status != 0 => BUILD_STEP_STATUS_BASE + step,
+        Kind::Rust | Kind::ElixirFetch | Kind::Elixir(_) => status,
     }
 }
 
@@ -413,7 +458,7 @@ pub fn watch_disk(
         .and_then(rustix::process::Pid::from_raw);
     let mut peak = 0u64;
     let mut next = Instant::now() + interval;
-    let mut status = loop {
+    let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 break status
@@ -439,6 +484,9 @@ pub fn watch_disk(
                 eprintln!("openseat-helper: cannot wait for the command: {e}");
                 break 1;
             }
+        }
+        if ends_the_rest {
+            reap_adopted(child.id());
         }
         if Instant::now() >= next {
             next = Instant::now() + interval;
@@ -478,10 +526,11 @@ pub fn watch_disk(
         }
         std::thread::sleep(Duration::from_millis(10).min(interval));
     };
-    if ends_the_rest && let Err(why) = end_what_is_left() {
-        eprintln!("openseat-helper: the command left processes behind, and {why}");
-        status = 1;
-    }
+    let left = if ends_the_rest {
+        end_what_is_left(reap_any, children)
+    } else {
+        Ok(())
+    };
     peak = peak.max(measure());
     if kind == Kind::Rust {
         // For the Hub's log, which cannot read the build user's directories.
@@ -490,10 +539,7 @@ pub fn watch_disk(
         eprintln!("openseat: fetched {crates} crates, {bytes} bytes");
     }
     eprintln!("openseat: peak scratch {peak}");
-    match kind {
-        Kind::Elixir(step) if status != 0 => BUILD_STEP_STATUS_BASE + step,
-        Kind::Rust | Kind::ElixirFetch | Kind::Elixir(_) => status,
-    }
+    final_status(kind, status, left)
 }
 
 #[cfg(test)]
@@ -511,6 +557,29 @@ mod tests {
     }
 
     const STEP: Duration = Duration::from_millis(50);
+
+    /// No child is made here: `wait` for any would take those of the other
+    /// tests of this program.
+    #[test]
+    fn a_command_whose_children_cannot_be_listed_has_failed() {
+        let denied = || Err(std::io::ErrorKind::PermissionDenied.into());
+        let left = end_what_is_left(|| Ok(false), denied);
+        let why = left.clone().unwrap_err();
+        assert!(why.starts_with("cannot list them: "), "{why}");
+        // A command that ended well has failed then, and is named.
+        assert_eq!(final_status(Kind::Elixir(4), 0, left.clone()), 94);
+        assert_eq!(final_status(Kind::ElixirFetch, 0, left), 1);
+
+        let left = end_what_is_left(|| Err(rustix::io::Errno::INVAL), denied);
+        assert!(left.unwrap_err().starts_with("cannot wait for them: "));
+
+        // With no child left nothing is listed.
+        let mut ends = [Ok(true), Err(rustix::io::Errno::INTR)].into_iter();
+        let reap = || ends.next().unwrap_or(Err(rustix::io::Errno::CHILD));
+        let left = end_what_is_left(reap, denied);
+        assert_eq!(left, Ok(()));
+        assert_eq!(final_status(Kind::Elixir(4), 0, left), 0);
+    }
 
     #[test]
     fn a_command_that_writes_past_the_limit_is_stopped_with_the_disk_status() {

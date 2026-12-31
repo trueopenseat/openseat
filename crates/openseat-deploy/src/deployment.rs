@@ -4707,8 +4707,9 @@ impl<S: Store + 'static> Deployer<S> {
     /// A Rust program is built and started by a release that knows the
     /// kind, and so are an uploaded one and an Elixir release. While a live
     /// member runs an earlier release, a plan of a `rust_cargo`, a
-    /// `prebuilt_binary` or an `elixir_mix` environment is refused with `plan.cluster_mixed`, for a deployment and for a
-    /// rollback to a version that has one.
+    /// `prebuilt_binary` or an `elixir_mix` environment is refused with
+    /// `plan.cluster_mixed`, for a deployment and for a rollback to a version
+    /// that has one.
     pub(crate) async fn check_cluster_knows(&self, plan: &VersionPlan) -> Result<()> {
         use openseat_types::release::{
             ELIXIR_KINDS_SERIAL, PREBUILT_KINDS_SERIAL, RUST_KINDS_SERIAL,

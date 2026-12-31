@@ -249,7 +249,9 @@ Every argument may be left out, and each is given by its name.
 *   `release`: the release to build, for a project that defines several. A
     lower-case letter, then up to 63 lower-case letters, digits or `_`.
 *   `assets`: the Mix task that builds the assets, such as `assets.deploy`.
-    The same characters and `.`. `None` or `""` runs none.
+    The same characters and `.`. `None` or `""` runs none. A `release` or an
+    `assets` that breaks its rule is refused with
+    `plan.invalid_project_file`.
 
 It takes no build steps, and it is built on a `systemd` or `process` backend
 only. The build does not copy `openseat.toml`, `deps/` and `_build/` at the

@@ -20,7 +20,7 @@ use openseat_types::config::ElixirToolName;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::helper_protocol::{BuildPhase, ElixirStart};
 use openseat_types::id::{BuildId, SpaceId};
-use openseat_types::plan::{EnvironmentPlan, MIX_LOCKFILE, mix_name_refused};
+use openseat_types::plan::{EnvironmentPlan, MIX_LOCKFILE, mix_options_refused};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -59,7 +59,7 @@ fn unusable(why: String) -> Error {
 }
 
 impl EnvBuilder {
-    /// Plans an `elixir_mix` environment: checks the names and the lockfile,
+    /// Plans an `elixir_mix` environment: checks the options and the lockfile,
     /// chooses the toolchain, reads the sources and the tools and computes
     /// the key. The environment is private to the space. Of the toolchain,
     /// `elixir --version` runs; nothing of the bundle does.
@@ -105,10 +105,13 @@ impl EnvBuilder {
                 ),
             ));
         }
-        for (what, name) in [("release", release), ("assets", assets)] {
-            if let Some(why) = name.as_deref().and_then(|n| mix_name_refused(what, n)) {
-                return Err(Error::new(ErrorCode::PlanInvalidProjectFile, why));
-            }
+        if let Some(why) = mix_options_refused(
+            elixir.as_deref(),
+            tool_versions.as_deref(),
+            release.as_deref(),
+            assets.as_deref(),
+        ) {
+            return Err(Error::new(ErrorCode::PlanInvalidProjectFile, why));
         }
 
         let lockfile = super::lockfile_in_bundle(bundle_dir, MIX_LOCKFILE)?;
@@ -1167,6 +1170,25 @@ mod tests {
         }
     }
 
+    /// Also of a plan that no definition of this process made.
+    #[test]
+    fn a_version_that_is_none_is_refused_at_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        let b = builder(tmp.path(), settings(tmp.path()));
+        let long = "1".repeat(65);
+        for (option, named) in [
+            ("elixir", "`elixir`"),
+            ("tool_versions", "`.tool-versions`"),
+        ] {
+            for bad in ["", "1.18`", "1.18\n", &long] {
+                let e = b.plan(&with(option, bad), &root, space()).unwrap_err();
+                assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile, "{bad:?}: {e}");
+                assert!(e.message.contains(named), "{e}");
+            }
+        }
+    }
+
     #[test]
     fn what_a_build_could_not_use_is_refused_at_plan() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1205,6 +1227,12 @@ mod tests {
         assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile, "{e}");
         assert!(e.message.contains("`lib/l`"), "{e}");
         assert!(e.message.contains("an Elixir build"), "{e}");
+        assert!(
+            e.message.contains(
+                "replace it with the file itself, or leave it out with `.openseatignore`"
+            ),
+            "{e}"
+        );
         put(&root, "mix.lock", "%{\"a\" => System.halt()}\n");
         let e = refused(&good, &plan());
         assert_eq!(e.code, ErrorCode::RestoreUnsupportedSource, "{e}");

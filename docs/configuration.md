@@ -624,6 +624,11 @@ erlang = "/opt/erlang/27.3.4"
 mix_home = "/opt/elixir/mix-1.18"
 ```
 
+At their real places Elixir and Erlang each have the directories `bin` and
+`lib`, and `mix_home` has `archives` and `elixir`; none of these may be a link.
+All three lie outside the Hub's own directories. `openseat-hub check` and
+`openseat-helper` refuse an entry otherwise.
+
 Fill `mix_home` once, as root, for each Elixir that uses it:
 
 ```bash

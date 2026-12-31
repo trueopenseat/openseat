@@ -2560,9 +2560,9 @@ fn an_elixir_toolchain_is_one_and_lies_outside_the_hubs() {
     });
     let start = |listed| elixir_start(build, &key, &dir, listed, BuildPhase::Compile);
     for (listed, word) in [
-        (&bare, "`lib`"),
-        (&no_erlang, "`lib`"),
-        (&linked, "`archives`"),
+        (&bare, "has no directory `lib`, or it is a link"),
+        (&no_erlang, "has no directory `lib`, or it is a link"),
+        (&linked, "has no directory `archives`, or it is a link"),
         (&in_keys, "Hub's own"),
     ] {
         world.refused(start(listed), Refused, word);
@@ -12440,4 +12440,41 @@ fn a_failed_command_of_an_elixir_build_is_named_and_so_is_its_limit() {
     for kind in ["elixir-0", "elixir-6", "elixir", "rust"] {
         assert_eq!(run(kind, "exit 0").0, Some(2), "{kind}");
     }
+}
+
+/// A process that lost its parent counts against the unit's process limit
+/// until the watch has taken its end, so that is done while the command runs.
+#[test]
+fn what_ends_beside_a_command_of_an_elixir_build_leaves_no_zombie() {
+    let dir = tempfile::tempdir().unwrap();
+    chown(dir.path(), HUB);
+    // `$PPID` is the watch: it waits here for no zombie to be left, and
+    // counts what was started.
+    let script = "i=0; while [ $i -lt 200 ]; do \
+                  (sh -c 'echo x >> \"$0/ran\"' \"$0\" &); i=$((i+1)); done; \
+                  t=0; while [ \"$(wc -l < \"$0/ran\")\" -lt 200 ] || \
+                  cat /proc/[0-9]*/stat 2>/dev/null | grep -q \") Z $PPID \"; do \
+                  t=$((t+1)); [ $t -lt 100 ] || exit 3; sleep 0.05; done; exit 7";
+    // Its own status is still the command's.
+    let output = watch_elixir("elixir-fetch", 1 << 30, dir.path(), script);
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+}
+
+/// The project's code runs as the user of the watch, and as its child. It
+/// can end it, but not read it or write its own code into it.
+#[test]
+fn a_command_of_an_elixir_build_cannot_reach_into_its_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    chown(dir.path(), HUB);
+    let script = "try() { if (exec 3<\"$2\") 2>/dev/null; then echo \"$1 read\"; fi; \
+                  if (exec 3<>\"$2\") 2>/dev/null; then echo \"$1 written\"; fi; }; \
+                  try own /proc/$$/mem; try watch /proc/$PPID/mem; \
+                  try watch /proc/$PPID/environ; echo end";
+    let output = watch_elixir("elixir-1", 1 << 30, dir.path(), script);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(!said.contains("watch"), "{said}");
+    assert!(said.ends_with("end\n"), "{said}");
+    // The attempt is one that succeeds where nothing forbids it.
+    assert!(said.contains("own read"), "{said}");
 }
