@@ -28,7 +28,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 pub const SKIP: &str = "OPENSEAT_SKIP_PHOENIX_TESTS";
@@ -56,7 +56,12 @@ pub struct Tools {
     pub elixir: TestElixir,
     esbuild: PathBuf,
     tailwind: PathBuf,
+    /// A build keeps every processor busy for a minute, so the tests of a
+    /// program take turns.
+    _turn: MutexGuard<'static, ()>,
 }
+
+static TURN: Mutex<()> = Mutex::new(());
 
 /// The tools of the tests, or `None` after a line that says the test is
 /// skipped. Fails with the way out when something is missing.
@@ -83,6 +88,8 @@ pub fn tools(test: &str) -> Option<Tools> {
         elixir,
         esbuild: named("OPENSEAT_TEST_ESBUILD"),
         tailwind: named("OPENSEAT_TEST_TAILWIND"),
+        // A test that failed in its turn left nothing that matters here.
+        _turn: TURN.lock().unwrap_or_else(PoisonError::into_inner),
     };
     let mix = Path::new(openseat_exec::env::MIX_PROGRAM);
     assert!(
