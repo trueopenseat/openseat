@@ -45,6 +45,14 @@ The tests need:
     `OPENSEAT_TEST_PANDOC` name the two programs. Without a variable the
     tests that need the tool are skipped and say so. The fixtures of jobs
     are in `tests/fixtures/`.
+*   **Elixir, Erlang, Hex and Rebar**, for the tests of Elixir builds
+    (`crates/openseat-exec/tests/elixir_build.rs`). `OPENSEAT_TEST_ELIXIR`
+    names the program `elixir`, `OPENSEAT_TEST_ERLANG` the directory with
+    `bin/erl`, and `OPENSEAT_TEST_MIX_HOME` the `MIX_HOME` with Hex and
+    Rebar; `scripts/install-elixir.sh` installs all of them on x86_64 and
+    prints the variables. Without them the tests fail;
+    `OPENSEAT_SKIP_ELIXIR_TESTS=1` skips them and says so. The packages come
+    from a repository that the tests start themselves.
 *   **Node with Playwright and its Chromium**, for the tests in a browser
     (`crates/openseat-hub/tests/e2e_browser*.rs`). Without them they fail;
     `OPENSEAT_SKIP_BROWSER_TESTS=1` skips them and says so.

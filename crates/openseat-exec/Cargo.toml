@@ -64,6 +64,12 @@ yaml-rust2.workspace = true
 # The tests of the remote kind's pieces run the agent in process.
 openseat-exec = { path = ".", features = ["host-pod"] }
 tempfile.workspace = true
+# The Hub writes what `openseat-mix` reads: the tests hold the two together.
+# The other two are for its stand-in of a Hex repository, which the tests of
+# Elixir builds take too.
+openseat-mix = { path = "../openseat-mix" }
+tar.workspace = true
+flate2.workspace = true
 # `thread`: a test does the Hub's work on the volume as a thread without
 # root's rights (6.1-D3).
 rustix = { workspace = true, features = ["thread"] }

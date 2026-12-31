@@ -1,21 +1,32 @@
-//! An Elixir environment: planning (EL3).
+//! An Elixir environment: planning and building (EL3).
 //!
 //! `elixir_mix` builds the release of a Mix project from `mix.lock` with a
-//! toolchain the operator lists. This file plans: the lockfile, the
-//! toolchain, the asset tools, the digest of the sources and the key. The
-//! build itself is not here yet.
+//! toolchain the operator lists. The plan reads the lockfile, the toolchain,
+//! the asset tools and the sources, and makes the key. The build has two
+//! phases (EL-3, EL-4): `openseat-mix` fetches the packages through the
+//! build's proxy, and then Mix compiles with no network. Everything of the
+//! project and of its packages runs in the second alone.
 
 use super::elixir_toolchain::{self, ElixirToolchain, PlacedTool};
+use super::mix_lock::MixLock;
 use super::rust_cargo::{LeftOut, source_digest, walk_source};
+use super::two_phase::{self, Kind, Limits, TwoPhase, last_lines, long, mib};
 use super::{
-    CacheScope, ElixirKey, EnvBuilder, KeyInput, PROCEDURE_VERSION, environment_key, hex, mix_lock,
+    BuildJob, BuildOutcome, BuildStep, CacheScope, ElixirKey, EnvBuilder, KeyInput,
+    PROCEDURE_VERSION, environment_key, hex, mix_lock,
 };
-use crate::backend::{EnvKind, EnvironmentSpec, Interpreter};
+use crate::backend::{BoxFuture, EnvKind, EnvironmentSpec, Interpreter, LogSink};
+use openseat_types::config::ElixirToolName;
 use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::helper_protocol::{BuildPhase, ElixirStart};
 use openseat_types::id::{BuildId, SpaceId};
 use openseat_types::plan::{EnvironmentPlan, MIX_LOCKFILE, mix_options_refused};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 /// What an Elixir environment needs besides the lockfile.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,6 +136,7 @@ impl EnvBuilder {
             ))
         })?;
 
+        refuse_in_place_of_directory(bundle_dir)?;
         let source = source_digest(&walk_source(bundle_dir, &MIX_LEFT_OUT)?);
         // As for Rust, where packages come from is a part of the key when the
         // lockfile takes some from there. Git addresses are in the lockfile.
@@ -197,11 +209,795 @@ impl EnvBuilder {
     }
 }
 
-/// What a build of an Elixir environment says until the build exists.
+/// Refuses a file or a link at the root of the bundle that has the name of a
+/// directory the build makes itself.
+fn refuse_in_place_of_directory(bundle: &Path) -> Result<()> {
+    for name in MIX_LEFT_OUT.at_root {
+        if std::fs::symlink_metadata(bundle.join(name)).is_ok_and(|meta| !meta.is_dir()) {
+            return Err(Error::new(
+                ErrorCode::PlanInvalidProjectFile,
+                format!(
+                    "the bundle holds `{name}`, which is not a directory. An Elixir build makes a directory of that name itself: rename the file, or leave it out with `.openseatignore`"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The error of `openseat-mix` that could not be started because it is not
+/// there: it comes with the Hub. `None` for every other program and error.
+pub(super) fn not_installed(program: &Path, e: &std::io::Error) -> Option<Error> {
+    (e.kind() == std::io::ErrorKind::NotFound
+        && program.file_name()? == "openseat-mix"
+        && !program.exists())
+    .then(|| {
+        Error::new(
+            ErrorCode::PlanToolUnavailable,
+            format!(
+                "the installation of the Hub is not complete: its program `{}` is not there. The operator installs the release again",
+                program.display()
+            ),
+        )
+    })
+}
+
+/// What the messages say of an Elixir build.
+const ELIXIR: Kind = Kind {
+    name: "Elixir",
+    keys: "builds.elixir",
+    less_memory: "Remove large dependencies",
+    less_disk: "Remove large dependencies or files",
+};
+
+/// The directories of an Elixir build beneath its scratch directory.
+struct Scratch {
+    root: PathBuf,
+    project: PathBuf,
+}
+
+impl Scratch {
+    fn of(build_dir: &Path) -> Scratch {
+        Scratch {
+            root: build_dir.to_path_buf(),
+            project: build_dir.join("project"),
+        }
+    }
+
+    fn dir(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    /// What `openseat-mix` reads.
+    fn fetch_plan(&self) -> PathBuf {
+        self.root.join("fetch.json")
+    }
+}
+
+/// The text of `fetch.json`: the `FetchPlan` of `openseat-mix`, which is a
+/// program apart, so nothing of it is linked here (EL-23).
+fn fetch_plan(repository: &str, lock: &MixLock) -> Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Plan<'a> {
+        repository: &'a str,
+        hex: &'a [mix_lock::HexPackage],
+        git: &'a [mix_lock::GitPackage],
+    }
+    serde_json::to_vec(&Plan {
+        repository,
+        hex: &lock.hex,
+        git: &lock.git,
+    })
+    .map_err(|e| super::io_error("cannot write what is fetched", &std::io::Error::other(e)))
+}
+
+/// The names under which the package `esbuild` or `tailwind` looks for its
+/// program in `_build/`, the newest package's name first. None on a machine
+/// they have no program for. With `older`, also the name for `tailwind`
+/// before 0.5, which has no version in it.
+///
+/// `esbuild` is at `esbuild-linux-x64` since 0.6. In 0.4 and 0.5 the name was
+/// `esbuild-linux-64` (on arm64 it was as now), and before 0.4 `esbuild`.
+fn tool_files(tool: &PlacedTool, arch: &str, older: bool) -> Vec<String> {
+    let cpu = match arch {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        _ => return Vec::new(),
+    };
+    match tool.name {
+        ElixirToolName::Esbuild => {
+            let mut names = vec![format!("esbuild-linux-{cpu}")];
+            if cpu == "x64" {
+                names.push("esbuild-linux-64".to_owned());
+            }
+            names.push("esbuild".to_owned());
+            names
+        }
+        ElixirToolName::Tailwind => {
+            let mut names = vec![format!("tailwind-linux-{cpu}-{}", tool.version)];
+            if older {
+                names.push(format!("tailwind-linux-{cpu}"));
+            }
+            names
+        }
+    }
+}
+
+/// How much of `config/config.exs` is looked at.
+const CONFIG_READ: u64 = 1 << 20;
+
+/// The version of the `tailwind` that a package before 0.5 is given: the only
+/// one that is listed, or else the only one whose version `config/config.exs`
+/// has as a quoted text. That file is a source, so it is in the key.
+fn older_tailwind<'a>(tools: &'a [PlacedTool], project: &Path) -> Option<&'a str> {
+    use std::io::Read;
+    let listed: Vec<&str> = tools
+        .iter()
+        .filter(|tool| tool.name == ElixirToolName::Tailwind)
+        .map(|tool| tool.version.as_str())
+        .collect();
+    if let [only] = listed.as_slice() {
+        return Some(only);
+    }
+    let mut config = Vec::new();
+    std::fs::File::open(project.join("config/config.exs"))
+        .ok()?
+        .take(CONFIG_READ)
+        .read_to_end(&mut config)
+        .ok()?;
+    let config = String::from_utf8_lossy(&config);
+    let mut named = listed
+        .into_iter()
+        .filter(|version| config.contains(&format!("\"{version}\"")));
+    named.next().filter(|_| named.next().is_none())
+}
+
+/// Copies the asset tools into `_build/` of the project. Each must still be
+/// the file that was planned. Blocking.
+fn place_tools(tools: &[PlacedTool], arch: &str, project: &Path) -> Result<()> {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    let build = project.join("_build");
+    let older = older_tailwind(tools, project);
+    for tool in tools {
+        let names = tool_files(tool, arch, older == Some(tool.version.as_str()));
+        let Some((name, others)) = names.split_first() else {
+            continue;
+        };
+        let placed = build.join(name);
+        let failed = |e: std::io::Error| {
+            unusable(format!(
+                "the asset tool {} {} cannot be copied: {e}. The operator corrects `[[elixir.tools]]`",
+                tool.name, tool.version
+            ))
+        };
+        std::fs::create_dir_all(&build).map_err(failed)?;
+        let mut from = std::fs::File::open(&tool.path).map_err(failed)?;
+        let mut to = std::fs::File::create_new(&placed).map_err(failed)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let n = from.read(&mut buffer).map_err(failed)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buffer[..n]);
+            to.write_all(&buffer[..n]).map_err(failed)?;
+        }
+        if hex(&hasher.finalize()) != tool.sha256 {
+            return Err(unusable(format!(
+                "the asset tool {} {} changed after the build was planned; deploy again",
+                tool.name, tool.version
+            )));
+        }
+        to.set_permissions(std::fs::Permissions::from_mode(0o755))
+            .map_err(failed)?;
+        for other in others {
+            std::fs::copy(&placed, build.join(other)).map_err(failed)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether an operator's variable may reach an Elixir build: nothing that
+/// changes what Mix, Erlang, `git` or a shell read or run, and no proxy
+/// but the build's own.
+fn extra_env_allowed(name: &str) -> bool {
+    const BEGINNINGS: [&str; 8] = [
+        "ERL_", "ELIXIR_", "MIX_", "HEX_", "REBAR_", "GIT_", "LD_", "XDG_",
+    ];
+    !(BEGINNINGS.iter().any(|b| name.starts_with(b))
+        || matches!(name, "ENV" | "BASH_ENV" | "ESCRIPT_NAME")
+        || name.to_ascii_lowercase().ends_with("_proxy"))
+}
+
+fn text_of(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// The variables of a phase; `proxy_port` is the fetch's.
+fn elixir_env(
+    elixir: &ElixirSpec,
+    dirs: &Scratch,
+    proxy_port: Option<u16>,
+    settings: &super::BuildSettings,
+) -> BTreeMap<String, String> {
+    let mut env = super::base_env(settings, &dirs.root, proxy_port.unwrap_or(0));
+    env.retain(|name, _| {
+        extra_env_allowed(name) || (proxy_port.is_some() && !settings.extra_env.contains_key(name))
+    });
+    let mut set = |name: &str, value: String| {
+        env.insert(name.to_owned(), value);
+    };
+    if let Some(port) = proxy_port {
+        // Set again: the operator's of the same name went with the others.
+        let proxy = format!("http://127.0.0.1:{port}");
+        for name in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            set(name, proxy.clone());
+        }
+        set("NO_PROXY", String::new());
+        set("no_proxy", String::new());
+        // Neither Elixir nor Erlang is needed, and neither is found.
+        set("PATH", "/usr/bin:/bin".to_owned());
+        return env;
+    }
+    let toolchain = &elixir.toolchain;
+    set(
+        "PATH",
+        format!(
+            "{}:{}:/usr/bin:/bin",
+            toolchain.elixir_dir.join("bin").display(),
+            toolchain.erlang_dir.join("bin").display()
+        ),
+    );
+    set("MIX_ENV", "prod".to_owned());
+    set("MIX_HOME", text_of(&toolchain.mix_home));
+    set("HEX_HOME", text_of(&dirs.dir("hex")));
+    set("HEX_OFFLINE", "1".to_owned());
+    env
+}
+
+fn job_of(
+    spec: &EnvironmentSpec,
+    elixir: &ElixirSpec,
+    build_dir: &Path,
+    proxy_port: Option<u16>,
+    settings: &super::BuildSettings,
+    log: &Path,
+    steps: Vec<BuildStep>,
+) -> BuildJob {
+    let dirs = Scratch::of(build_dir);
+    let toolchain = &elixir.toolchain;
+    BuildJob {
+        build_id: spec.build_id,
+        kind: EnvKind::ElixirMix,
+        environment_key: spec.key.clone(),
+        interpreter: toolchain.elixir.clone(),
+        proxy_port: proxy_port.unwrap_or(0),
+        steps,
+        env: elixir_env(elixir, &dirs, proxy_port, settings),
+        workdir: dirs.project,
+        log: log.to_path_buf(),
+        timeout: settings.elixir_limits.timeout,
+        extra: Vec::new(),
+        bundle: None,
+        disk_limit: None,
+        watch: None,
+        rust: None,
+        elixir: Some(ElixirStart {
+            phase: if proxy_port.is_some() {
+                BuildPhase::Fetch
+            } else {
+                BuildPhase::Compile
+            },
+            elixir_dir: toolchain.elixir_dir.clone(),
+            erlang_dir: toolchain.erlang_dir.clone(),
+            mix_home: toolchain.mix_home.clone(),
+            release: elixir.release.clone(),
+            assets: elixir.assets.clone(),
+        }),
+    }
+}
+
+/// The fetch phase: `openseat-mix fetch`, through the build's proxy. It runs
+/// no code of the project or of a package, and starts neither `mix`,
+/// `elixir` nor `erl` (G-2).
+pub fn fetch_job(
+    spec: &EnvironmentSpec,
+    build_dir: &Path,
+    proxy_port: u16,
+    settings: &super::BuildSettings,
+    log: &Path,
+) -> Option<BuildJob> {
+    let elixir = spec.elixir.as_ref()?;
+    let dirs = Scratch::of(build_dir);
+    let steps = vec![BuildStep {
+        program: settings.mix_program.clone(),
+        args: vec![
+            "fetch".to_owned(),
+            text_of(&dirs.fetch_plan()),
+            text_of(&dirs.project),
+        ],
+    }];
+    let port = Some(proxy_port);
+    Some(job_of(spec, elixir, build_dir, port, settings, log, steps))
+}
+
+/// The compile phase: Mix, and `openseat-mix finish` last, with no proxy
+/// variable. A build without assets has one command less.
+pub fn compile_job(
+    spec: &EnvironmentSpec,
+    build_dir: &Path,
+    env_dir: &Path,
+    settings: &super::BuildSettings,
+    log: &Path,
+) -> Option<BuildJob> {
+    let elixir = spec.elixir.as_ref()?;
+    let mix = |args: &[&str]| BuildStep {
+        program: elixir.toolchain.elixir.clone(),
+        args: ["-S", "mix"]
+            .iter()
+            .chain(args)
+            .map(|arg| (*arg).to_owned())
+            .collect(),
+    };
+    let environment = text_of(env_dir);
+    let mut steps = vec![mix(&["deps.compile"]), mix(&["compile", "--no-deps-check"])];
+    if let Some(task) = &elixir.assets {
+        steps.push(mix(&["do", "deps.loadpaths", "--no-deps-check", "+", task]));
+    }
+    let mut release = vec!["release"];
+    release.extend(elixir.release.as_deref());
+    release.extend(["--no-deps-check", "--path", &environment]);
+    steps.push(mix(&release));
+    steps.push(BuildStep {
+        program: settings.mix_program.clone(),
+        args: vec!["finish".to_owned(), environment.clone()],
+    });
+    Some(job_of(spec, elixir, build_dir, None, settings, log, steps))
+}
+
+/// A command of an Elixir build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    Fetch,
+    Deps,
+    Compile,
+    Assets,
+    Release,
+    Finish,
+}
+
+impl Step {
+    /// The step with this number: 0 is the fetch, and the others are
+    /// numbered as `BuildPhase::Compile` numbers them, where the assets keep
+    /// their number when there are none.
+    fn numbered(number: usize) -> Option<Step> {
+        [
+            Step::Fetch,
+            Step::Deps,
+            Step::Compile,
+            Step::Assets,
+            Step::Release,
+            Step::Finish,
+        ]
+        .get(number)
+        .copied()
+    }
+
+    /// The step at this place of the commands that ran, the fetch first.
+    fn at(place: usize, assets: bool) -> Option<Step> {
+        Step::numbered(if assets || place < 3 {
+            place
+        } else {
+            place + 1
+        })
+    }
+}
+
+/// The codes `openseat-mix` ends with. Nothing else that it, or a line that
+/// looks like one of its own, may say becomes an error code.
+const CODES: [ErrorCode; 6] = [
+    ErrorCode::RestorePackageBuildFailed,
+    ErrorCode::RestoreUnsupportedSource,
+    ErrorCode::RestoreRepositoryDenied,
+    ErrorCode::RestoreRepositoryUnreachable,
+    ErrorCode::RestoreDiskLimit,
+    ErrorCode::RestoreDiskLow,
+];
+
+/// How much of a message of `openseat-mix` is shown, in bytes.
+const MESSAGE_SHOWN: usize = 2048;
+
+/// How much of the log's end is looked through for what went wrong.
+const TAIL: u64 = 16 * 1024;
+
+/// What the last command wrote: the log's end after the line that shows it.
+/// Without such a line, the whole end.
+fn last_command(tail: &str) -> &str {
+    ["\n$ elixir -S mix ", "\n$ openseat-mix "]
+        .iter()
+        .filter_map(|shown| tail.rfind(shown))
+        .max()
+        .and_then(|at| tail[at + 1..].split_once('\n'))
+        .map_or(tail, |(_, rest)| rest)
+}
+
+/// The error in the last line of `openseat-mix` in the log.
+fn mix_program_error(tail: &str) -> Option<Error> {
+    tail.lines().rev().find_map(|line| {
+        let (code, message) = line.strip_prefix("openseat-mix: ")?.split_once(": ")?;
+        let code = CODES.into_iter().find(|known| known.as_str() == code)?;
+        let shown = &message[..message.floor_char_boundary(MESSAGE_SHOWN)];
+        let cut = if shown.len() < message.len() {
+            "..."
+        } else {
+            ""
+        };
+        Some(Error::new(code, format!("{shown}{cut}")))
+    })
+}
+
+/// What follows `before` in the text, up to a character that no name or
+/// version has.
+fn word_after<'a>(text: &'a str, before: &str) -> Option<&'a str> {
+    let rest = &text[text.rfind(before)? + before.len()..];
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '+')))
+        .unwrap_or(rest.len());
+    let word = rest[..end].trim_end_matches('.');
+    (!word.is_empty() && word.len() <= 200).then_some(word)
+}
+
+/// The program that a line of a shell, of `make` or of the package
+/// `elixir_make` says is not there. A compiler that does not find a file of
+/// the project is there itself, and is not named.
+fn missing_program(tail: &str) -> Option<&str> {
+    let is_shell = |word: &str| {
+        let name = word.rsplit('/').next().unwrap_or("");
+        matches!(name, "sh" | "bash" | "dash" | "ash" | "zsh")
+    };
+    let is_make = |word: &str| {
+        let name = word.split('[').next().unwrap_or("");
+        matches!(name, "make" | "gmake") && !word.contains(' ')
+    };
+    let is_program = |word: &str| {
+        !word.is_empty()
+            && word.len() <= 64
+            && !word.eq_ignore_ascii_case("makefile")
+            && word
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'_'))
+    };
+    tail.lines().find_map(|line| {
+        let line = line.trim();
+        let named = if let Some(rest) = line.strip_suffix(": command not found") {
+            match rest.rsplit_once(": ") {
+                Some((before, name)) => is_shell(before.split(':').next()?).then_some(name),
+                None => Some(rest),
+            }
+        } else if let Some(rest) = line.strip_suffix(": not found") {
+            let (before, name) = rest.rsplit_once(": ")?;
+            is_shell(before.split(':').next()?).then_some(name)
+        } else if let Some(rest) = line.strip_suffix(": No such file or directory") {
+            let (before, name) = rest.split_once(": ")?;
+            is_make(before).then_some(name)
+        } else {
+            let (before, _) = line.split_once("\" not found in the path")?;
+            before.rsplit_once('"').map(|(_, name)| name)
+        };
+        named.filter(|name| is_program(name))
+    })
+}
+
+/// What a publisher or an operator can change, where Mix's own words do not
+/// say it: a sentence or two before them.
+fn advice(step: Step, elixir: &ElixirSpec, tail: &str) -> Option<String> {
+    let lists = |name: ElixirToolName| -> Vec<&str> {
+        let of_name = elixir.tools.iter().filter(|tool| tool.name == name);
+        of_name.map(|tool| tool.version.as_str()).collect()
+    };
+    let package = word_after(tail, "could not compile dependency :");
+    let of_package = package.map_or_else(String::new, |name| format!(" of the package `{name}`"));
+
+    // Not the name alone, which Mix writes whenever the package is compiled;
+    // and `elixir_make`, which compiles from source instead, says that it is
+    // downloading as well.
+    if tail.contains("Error while downloading precompiled NIF")
+        || tail.contains(":rustler_precompiled, :force_build")
+    {
+        let which = package.map_or_else(|| "a package".to_owned(), |name| format!("`{name}`"));
+        return Some(format!(
+            "{which} uses `rustler_precompiled`, which downloads compiled code during the compile. Such packages are not supported: use a package without it"
+        ));
+    }
+    let tailwind = "github.com/tailwindlabs/tailwindcss/releases/download/v";
+    if let Some(version) = word_after(tail, tailwind) {
+        return Some(if lists(ElixirToolName::Tailwind).contains(&version) {
+            format!(
+                "`tailwind` {version} is on the server beside others, and the package `tailwind` of this project, which is older than 0.5, does not say which one it wants. Write the version in `config/config.exs` as `version: \"{version}\"`, or update the package to 0.5 or newer"
+            )
+        } else {
+            format!(
+                "the project wants `tailwind` {version}, which the server does not have, and a build downloads no program. The operator installs it and lists it in `[[elixir.tools]]`"
+            )
+        });
+    }
+    if let Some(version) = word_after(tail, "registry.npmjs.org/@esbuild/")
+        .and_then(|platform| word_after(tail, &format!("@esbuild/{platform}/")))
+        .or_else(|| word_after(tail, "registry.npmjs.org/esbuild/"))
+    {
+        return Some(format!(
+            "the project wants `esbuild` {version}, and the server has none; a build downloads no program. The operator installs it and lists it in `[[elixir.tools]]`"
+        ));
+    }
+    if let Some(program) = missing_program(tail) {
+        let compiles = ["cc", "gcc", "g++", "c++", "clang", "clang++", "make"].contains(&program);
+        return Some(if compiles {
+            format!(
+                "C code{of_package} could not be compiled: the server has no `{program}`. The operator installs a C compiler and `make`"
+            )
+        } else {
+            format!(
+                "the server has no program `{program}`, which the build{of_package} started. The operator installs it"
+            )
+        });
+    }
+    if tail.contains("there are multiple releases") {
+        return Some(
+            "the project has several releases. Name the one to build with `[runtime] release` in `openseat.toml`".to_owned(),
+        );
+    }
+    if tail.contains("Unknown release :") {
+        return Some(format!(
+            "the project has no release `{}`. Correct `[runtime] release` in `openseat.toml`",
+            elixir.release.as_deref().unwrap_or("")
+        ));
+    }
+    if tail.contains("Umbrella projects require releases") {
+        return Some(
+            "an umbrella project names its release itself: list one with its applications under `releases:` in the `mix.exs` at the root".to_owned(),
+        );
+    }
+    if let (Step::Assets, Some(task)) = (step, &elixir.assets)
+        && tail.contains(&format!("The task \"{task}\" could not be found"))
+    {
+        return Some(format!(
+            "the project has no Mix task `{task}`. Correct `[runtime] assets` in `openseat.toml`"
+        ));
+    }
+    if let (Step::Release, Some(app)) = (step, word_after(tail, "Could not find application :")) {
+        return Some(format!(
+            "the application `{app}` is not there. If it is a dependency, `mix.lock` does not have it: run `mix deps.get`, commit the new `mix.lock` and deploy again"
+        ));
+    }
+    None
+}
+
+/// The error of a command that failed.
+pub(crate) fn elixir_failure(
+    step: Step,
+    code: Option<i32>,
+    elixir: &ElixirSpec,
+    tail: &str,
+    proxy: &super::ProxyReport,
+) -> Error {
+    let (what, says) = match step {
+        Step::Fetch => {
+            let mut error = two_phase::denied(proxy)
+                .or_else(|| mix_program_error(tail))
+                .unwrap_or_else(|| super::classify_failure(0, code, tail, proxy));
+            if error.code == ErrorCode::RestorePackageBuildFailed {
+                error.message = format!("the fetch of the Elixir build failed. {}", error.message);
+            }
+            return error;
+        }
+        Step::Finish => {
+            return mix_program_error(tail).unwrap_or_else(|| {
+                Error::new(
+                    ErrorCode::RestorePackageBuildFailed,
+                    format!(
+                        "the end of the Elixir build failed. The end of the build log:\n{}",
+                        last_lines(tail)
+                    ),
+                )
+            });
+        }
+        Step::Deps => ("mix deps.compile", "Mix's message"),
+        Step::Compile => ("mix compile", "Mix's message"),
+        Step::Assets => (elixir.assets.as_deref().unwrap_or(""), "Its message"),
+        Step::Release => ("mix release", "Mix's message"),
+    };
+    let advice = advice(step, elixir, tail).unwrap_or_else(|| {
+        "A build has no network after the fetch, and downloads nothing".to_owned()
+    });
+    Error::new(
+        ErrorCode::RestorePackageBuildFailed,
+        format!(
+            "`{what}` of the Elixir build failed: {advice}. {says}:\n{}",
+            last_lines(tail)
+        ),
+    )
+}
+
+/// The major version of Erlang that a project asks for: of the version of
+/// Elixir (`1.18.2-otp-27`), or else of the line `erlang` of its
+/// `.tool-versions`. Returned with the text it is from.
+fn erlang_asked(asked: Option<&str>, project: &Path) -> Option<String> {
+    if let Some((_, otp)) = asked.and_then(|asked| asked.split_once("-otp-")) {
+        return Some(otp.to_owned());
+    }
+    let file = project.join(".tool-versions");
+    let meta = std::fs::symlink_metadata(&file).ok()?;
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return None;
+    }
+    let text = std::fs::read_to_string(file).ok()?;
+    text.lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        (words.next() == Some("erlang"))
+            .then(|| words.next().map(str::to_owned))
+            .flatten()
+    })
+}
+
+/// Builds an Elixir environment on a runner: the copy, the asset tools, the
+/// fetch with the build's proxy, and Mix with no network, whose release is
+/// the environment.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn build(
+    builder: &EnvBuilder,
+    spec: &EnvironmentSpec,
+    env_dir: &Path,
+    build_dir: &Path,
+    log_path: &Path,
+    sink: &LogSink,
+    runner: &impl super::BuildRunner,
+    lease: &super::Lease,
+) -> Result<()> {
+    // The Hub does not ask the helper for one yet.
+    if runner.sandboxed() {
+        return Err(not_built_yet());
+    }
+    let missing = |what: &str| {
+        Error::new(
+            ErrorCode::PlanScriptError,
+            format!("an Elixir environment was planned without its {what}"),
+        )
+    };
+    let elixir = spec.elixir.as_ref().ok_or_else(|| missing("Elixir part"))?;
+    let bundle = spec.bundle.as_deref().ok_or_else(|| missing("bundle"))?;
+    let settings = &builder.settings;
+
+    // The lockfile is read and checked again for what is built.
+    let lock = mix_lock::read(&super::read_lockfile(&spec.lockfile)?)?;
+    let hosts = lock.check(&settings.hex_repository, &settings.allowed_hosts)?;
+    let packages = lock.hex.len() + lock.git.len();
+
+    let dirs = Scratch::of(build_dir);
+    let phases = TwoPhase {
+        kind: &ELIXIR,
+        settings,
+        spec,
+        env_dir,
+        build_dir,
+        log_path,
+        sink,
+        lease,
+    };
+    let made = ["home", "tmp", "hex"].map(|name| dirs.dir(name));
+    phases
+        .prepare(&[&dirs.project, &made[0], &made[1], &made[2]])
+        .await?;
+    let toolchain = &elixir.toolchain;
+    phases.log(&format!(
+        "restore  elixir_mix: Elixir {}, Erlang {} (asked: {})",
+        toolchain.release,
+        toolchain.otp,
+        elixir.asked.as_deref().unwrap_or("newest")
+    ))?;
+    phases
+        .copy(bundle, MIX_LEFT_OUT, &dirs.project, &elixir.source_digest)
+        .await?;
+
+    let (tools, arch) = (elixir.tools.clone(), builder.platform.arch.clone());
+    let (project, asked) = (dirs.project.clone(), elixir.asked.clone());
+    let plan = fetch_plan(&settings.hex_repository, &lock)?;
+    let plan_file = dirs.fetch_plan();
+    let erlang = long(lease, move || {
+        std::fs::write(plan_file, plan)
+            .map_err(|e| super::io_error("cannot write what is fetched", &e))?;
+        place_tools(&tools, &arch, &project)?;
+        Ok::<_, Error>(erlang_asked(asked.as_deref(), &project))
+    })
+    .await??;
+    // Its Erlang part chooses nothing (EL-21).
+    let major = |version: &str| version.split('.').next().unwrap_or("").to_owned();
+    if let Some(asked) = erlang.filter(|asked| major(asked) != major(&toolchain.otp)) {
+        let shown: String = asked
+            .chars()
+            .take(40)
+            .flat_map(char::escape_debug)
+            .collect();
+        phases.log(&format!(
+            "restore  warning: `.tool-versions` names Erlang {shown}, and the project is built with {}",
+            toolchain.otp
+        ))?;
+    }
+
+    phases.check_proxy_ports()?;
+    // The proxy is for the fetch alone; with nothing to fetch there is none.
+    let proxy = if packages > 0 {
+        Some(phases.start_proxy(runner).await?)
+    } else {
+        None
+    };
+    let fetch = proxy
+        .as_ref()
+        .and_then(|proxy| fetch_job(spec, build_dir, proxy.port(), settings, log_path));
+    let compile =
+        compile_job(spec, build_dir, env_dir, settings, log_path).ok_or_else(not_built_yet)?;
+    let fetched = |started: Instant| {
+        let line = if packages == 0 {
+            format!("fetch    none: `{MIX_LOCKFILE}` names no package")
+        } else {
+            format!(
+                "fetch    {packages} package{} from {}, {} s",
+                if packages == 1 { "" } else { "s" },
+                hosts.join(", "),
+                started.elapsed().as_secs()
+            )
+        };
+        Box::pin(async move { Ok(line) }) as BoxFuture<'_, Result<String>>
+    };
+    let limits = &settings.elixir_limits;
+    let ended = phases
+        .run(runner, proxy, fetch, compile, limits.disk, fetched)
+        .await?;
+    match &ended.outcome {
+        BuildOutcome::Succeeded => {}
+        stopped @ (BuildOutcome::TimedOut
+        | BuildOutcome::OutOfMemory { .. }
+        | BuildOutcome::DiskLimit { .. }
+        | BuildOutcome::DiskLow { .. }) => {
+            return Err(ELIXIR.stopped(
+                stopped,
+                Limits {
+                    timeout: limits.timeout,
+                    memory: limits.memory,
+                    disk: limits.disk,
+                },
+            ));
+        }
+        BuildOutcome::Failed { step, code } => {
+            let step = Step::at(*step, elixir.assets.is_some()).unwrap_or(Step::Finish);
+            let tail = super::log_tail(log_path, TAIL);
+            let tail = last_command(&tail);
+            return Err(elixir_failure(step, *code, elixir, tail, &ended.report));
+        }
+    }
+
+    let compiled = phases.compiled(runner, &ended, None).await?;
+    phases.say(&format!("compile  done in {}", compiled.took))?;
+    let release = env_dir.to_path_buf();
+    let size = long(lease, move || super::measure_tree(&release)).await?;
+    phases.say(&format!("release  {} MiB, with Erlang", mib(size)))?;
+    phases.finish(&builder.platform)
+}
+
+/// What a sandboxed backend says of an Elixir environment until the Hub asks
+/// its helper for one.
 pub(crate) fn not_built_yet() -> Error {
     Error::new(
         ErrorCode::PlanToolUnavailable,
-        "this release does not build Elixir environments yet",
+        "this release does not build Elixir environments on a `systemd` backend yet",
     )
 }
 
@@ -220,12 +1016,10 @@ pub fn elixir_refused(kind: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::LogSink;
     use crate::env::elixir_toolchain::tests::fake_toolchain;
-    use crate::env::{BuildJob, BuildOutcome, BuildRunner, BuildSettings, Libc, Platform};
-    use openseat_types::config::{ElixirTool, ElixirToolName};
+    use crate::env::{BuildRunner, BuildSettings, Libc, Platform};
+    use openseat_types::config::ElixirTool;
     use openseat_types::paths::Layout;
-    use std::path::PathBuf;
 
     const SPACE: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a70";
     const SUM: &str = "2222222222222222222222222222222222222222222222222222222222222222";
@@ -585,12 +1379,16 @@ mod tests {
         assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{e}");
     }
 
-    /// Until the build exists (the next pieces of EL3), `prepare` says so,
-    /// starts nothing and leaves no environment.
+    /// Until the Hub asks the helper for the build (the next piece of EL3), `prepare` says
+    /// so for a sandboxed backend, starts nothing and leaves no environment.
     #[tokio::test]
-    async fn a_planned_elixir_environment_is_not_built_yet() {
+    async fn a_sandboxed_backend_does_not_build_elixir_yet() {
         struct NoBuild;
         impl BuildRunner for NoBuild {
+            fn sandboxed(&self) -> bool {
+                true
+            }
+
             async fn run(&self, _job: &BuildJob) -> Result<BuildOutcome> {
                 panic!("a build was started");
             }
@@ -607,6 +1405,463 @@ mod tests {
         assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{e}");
         assert!(e.message.contains("does not build Elixir"), "{e}");
         assert!(b.record(&key).is_none());
+    }
+
+    /// `openseat-mix` is a program apart. What the Hub writes for it is read
+    /// here as it reads it, unknown fields refused.
+    #[test]
+    fn what_the_hub_writes_is_what_openseat_mix_reads() {
+        let rev = "a".repeat(40);
+        let text = format!(
+            "%{{\n  \"http\": {{:hex, :http_ex, \"1.4.4\", \"{SUM}\", [:mix], [], \"hexpm\", \"{SUM}\"}},\n  \"icons\": {{:git, \"https://git.example/icons.git\", \"{rev}\", [sparse: \"optimized\"]}},\n  \"plain\": {{:git, \"https://git.example/plain.git\", \"{rev}\", []}},\n}}\n"
+        );
+        let written = fetch_plan("https://repo.hex.pm", &mix_lock::read(&text).unwrap()).unwrap();
+        let git = |app: &str, sparse: Option<&str>| openseat_mix::GitPackage {
+            app: app.into(),
+            url: format!("https://git.example/{app}.git"),
+            rev: rev.clone(),
+            sparse: sparse.map(str::to_owned),
+        };
+        assert_eq!(
+            serde_json::from_slice::<openseat_mix::FetchPlan>(&written).unwrap(),
+            openseat_mix::FetchPlan {
+                repository: "https://repo.hex.pm".into(),
+                hex: vec![openseat_mix::HexPackage {
+                    app: "http".into(),
+                    name: "http_ex".into(),
+                    version: "1.4.4".into(),
+                    sha256: SUM.into(),
+                }],
+                git: vec![git("icons", Some("optimized")), git("plain", None)],
+            }
+        );
+        let dirs = Scratch::of(Path::new("/builds/x"));
+        assert_eq!(
+            dirs.fetch_plan(),
+            Path::new("/builds/x").join(openseat_mix::FETCH_PLAN)
+        );
+    }
+
+    #[test]
+    fn a_code_of_openseat_mix_is_taken_from_the_fixed_list() {
+        let theirs = openseat_mix::Code::ALL.map(openseat_mix::Code::as_str);
+        assert_eq!(CODES.map(|code| code.as_str()), theirs);
+        let e = mix_program_error(
+            "openseat-mix: restore.disk_low: no\nopenseat-mix: restore.unsupported_source: `a` is a link\n",
+        )
+        .unwrap();
+        assert_eq!(e.code, ErrorCode::RestoreUnsupportedSource);
+        assert_eq!(e.message, "`a` is a link");
+        let long = format!("openseat-mix: restore.disk_low: {}", "\u{e9}".repeat(9000));
+        let e = mix_program_error(&long).unwrap();
+        assert!(e.message.len() <= MESSAGE_SHOWN + 3 && e.message.ends_with("..."));
+        // Another code of the Hub's, and no code.
+        for text in [
+            "openseat-mix: auth.forbidden: x",
+            "openseat-mix: restore.disk_low",
+            "x openseat-mix: restore.disk_low: x",
+        ] {
+            assert!(mix_program_error(text).is_none(), "{text}");
+        }
+    }
+
+    /// The jobs of both phases, planned from [`bundle`].
+    fn jobs(assets: bool, settings: BuildSettings, dir: &Path) -> (BuildJob, BuildJob) {
+        let root = bundle(dir);
+        let plan = if assets {
+            with("assets", "assets.deploy")
+        } else {
+            plan()
+        };
+        let b = builder(dir, settings);
+        let spec = b.plan(&plan, &root, space()).unwrap();
+        let (scratch, log) = (Path::new("/b"), Path::new("/log"));
+        (
+            fetch_job(&spec, scratch, 4000, &b.settings, log).unwrap(),
+            compile_job(&spec, scratch, Path::new("/env/k"), &b.settings, log).unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_commands_are_those_of_the_design() {
+        let shown = |job: &BuildJob| -> Vec<String> {
+            job.steps
+                .iter()
+                .map(|step| {
+                    let name = step.program.file_name().unwrap().to_string_lossy();
+                    format!("{name} {}", step.args.join(" "))
+                })
+                .collect()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let (fetch, compile) = jobs(true, settings(tmp.path()), tmp.path());
+        assert_eq!(
+            shown(&fetch),
+            ["openseat-mix fetch /b/fetch.json /b/project"]
+        );
+        assert_eq!(
+            shown(&compile),
+            [
+                "elixir -S mix deps.compile",
+                "elixir -S mix compile --no-deps-check",
+                "elixir -S mix do deps.loadpaths --no-deps-check + assets.deploy",
+                "elixir -S mix release --no-deps-check --path /env/k",
+                "openseat-mix finish /env/k",
+            ]
+        );
+        assert_eq!(fetch.elixir.unwrap().phase, BuildPhase::Fetch);
+        let start = compile.elixir.unwrap();
+        assert_eq!(start.phase, BuildPhase::Compile);
+        assert_eq!(start.assets.as_deref(), Some("assets.deploy"));
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, compile) = jobs(false, settings(tmp.path()), tmp.path());
+        assert_eq!(compile.steps.len(), 4);
+        // The place of a command, and the command.
+        let at = |place| Step::at(place, false).unwrap();
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(at),
+            [
+                Step::Fetch,
+                Step::Deps,
+                Step::Compile,
+                Step::Release,
+                Step::Finish
+            ]
+        );
+        assert_eq!(Step::at(3, true), Some(Step::Assets));
+        assert_eq!(Step::at(5, true), Some(Step::Finish));
+    }
+
+    #[test]
+    fn an_operators_variable_changes_no_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut settings = settings(tmp.path());
+        let wrong = [
+            "ERL_AFLAGS",
+            "ELIXIR_ERL_OPTIONS",
+            "MIX_EXS",
+            "MIX_ENV",
+            "HEX_MIRROR",
+            "REBAR_CONFIG",
+            "GIT_SSH_COMMAND",
+            "LD_PRELOAD",
+            "XDG_CONFIG_HOME",
+            "BASH_ENV",
+            "ENV",
+            "FTP_PROXY",
+            "https_proxy",
+            "NO_PROXY",
+            "PATH",
+            "HOME",
+        ];
+        for name in wrong.iter().chain(&["SSL_CERT_FILE"]) {
+            settings.extra_env.insert((*name).into(), "wrong".into());
+        }
+        let (fetch, compile) = jobs(false, settings, tmp.path());
+        for env in [&fetch.env, &compile.env] {
+            assert_eq!(env["SSL_CERT_FILE"], "wrong");
+            for name in wrong {
+                assert_ne!(env.get(name).map(String::as_str), Some("wrong"), "{name}");
+            }
+            assert_eq!(env["LANG"], "C.UTF-8");
+            assert_eq!(env["HOME"], "/b/home");
+        }
+        assert_eq!(fetch.env["https_proxy"], "http://127.0.0.1:4000");
+        assert_eq!(fetch.env["NO_PROXY"], "");
+        // Neither Elixir nor Erlang is found while the network is open (G-2).
+        assert_eq!(fetch.env["PATH"], "/usr/bin:/bin");
+        assert!(!fetch.env.contains_key("MIX_HOME"));
+        assert_eq!(compile.env["MIX_ENV"], "prod");
+        assert_eq!(compile.env["HEX_OFFLINE"], "1");
+        assert_eq!(compile.env["HEX_HOME"], "/b/hex");
+        assert!(
+            compile
+                .env
+                .keys()
+                .all(|n| !n.to_lowercase().contains("proxy"))
+        );
+    }
+
+    #[test]
+    fn a_tool_is_placed_where_its_package_looks() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut settings = settings(tmp.path());
+        put(tmp.path(), "tools/esbuild", "esbuild");
+        settings.elixir_tools.push(ElixirTool {
+            name: ElixirToolName::Esbuild,
+            version: "0.25.4".into(),
+            path: tmp.path().join("tools/esbuild"),
+        });
+        let tools = elixir_toolchain::placed(&settings.elixir_tools).unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        place_tools(&tools, "x86_64", &project).unwrap();
+        for (name, text) in [
+            ("esbuild-linux-x64", "esbuild"),
+            ("tailwind-linux-x64-4.3.3", "tailwind"),
+        ] {
+            let file = project.join("_build").join(name);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+        let of = |arch: &str| tool_files(&tools[1], arch, false);
+        assert_eq!(of("aarch64"), ["tailwind-linux-arm64-4.3.3"]);
+        assert!(of("riscv64").is_empty());
+        // One that is another file than when it was planned.
+        put(tmp.path(), "tools/tailwind", "another");
+        let e = place_tools(&tools, "aarch64", &project).unwrap_err();
+        assert!(e.message.contains("tailwind 4.3.3 changed"), "{e}");
+    }
+
+    #[test]
+    fn only_the_last_commands_words_count() {
+        let log = "$ elixir -S mix deps.compile\ncc: not found\n$ elixir -S mix compile --no-deps-check\n    $ mix deps.get\nwrong\n";
+        assert_eq!(last_command(log), "    $ mix deps.get\nwrong\n");
+        assert_eq!(last_command("a\n$ openseat-mix finish x\nb"), "b");
+        assert_eq!(last_command("a\nb"), "a\nb");
+    }
+
+    /// The words are those that Mix and the packages wrote.
+    #[test]
+    fn a_failure_says_what_to_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        let b = builder(tmp.path(), settings(tmp.path()));
+        let spec = b.plan(&with("release", "web"), &root, space()).unwrap();
+        let elixir = spec.elixir.unwrap();
+        let none = crate::env::ProxyReport::default();
+        let says = |step, tail: &str| elixir_failure(step, Some(1), &elixir, tail, &none).message;
+        for (step, tail, expected) in [
+            (
+                Step::Assets,
+                "** (RuntimeError) Couldn't fetch https://github.com/tailwindlabs/tailwindcss/releases/download/v4.1.12/tailwindcss-linux-x64: {:failed_connect, []}",
+                "the project wants `tailwind` 4.1.12, which the server does not have",
+            ),
+            (
+                Step::Assets,
+                "Couldn't fetch https://github.com/tailwindlabs/tailwindcss/releases/download/v4.3.3/tailwindcss-linux-x64: x",
+                "update the package to 0.5 or newer",
+            ),
+            (
+                Step::Assets,
+                "** (RuntimeError) couldn't fetch https://registry.npmjs.org/@esbuild/linux-x64/0.25.4: {:failed_connect, []}",
+                "the project wants `esbuild` 0.25.4, and the server has none",
+            ),
+            (
+                Step::Deps,
+                "Downloading precompiled NIF to /x\nmake: cc: No such file or directory\ncould not compile dependency :bcrypt_elixir, \"mix compile\" failed.",
+                "C code of the package `bcrypt_elixir` could not be compiled: the server has no `cc`",
+            ),
+            (
+                Step::Deps,
+                "make: pkg-config: No such file or directory",
+                "the server has no program `pkg-config`",
+            ),
+            (
+                Step::Deps,
+                "sh: 1: gcc: not found",
+                "the server has no `gcc`",
+            ),
+            (
+                Step::Release,
+                "** (Mix) \"mix release\" was invoked without a name but there are multiple releases. Please call",
+                "`[runtime] release`",
+            ),
+            (
+                Step::Release,
+                "** (Mix) Unknown release :web. The available releases are: [:one, :two]",
+                "the project has no release `web`",
+            ),
+            (
+                Step::Release,
+                "** (Mix) Umbrella projects require releases to be explicitly defined with",
+                "`releases:` in the `mix.exs` at the root",
+            ),
+            (
+                Step::Release,
+                "** (Mix) Could not find application :absent",
+                "the application `absent` is not there",
+            ),
+            (
+                Step::Deps,
+                "** (RuntimeError) Error while downloading precompiled NIF: x\ncould not compile dependency :explorer, \"mix compile\" failed.",
+                "`explorer` uses `rustler_precompiled`",
+            ),
+            (
+                Step::Deps,
+                "Generated rustler_precompiled app\ncould not compile dependency :other, \"mix compile\" failed.",
+                "A build has no network",
+            ),
+            (
+                Step::Compile,
+                "lib/a.ex: include/a.h: No such file or directory",
+                "`mix compile` of the Elixir build failed: A build has no network",
+            ),
+        ] {
+            let message = says(step, tail);
+            assert!(message.contains(expected), "no `{expected}` in\n{message}");
+            assert!(message.contains(tail), "Mix's words are kept: {message}");
+        }
+        // The program's own error is taken in its two steps, and in no step
+        // where the project's code writes to the log.
+        let forged = "openseat-mix: restore.disk_low: x";
+        for (step, code) in [
+            (Step::Fetch, ErrorCode::RestoreDiskLow),
+            (Step::Compile, ErrorCode::RestorePackageBuildFailed),
+            (Step::Finish, ErrorCode::RestoreDiskLow),
+        ] {
+            let e = elixir_failure(step, Some(1), &elixir, forged, &none);
+            assert_eq!(e.code, code, "{step:?}");
+        }
+        // A refused host is named from what the proxy saw.
+        let refused = crate::env::ProxyReport {
+            denied: vec!["files.example".into()],
+            ..Default::default()
+        };
+        let e = elixir_failure(Step::Fetch, Some(1), &elixir, forged, &refused);
+        assert_eq!(e.code, ErrorCode::RestoreRepositoryDenied);
+        assert!(e.message.contains("`files.example`"), "{e}");
+    }
+
+    /// A cancel, the deployment's time limit and a panic all drop the build.
+    /// Its scratch directory, which may hold 10 GiB, goes with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_build_that_is_cut_off_leaves_no_scratch_directory() {
+        use super::two_phase::tests::{Cut, leaves_no_scratch};
+        for at in [
+            Cut::Copy,
+            Cut::Fetch,
+            Cut::Between,
+            Cut::Compile,
+            Cut::Panic,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = bundle(tmp.path());
+            if at == Cut::Copy {
+                for n in 0..5000 {
+                    put(&root, &format!("lib/{n}/a.ex"), "x");
+                }
+            }
+            let b = builder(tmp.path(), settings(tmp.path()));
+            let spec = b.plan(&plan(), &root, space()).unwrap();
+            leaves_no_scratch(b, spec, at).await;
+        }
+    }
+
+    #[test]
+    fn a_file_in_the_place_of_a_directory_that_is_left_out_is_refused() {
+        for name in ["_build", "deps"] {
+            for link in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let root = bundle(tmp.path());
+                if link {
+                    std::os::unix::fs::symlink("lib", root.join(name)).unwrap();
+                } else {
+                    put(&root, name, "x");
+                }
+                let b = builder(tmp.path(), settings(tmp.path()));
+                let e = b.plan(&plan(), &root, space()).unwrap_err();
+                assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile, "{e}");
+                assert!(e.message.contains(&format!("`{name}`")), "{e}");
+                assert!(!e.message.contains("elixir.tools"), "{e}");
+            }
+        }
+    }
+
+    /// The packages `tailwind` before 0.5 and `esbuild` before 0.6 look for
+    /// their program under other names.
+    #[test]
+    fn an_older_package_finds_its_tool_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = |name, version: &str| {
+            let file = format!("tools/{name}-{version}");
+            put(tmp.path(), &file, &format!("{name} {version}"));
+            ElixirTool {
+                name,
+                version: version.into(),
+                path: tmp.path().join(file),
+            }
+        };
+        let (three, four) = (
+            tool(ElixirToolName::Tailwind, "3.4.17"),
+            tool(ElixirToolName::Tailwind, "4.3.3"),
+        );
+        let esbuild = tool(ElixirToolName::Esbuild, "0.25.4");
+        // The tools and `config/config.exs`, and what the old name holds.
+        let both = [three.clone(), four.clone()];
+        for (n, (listed, config, found)) in [
+            (&both[1..], None, Some("tailwind 4.3.3")),
+            (
+                &both[1..],
+                Some("version: \"9.9.9\""),
+                Some("tailwind 4.3.3"),
+            ),
+            (
+                &both[..],
+                Some("version: \"3.4.17\""),
+                Some("tailwind 3.4.17"),
+            ),
+            (&both[..], Some("\"3.4.17\" \"4.3.3\""), None),
+            (&both[..], Some("# 4.3.3 without quotes"), None),
+            (&both[..], None, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut listed = listed.to_vec();
+            listed.push(esbuild.clone());
+            let project = tmp.path().join(format!("project-{n}"));
+            put(&project, "mix.exs", "");
+            if let Some(config) = config {
+                put(&project, "config/config.exs", config);
+            }
+            let tools = elixir_toolchain::placed(&listed).unwrap();
+            place_tools(&tools, "x86_64", &project).unwrap();
+            let read = |name: &str| std::fs::read_to_string(project.join("_build").join(name)).ok();
+            assert_eq!(read("tailwind-linux-x64").as_deref(), found, "case {n}");
+            assert!(read("tailwind-linux-x64-4.3.3").is_some());
+            for name in ["esbuild-linux-x64", "esbuild-linux-64", "esbuild"] {
+                assert_eq!(read(name).as_deref(), Some("esbuild 0.25.4"), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_program_that_is_not_there_is_named() {
+        for (line, program) in [
+            ("make: cc: No such file or directory", Some("cc")),
+            ("make[1]: g++: No such file or directory", Some("g++")),
+            (
+                "make: pkg-config: No such file or directory",
+                Some("pkg-config"),
+            ),
+            ("sh: 1: gcc: not found", Some("gcc")),
+            (
+                "/bin/sh: 1: x86_64-linux-gnu-gcc: not found",
+                Some("x86_64-linux-gnu-gcc"),
+            ),
+            ("sh: line 1: cc: command not found", Some("cc")),
+            ("cc: command not found", Some("cc")),
+            (
+                "** (Mix) \"make\" not found in the path. If you have set",
+                Some("make"),
+            ),
+            ("gcc: error: c_src/x.c: No such file or directory", None),
+            (
+                "c_src/x.c:1:10: fatal error: erl_nif.h: No such file or directory",
+                None,
+            ),
+            ("make: *** No rule to make target `cc'.  Stop.", None),
+            ("make: Makefile: No such file or directory", None),
+            ("make: *** c_src: No such file or directory.  Stop.", None),
+            ("cat: cc: No such file or directory", None),
+            ("module cc: not found", None),
+            ("the function cc: not found", None),
+        ] {
+            assert_eq!(missing_program(line), program, "{line}");
+        }
     }
 
     #[test]

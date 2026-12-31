@@ -521,6 +521,7 @@ pub fn build_settings(config: &HubConfig) -> BuildSettings {
                 disk: elixir.disk.as_bytes(),
             }
         },
+        mix_program: openseat_exec::env::MIX_PROGRAM.into(),
         backend: backend.to_owned(),
         extra_env: build_env_from(&config.default_backend().kind, |name| {
             std::env::var(name).ok()

@@ -1,0 +1,7 @@
+{application, tiny_erl, [
+    {description, "An Erlang package for the tests"},
+    {vsn, "1.0.0"},
+    {registered, []},
+    {applications, [kernel, stdlib]},
+    {modules, []}
+]}.
