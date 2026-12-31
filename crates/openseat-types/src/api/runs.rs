@@ -144,6 +144,11 @@ pub enum RunTrigger {
     /// The render of a variant that a version's activation queues (stage
     /// 3d, C18). Never tried again (C34).
     Refresh,
+    /// The command a deployment runs once before the first instance of its
+    /// version starts (EL5), such as the migration of an Elixir project's
+    /// database. The only trigger of a service's run. Never tried again,
+    /// and nobody can ask for one.
+    Migrate,
     /// A value this program does not know, from a newer Hub: a client
     /// reads it instead of failing. The Hub never stores or sends it, and
     /// [`RunTrigger::parse`] never returns it.
@@ -153,7 +158,7 @@ pub enum RunTrigger {
 
 impl RunTrigger {
     /// Every trigger the Hub writes.
-    pub const ALL: [RunTrigger; 7] = [
+    pub const ALL: [RunTrigger; 8] = [
         RunTrigger::Api,
         RunTrigger::Deploy,
         RunTrigger::Rollback,
@@ -161,6 +166,7 @@ impl RunTrigger {
         RunTrigger::SelfAccess,
         RunTrigger::Schedule,
         RunTrigger::Refresh,
+        RunTrigger::Migrate,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -172,6 +178,7 @@ impl RunTrigger {
             RunTrigger::SelfAccess => "self",
             RunTrigger::Schedule => "schedule",
             RunTrigger::Refresh => "refresh",
+            RunTrigger::Migrate => "migrate",
             RunTrigger::Unknown => "unknown",
         }
     }
@@ -180,6 +187,22 @@ impl RunTrigger {
         Self::ALL
             .into_iter()
             .find(|trigger| trigger.as_str() == text)
+    }
+
+    /// Whether the run is a step of a deployment or of a rollback: that one
+    /// waits for its end, no limit of the space holds it back, it is not
+    /// tried again and nobody is told of its failure apart from the
+    /// deployment's.
+    pub const fn is_a_step(self) -> bool {
+        match self {
+            RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Migrate => true,
+            RunTrigger::Api
+            | RunTrigger::Retry
+            | RunTrigger::SelfAccess
+            | RunTrigger::Schedule
+            | RunTrigger::Refresh
+            | RunTrigger::Unknown => false,
+        }
     }
 }
 

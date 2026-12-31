@@ -79,7 +79,10 @@ A run that did not succeed has a `reason`, one of the `run.*` codes of
 
 A run has a trigger: `api` (someone asked, with the CLI or the API),
 `deploy` (the render of a deployment), `rollback` (the render of a rollback
-to a version without kept output) or `retry`.
+to a version without kept output) or `retry`. A space that serves a program
+has runs of one trigger only, `migrate`: the command a deployment runs once
+before the first instance of its version starts. Nobody can ask for one, and
+it is never tried again.
 
 A run uses the version that was active when it was asked for. A deployment
 that finishes while a run waits does not change what that run runs.

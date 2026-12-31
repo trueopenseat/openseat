@@ -399,7 +399,7 @@ backend; on another one a deployment ends with `plan.tool_unavailable`.
 | `elixir` | unset | The Elixir version. Without it, the version for `elixir` in `.tool-versions`, else the newest one listed. |
 | `release` | unset | The release to build, for a project that defines more than one: a lower-case letter, then up to 63 lower-case letters, digits or `_`. |
 | `assets` | `"assets.deploy"` | The Mix task that builds the assets, used when the project names it. `""` builds none. |
-| `migrate` | unset | A function that changes the database, such as `"Hello.Release.migrate"`. Not supported yet: a project that sets it is refused. |
+| `migrate` | unset | A function that changes the database, such as `"Hello.Release.migrate"`. Each deployment runs it once, before the first instance of the new version starts. See below. |
 | `health` | unset | A path that answers 200 when the application is well. |
 
 **Assets.** The Hub looks for the task in the `mix.exs` at the top and in
@@ -482,7 +482,44 @@ instance gets:
 A value for one of the last three in `[launch] env` or in a secret has no
 effect. A release may write its settings to `RELEASE_TMP` before it starts,
 secrets included. On the `systemd` backend the directory is in the `/tmp` of
-the instance's own unit, on `process` in the instance's runtime directory.
+the instance's own unit, on `process` in the instance's runtime directory. A
+run, such as the migration, has a directory of its own.
+
+**The migration.** With `migrate`, each deployment runs
+`{env}/bin/openseat-release eval` with that function once, after the build and
+before the first instance of the new version starts. The function is written as
+`Module.function`, in at most 200 characters. It has the variables, the
+secrets, the volumes and the memory of an instance, but no `OPENSEAT_SOCKET`.
+Its output is in the deployment's log.
+
+The version before answers its visitors meanwhile, so it must be able to work
+with the changed database. If the function fails, or takes longer than the
+operator allows, the deployment fails and the version before stays active:
+see [`deploy.migration_failed`](./troubleshooting.md#deploymigration_failed).
+A part of the changes may then be in the database, and the next deployment
+runs the function again. The migrations of Ecto go on where they stopped.
+
+The Hub makes no copy of the database before the migration. Make your own copy
+before a change that removes or rewrites data. Change the database in two
+deployments: the first one adds what the new version needs, and a later one
+removes what no version uses any more. Then the version before works during
+the migration, and after a rollback.
+
+Two migrations of one space never run at the same time. A migration that has
+to wait, for an earlier one or for a free place for a run, says so in the
+deployment's log. If it waits too long, the deployment fails and nothing was
+run. If the deployment is cancelled, or its Hub stops, the migration is
+stopped too.
+
+When the Hub stops during the deployment of a commit that the space
+[follows](./deploy-from-git.md), it deploys that commit again without a request, and
+the migration runs again. Ecto keeps a list of the migrations that ran, so it
+runs only the others. A function of your own must be able to run twice. After
+a migration that failed, took too long or was lost, the commit is not tried
+again.
+
+A rollback, a restart, a rebuild and a change of settings or secrets do not
+run it. A rollback does not undo what it changed.
 
 **`SECRET_KEY_BASE`.** Phoenix signs its sessions with it. The Hub makes the
 value when the space first needs it and keeps it sealed, as it keeps secrets.

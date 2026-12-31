@@ -625,6 +625,8 @@ pub enum Phase {
     Convert,
     Plan,
     Restore,
+    /// The command that runs once before the first instance (EL5).
+    Migrate,
     Start,
     Activate,
 }
@@ -636,6 +638,7 @@ impl Phase {
             Phase::Convert => "convert",
             Phase::Plan => "plan",
             Phase::Restore => "restore",
+            Phase::Migrate => "migrate",
             Phase::Start => "start",
             Phase::Activate => "activate",
         }

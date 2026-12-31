@@ -714,6 +714,12 @@ pub struct Plan {
     /// interface.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build: Vec<PlanStep>,
+    /// A command a deployment runs once, before the first instance of its
+    /// version starts and while the version before still serves (EL5). Only
+    /// a plan of the built-in type `elixir` has one. It is not in the spec
+    /// hash: a change of it replaces no instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_start: Option<Vec<String>>,
 }
 
 impl Plan {
@@ -797,6 +803,24 @@ impl Plan {
             )));
         }
         validate_steps(&self.build)?;
+        if let Some(command) = &self.before_start {
+            if !matches!(self.environment, EnvironmentPlan::ElixirMix { .. }) {
+                return Err(bad(
+                    "before_start belongs to the environment elixir_mix() alone".to_owned(),
+                ));
+            }
+            if command.first().is_none_or(String::is_empty) {
+                return Err(bad("the command of before_start is empty".to_owned()));
+            }
+            // It listens on nothing, so `{socket}` has no value in it.
+            let probe = Placeholders {
+                socket: None,
+                ..Placeholders::probe()
+            };
+            for text in command {
+                probe.substitute(text)?;
+            }
+        }
         // Every placeholder must be known, whatever its value will be.
         let probe = Placeholders::probe();
         for text in self.texts() {
@@ -1357,6 +1381,44 @@ mod tests {
     }
 
     #[test]
+    fn before_start_is_stored_only_when_set_and_only_elixir_has_it() {
+        let mut plan = fastapi_plan();
+        assert!(
+            !serde_json::to_string(&plan)
+                .unwrap()
+                .contains("before_start")
+        );
+        plan.before_start = Some(vec!["{env}/bin/x".into(), "eval".into()]);
+        let error = plan.validate().unwrap_err();
+        assert!(error.message.contains("elixir_mix()"), "{}", error.message);
+
+        plan.environment = EnvironmentPlan::ElixirMix {
+            lockfile: MIX_LOCKFILE.into(),
+            elixir: None,
+            tool_versions: None,
+            release: None,
+            assets: None,
+        };
+        plan.validate().unwrap();
+        let text = serde_json::to_string(&plan).unwrap();
+        assert!(
+            text.contains(r#""before_start":["{env}/bin/x","eval"]"#),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<Plan>(&text).unwrap(), plan);
+
+        // It listens on nothing, so it has no socket.
+        for bad in [
+            vec![],
+            vec![String::new()],
+            vec!["a".into(), "{socket}".into()],
+        ] {
+            plan.before_start = Some(bad.clone());
+            assert!(plan.validate().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn a_mix_name_cannot_read_as_an_option_or_as_two_words() {
         for what in ["release", "assets"] {
             for bad in [
@@ -1558,6 +1620,7 @@ mod tests {
             health: None,
             warmup: None,
             build: Vec::new(),
+            before_start: None,
             plan_version: PLAN_VERSION,
             slot_unit: SlotUnit::Request,
             environment: EnvironmentPlan::PythonUv {

@@ -1028,6 +1028,22 @@ needs a rebuild, as others do. While the switch is off that rebuild is refused,
 so the space may stay down until the switch is on again or its source is
 deployed. `openseat-hub check` names these spaces.
 
+### Deployments that change a database (Elixir)
+
+A deployment of an `elixir` space with `[runtime] migrate` has a state that
+releases before this one do not know: `migrating`.
+
+*   **The CLI.** An older `openseat` cannot read such a deployment. While the
+    migration runs, `openseat deploy` and the commands that show deployments
+    end with an error about the answer. The deployment goes on. Upgrade the
+    CLI together with the Hub.
+*   **A cluster.** During a rolling upgrade a member of the older release
+    cannot read a deployment that is `migrating`, nor the run of a migration.
+    Until the migration is over it starts no run of any space, and it cannot
+    list the runs of the migrated space at all. It does not know the content type `elixir` either, so
+    it cannot deploy such a space. Do not deploy a space that migrates until
+    every member runs the new release.
+
 ## A rolling upgrade across one release (stage 5, piece 5.2e2)
 
 A cluster is upgraded one node at a time, and across one release only:

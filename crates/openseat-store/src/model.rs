@@ -1568,6 +1568,7 @@ text_enum! {
         Converting => "converting",
         Planning => "planning",
         Restoring => "restoring",
+        Migrating => "migrating",
         Starting => "starting",
         Activating => "activating",
         Succeeded => "succeeded",
@@ -2676,7 +2677,8 @@ impl TakeGate {
 pub enum Taken {
     /// The run is `running` and names the taker. The stored row.
     Yes(Run),
-    /// The space's limits allow no further run now. Nothing is written.
+    /// The space's limits allow no further run now, or a migration may not
+    /// run now (see `RunRepo::take_run`). Nothing is written.
     NoRoom,
     /// The run does not wait any more as the taker read it: it was
     /// taken, cancelled or changed. Nothing is written.

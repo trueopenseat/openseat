@@ -549,6 +549,31 @@ impl RunRepo for SqliteStore {
         if !gate.admits(&going, &run.variant) {
             return Ok(Taken::NoRoom);
         }
+        // A migration belongs to a deployment that is `migrating`, and no
+        // other of the space may be under way (EL5).
+        if run.trigger == RunTrigger::Migrate {
+            let may: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM deployments
+                                WHERE run_id = ?1 AND state = 'migrating')
+                    AND NOT EXISTS (SELECT 1 FROM runs
+                                    WHERE space_id = ?2 AND trigger = 'migrate' AND id <> ?1
+                                      AND (state = 'running' OR (state = 'queued' AND id < ?1)))
+                    AND NOT EXISTS (SELECT 1 FROM stray_units s
+                                    WHERE s.space_id = ?2 AND s.until > ?3
+                                      AND NOT EXISTS (SELECT 1 FROM runs r
+                                                      WHERE r.id = s.run_id
+                                                        AND r.trigger <> 'migrate'))",
+            )
+            .bind(run.id.to_string())
+            .bind(&space)
+            .bind(run.updated_at)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_error)?;
+            if !may {
+                return Ok(Taken::NoRoom);
+            }
+        }
         let changed = execute(
             sqlx::query(
                 "UPDATE runs SET updated_at = ?, revision = revision + 1, state = 'running',

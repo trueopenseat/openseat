@@ -121,6 +121,8 @@ codes! {
     DeployBundleRejected => "deploy.bundle_rejected", Some(400), Bundle;
     DeployInterrupted => "deploy.interrupted", None, Hub;
     DeployCancelled => "deploy.cancelled", None, Caller;
+    DeployMigrationFailed => "deploy.migration_failed", None, Bundle;
+    DeployMigrationTimeout => "deploy.migration_timeout", None, Bundle;
     PlanUnknownType => "plan.unknown_type", None, Bundle;
     PlanInvalidProjectFile => "plan.invalid_project_file", None, Bundle;
     PlanLockfileMissing => "plan.lockfile_missing", None, Bundle;
@@ -471,7 +473,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 236);
+        assert_eq!(seen.len(), 238);
     }
 
     #[test]

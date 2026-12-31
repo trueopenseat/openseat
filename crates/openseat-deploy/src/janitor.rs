@@ -76,7 +76,7 @@ use openseat_store::model::{
     Beat, EndedWhy, GoneReport, LeaseHeld, Leased, Member, MemberState, Millis, NodeId, Run,
 };
 use openseat_store::repo::Store;
-use openseat_types::api::runs::{RunState, RunTrigger};
+use openseat_types::api::runs::RunState;
 use openseat_types::id::{DeploymentId, InstanceId, RunId, SpaceId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
@@ -928,7 +928,7 @@ impl<S: Store + 'static> Janitor<S> {
             };
             let lose = run.state == RunState::Running && over.contains(&member);
             let strand = run.state == RunState::Queued
-                && matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
+                && run.trigger.is_a_step()
                 && cleaned.contains(&member);
             if !lose && !strand {
                 continue;

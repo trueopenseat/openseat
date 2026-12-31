@@ -13,7 +13,7 @@ content_type(
         "assets": setting(type = "string", default = "assets.deploy", allow_empty = True,
                           doc = "the Mix task that builds the assets, used when mix.exs names it; empty for none"),
         "migrate": setting(type = "string", default = None,
-                           doc = "the function that changes the database, such as Hello.Release.migrate; not supported yet"),
+                           doc = "the function that changes the database, such as Hello.Release.migrate; each deployment runs it once, before the new version starts"),
         "health": setting(type = "string", default = None,
                           doc = "a path the instance answers 200 to, checked while it runs"),
     },
@@ -63,7 +63,7 @@ def _check_health(path):
 def _is_function(text):
     # `Module.function`: names of modules, then the name of a function.
     parts = text.split(".")
-    if len(text) > 255 or len(parts) < 2:
+    if len(text) > 200 or len(parts) < 2:
         return False
     for part in parts[:-1]:
         if not _begins(part, _UPPER) or not _only(part, _WORD):
@@ -75,9 +75,8 @@ def _is_function(text):
 
 def _check_migrate(text):
     if not _is_function(text):
-        _invalid("`[runtime] migrate` is `%s`, which is not a function written as `Module.function`, such as `Hello.Release.migrate`" % (
+        _invalid("`[runtime] migrate` is `%s`, which is not a function written as `Module.function` in at most 200 characters, such as `Hello.Release.migrate`" % (
             text if len(text) <= 80 else "a long text"))
-    _invalid("`[runtime] migrate` is not supported yet by this server; remove it, and change the database another way before you deploy")
 
 def _tool_versions(bundle):
     # The version `.tool-versions` gives for `elixir`: a `#` begins a
@@ -195,4 +194,5 @@ def plan(ctx):
         # A LiveView page keeps its state in its instance, and instances do
         # not share messages, so there is one unless the project says more.
         defaults = capacity(slots_per_instance = 100, max_instances = 1),
+        before_start = ["{env}/bin/openseat-release", "eval", migrate] if migrate else None,
     )

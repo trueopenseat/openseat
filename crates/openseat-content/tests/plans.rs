@@ -1943,9 +1943,10 @@ fn a_value_no_elixir_project_can_have_is_a_fault_of_the_project_file() {
     );
 }
 
-/// The name of the function is checked already; what runs it is not built.
+/// The function is one word of the command that a deployment runs once
+/// (EL5), and is checked, because `eval` runs any Elixir it is given.
 #[test]
-fn a_migration_is_checked_and_not_supported_yet() {
+fn a_migration_is_the_name_of_a_function_and_nothing_else() {
     let bundle = bundle("elixir-phoenix");
     let refused = |value: &str| {
         let e = elixir(&bundle, &[("migrate", value)]).err().expect(value);
@@ -1953,15 +1954,31 @@ fn a_migration_is_checked_and_not_supported_yet() {
         assert!(e.message.contains("`[runtime] migrate`"), "{}", e.message);
         e.message
     };
-    let long = format!("{}.migrate", ["Abcdefghij"; 26].join("."));
+    let given = |settings: &[(&str, &str)]| {
+        plan(&all_types(), "elixir", &bundle, settings)
+            .unwrap()
+            .before_start
+    };
+    assert_eq!(given(&[]), None);
+    // 200 characters, and one more.
+    let longest = format!("A.{}", "a".repeat(198));
+    let long = format!("{longest}a");
     for good in [
         "Hello.Release.migrate",
         "Release.migrate",
         "A1.B_c._run2",
         "A.up!",
         "A.ok?",
+        &longest,
     ] {
-        assert!(refused(good).contains("not supported yet"), "{good}");
+        assert_eq!(
+            given(&[("migrate", good)]),
+            Some(
+                ["{env}/bin/openseat-release", "eval", good]
+                    .map(str::to_owned)
+                    .to_vec()
+            )
+        );
     }
     for bad in [
         "migrate",

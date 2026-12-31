@@ -590,8 +590,9 @@ impl<S: Store + 'static> Deployer<S> {
         if source.tried_commit.as_deref() != Some(commit) {
             return Ok(());
         }
-        let give_up =
-            matches!(error.fault, Fault::Bundle | Fault::Caller) || source.tries >= MAX_TRIES;
+        let give_up = matches!(error.fault, Fault::Bundle | Fault::Caller)
+            || crate::migration::was_lost(error)
+            || source.tries >= MAX_TRIES;
         if by_follow {
             self.event(
                 "source.follow_failed",

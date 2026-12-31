@@ -29,7 +29,7 @@
       },
       {
         "default": null,
-        "doc": "the function that changes the database, such as Hello.Release.migrate; not supported yet",
+        "doc": "the function that changes the database, such as Hello.Release.migrate; each deployment runs it once, before the new version starts",
         "name": "migrate",
         "type": "string"
       },

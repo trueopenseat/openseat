@@ -3289,7 +3289,8 @@ pub async fn a_move_that_cannot_be_is_refused(store: &HubStore) {
 /// whatever state, and moves once that is over, however it ended.
 pub async fn a_deployment_under_way_stops_a_move(store: &HubStore) {
     use crate::model::DeploymentState::{
-        Activating, Cancelled, Converting, Failed, Planning, Queued, Restoring, Starting, Succeeded,
+        Activating, Cancelled, Converting, Failed, Migrating, Planning, Queued, Restoring,
+        Starting, Succeeded,
     };
     let (ada, bob) = (user("ada"), user("bob"));
     for u in [&ada, &bob] {
@@ -3300,7 +3301,7 @@ pub async fn a_deployment_under_way_stops_a_move(store: &HubStore) {
     let id = sales.space.id;
     let files = store.list_bundles(id).await.unwrap().remove(0);
     let going = [
-        Queued, Converting, Planning, Restoring, Starting, Activating,
+        Queued, Converting, Planning, Restoring, Migrating, Starting, Activating,
     ];
     let moves = [
         (MoveTo::Galaxy(analytics.id), Succeeded),

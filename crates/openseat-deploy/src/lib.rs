@@ -41,6 +41,7 @@ pub mod foreign;
 pub mod generated;
 pub mod images;
 pub mod janitor;
+mod migration;
 pub mod moving;
 pub mod notifier;
 pub mod outbox;
