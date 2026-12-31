@@ -23,6 +23,8 @@ const PRUNABLE: &str = "SELECT id FROM runs
     WHERE space_id = $1 AND state NOT IN ('queued', 'running')
        AND id NOT IN (SELECT id FROM runs WHERE space_id = $1 ORDER BY id DESC LIMIT $2)
        AND id NOT IN (SELECT run_id FROM outputs WHERE space_id = $1)
+       AND NOT (trigger = 'migrate' AND state = 'succeeded' AND version_id IN
+           (SELECT id FROM versions WHERE space_id = $1 AND definition_version = ''))
     ORDER BY id";
 /// The output deleted (kind P).
 pub(crate) const LOCK_OUTPUT_TO_DELETE: &str = "SELECT 1 FROM outputs WHERE id = $1 FOR UPDATE";

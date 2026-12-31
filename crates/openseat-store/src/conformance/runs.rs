@@ -1363,6 +1363,33 @@ pub async fn a_version_has_migrated_when_a_row_says_so<S: Store>(store: &S) {
         assert!(!store.migration_succeeded(VersionId::new()).await.unwrap());
     }
 
+    // The run is pruned only once the version does not need it to show that:
+    // a version stored before its migration ran has nothing else.
+    let mut early = version(&w.files);
+    early.definition_version = String::new();
+    let early = store.insert_version(&early).await.unwrap();
+    let mut of_early = Run {
+        id: RunId::new(),
+        version_id: early.id,
+        version_number: early.number,
+        state: RunState::Succeeded,
+        finished_at: Some(T0 + 1),
+        ..migration.clone()
+    };
+    store.insert_run(&of_early).await.unwrap();
+    of_early.id = RunId::new();
+    of_early.state = RunState::Failed;
+    store.insert_run(&of_early).await.unwrap();
+    store.prune_runs(w.report.id, 0, T0 + 9).await.unwrap();
+    let left = store.list_runs(w.report.id, None, 50).await.unwrap();
+    let ended: Vec<_> = left.iter().filter(|r| r.finished_at.is_some()).collect();
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert_eq!(ended[0].state, RunState::Succeeded);
+    assert!(store.migration_succeeded(early.id).await.unwrap());
+    store.delete_version(early.id, T0 + 10).await.unwrap();
+    let pruned = store.prune_runs(w.report.id, 0, T0 + 11).await.unwrap();
+    assert_eq!(pruned, [ended[0].id], "its version is gone");
+
     // The deployment of another version.
     let two = store.insert_version(&version(&w.files)).await.unwrap();
     let other = two.id;

@@ -241,7 +241,7 @@ pub(crate) async fn step<T>(
 fn readiness_hint(environment: Option<&EnvironmentPlan>) -> String {
     match environment {
         Some(EnvironmentPlan::ElixirMix { .. }) => format!(
-            ". An Elixir application must listen on the socket that `OPENSEAT_SOCKET` names. \
+            " An Elixir application must listen on the socket that `OPENSEAT_SOCKET` names. \
              If the project does not have them yet, add these lines at the end of \
              `config/runtime.exs` (or of `config/releases.exs`, if it has only that), with its \
              own names; without Phoenix, give Bandit or Plug.Cowboy the same `ip` and `port`:\n\n{ELIXIR_SOCKET_LINES}"
@@ -277,6 +277,9 @@ pub(crate) struct Run {
     pub(crate) cancel: watch::Receiver<bool>,
     /// Its migration ran to its end (EL5).
     pub(crate) migrated: bool,
+    /// What the message says last of an instance that was not ready in time
+    /// ([`readiness_hint`]). It ends in lines to copy, so nothing follows it.
+    hint: String,
     content_type: String,
     phase: Option<Phase>,
     phase_started: u64,
@@ -856,6 +859,7 @@ impl<S: Store + 'static> Deployer<S> {
             content_type: space.content_type.clone(),
             phase: None,
             migrated: false,
+            hint: String::new(),
             phase_started: inner.clock.now(),
             proves: None,
             asked,
@@ -1224,6 +1228,9 @@ impl<S: Store + 'static> Deployer<S> {
             Err(mut error) => {
                 if run.migrated {
                     error.message = crate::migration::with_its_changes(&error.message);
+                }
+                if error.code == ErrorCode::InstanceReadinessTimeout {
+                    error.message.push_str(&run.hint);
                 }
                 let mut body = ErrorBody::from(error).log_tail(run.log.take_tail());
                 if let Some(phase) = run.phase.take() {
@@ -3031,11 +3038,8 @@ impl<S: Store + 'static> Deployer<S> {
         }
         run.log.hub("starting one instance of the new version");
 
-        // What is said more of an instance that was not ready in time.
-        let hint = |code| match code {
-            ErrorCode::InstanceReadinessTimeout => readiness_hint(version.plan.environment()),
-            _ => String::new(),
-        };
+        run.hint = readiness_hint(version.plan.environment());
+        let active = crate::migration::still_active(space.active_version_id.is_some());
         let limit = planned.settings.startup_timeout.as_std() + inner.config.timeouts.start_margin;
         if planned.moving.is_some() {
             // The one version whose instances start while the move holds
@@ -3068,10 +3072,8 @@ impl<S: Store + 'static> Deployer<S> {
                     return Err(Error::new(
                         code,
                         format!(
-                            "the new version did not start: {} The previous version is \
-                             still active{}",
-                            failure.message,
-                            hint(code)
+                            "the new version did not start: {} {active}",
+                            crate::migration::sentence(&failure.message)
                         ),
                     )
                     .with_detail(detail));
@@ -3080,9 +3082,7 @@ impl<S: Store + 'static> Deployer<S> {
             () = inner.clock.sleep(limit) => Err(Error::new(
                 ErrorCode::InstanceReadinessTimeout,
                 format!(
-                    "the new version did not become ready in time; the previous version is \
-                     still active{}",
-                    hint(ErrorCode::InstanceReadinessTimeout)
+                    "the new version did not become ready in time. {active}"
                 ),
             )),
         };

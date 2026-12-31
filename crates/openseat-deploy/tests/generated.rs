@@ -741,7 +741,7 @@ async fn a_deleted_space_takes_its_value_along() {
 /// The text of a start that was not ready in time, for a space of any type.
 const NOT_READY: &str = "the new version did not start: the instance started with the new spec \
     did not become ready (instance.readiness_timeout); what ran before still runs. Read its \
-    output, correct the cause and make the change again The previous version is still active";
+    output, correct the cause and make the change again.";
 
 /// EL-12: the Hub cannot set where the application listens, so a project
 /// without the lines starts and is never ready. (Here for the toolchain of
@@ -764,6 +764,9 @@ async fn an_instance_that_never_listens_is_told_the_lines() {
         .assert_failed(&ended, ErrorCode::InstanceReadinessTimeout, Phase::Start)
         .await;
     let hint = error.message.strip_prefix(NOT_READY).unwrap();
+    let hint = hint
+        .strip_prefix(" The previous version is still active. ")
+        .unwrap();
     assert!(hint.contains("OPENSEAT_SOCKET") && hint.contains("`config/runtime.exs`"));
     // A runtime.exs beside it would switch these settings off.
     assert!(hint.contains("`config/releases.exs`, if it has only that"));
@@ -788,7 +791,7 @@ end
         .await;
     assert!(!error.message.contains("socket"), "{}", error.message);
 
-    // Another type is told what it was told before.
+    // Another type is told no more. It is its first deployment.
     let space = hub.space("sales").await;
     hub.fake.push_behaviour(Behaviour::NeverReady);
     let project = project("sales", capacity);
@@ -797,5 +800,8 @@ end
     let error = hub
         .assert_failed(&ended, ErrorCode::InstanceReadinessTimeout, Phase::Start)
         .await;
-    assert_eq!(error.message, NOT_READY);
+    assert_eq!(
+        error.message,
+        format!("{NOT_READY} No version of this space is active yet.")
+    );
 }

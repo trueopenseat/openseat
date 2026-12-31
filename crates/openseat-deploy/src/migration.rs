@@ -77,12 +77,26 @@ pub(crate) fn job_of(plan: &Plan) -> Option<JobPlan> {
     })
 }
 
+/// `message` with a full stop, so that a sentence can follow it.
+pub(crate) fn sentence(message: &str) -> String {
+    format!("{}.", message.trim_end().trim_end_matches('.'))
+}
+
+/// Which version a space has after a deployment that failed. `serves`: it
+/// had an active version.
+pub(crate) fn still_active(serves: bool) -> &'static str {
+    if serves {
+        "The previous version is still active."
+    } else {
+        "No version of this space is active yet."
+    }
+}
+
 /// The message of a deployment that failed after its migration succeeded.
 pub(crate) fn with_its_changes(message: &str) -> String {
-    let message = message.trim_end();
-    let end = if message.ends_with('.') { "" } else { "." };
+    let message = sentence(message);
     format!(
-        "{message}{end} The migration of this deployment succeeded, and its changes stay in the \
+        "{message} The migration of this deployment succeeded, and its changes stay in the \
          database."
     )
 }
@@ -209,23 +223,24 @@ impl<S: Store + 'static> Deployer<S> {
 /// The error of a deployment whose migration ended with `error`. `began`:
 /// the program may have run. `serves`: the space has an active version.
 fn failed(error: Error, began: bool, serves: bool) -> Error {
-    let active = if serves {
-        "The previous version is still active."
-    } else {
-        "No version of this space is active yet."
-    };
+    let active = still_active(serves);
     let why = error.message.trim_end().trim_end_matches('.');
     let mut detail = error.detail.clone();
-    let (code, message) = match error.code {
+    // Who cancels the run of the migration cancels its deployment.
+    let code = match error.code {
+        ErrorCode::RunCancelled => ErrorCode::DeployCancelled,
+        code => code,
+    };
+    let (code, message) = match code {
         ErrorCode::DeployCancelled if began => (
-            error.code,
+            code,
             format!(
                 "the deployment was cancelled during its migration. {active} {NOT_UNDONE} The \
                  next deployment runs the migration again."
             ),
         ),
         ErrorCode::DeployCancelled => (
-            error.code,
+            code,
             format!(
                 "the deployment was cancelled before its migration started. {UNCHANGED} {active}"
             ),
@@ -245,7 +260,7 @@ fn failed(error: Error, began: bool, serves: bool) -> Error {
                 detail.insert(OF_A_MIGRATION.to_owned(), true.into());
             }
             (
-                error.code,
+                code,
                 format!(
                     "the Hub lost the run of the migration and does not know how far it came: \
                      {why}. {active} {NOT_UNDONE} The migration is not tried again by itself. \
@@ -253,8 +268,7 @@ fn failed(error: Error, began: bool, serves: bool) -> Error {
                 ),
             )
         }
-        // The run's own ends: the program failed, used too much memory, or
-        // was cancelled by itself.
+        // The run's own ends: the program failed or used too much memory.
         code if began && code.as_str().starts_with("run.") => (
             ErrorCode::DeployMigrationFailed,
             format!(
@@ -331,6 +345,13 @@ mod tests {
                 );
             }
             let cancelled = ErrorCode::DeployCancelled;
+            for began in [true, false] {
+                assert_eq!(
+                    said(ErrorCode::RunCancelled, began, serves),
+                    said(cancelled, began, serves),
+                    "cancelled by its run"
+                );
+            }
             assert_eq!(
                 said(cancelled, true, serves),
                 (

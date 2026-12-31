@@ -1437,6 +1437,96 @@ async fn a_cancelled_migration_says_what_it_may_leave() {
     }
 }
 
+/// A person can cancel the run of the migration instead of its deployment:
+/// that is a cancel of the deployment too, and no fault of the bundle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_migration_cancelled_by_its_run_cancels_the_deployment() {
+    let hub = fake(RunLimits::default()).await;
+    let space = elixir_space(&hub, "shop").await;
+    let (begun, run) = hanging(&hub, &space).await;
+    hub.deployer
+        .cancel_run(run.id, Some(hub.user))
+        .await
+        .unwrap();
+    let ended = over(&hub, &begun).await;
+    assert_eq!(ended.state, DeploymentState::Cancelled);
+    assert_eq!(ended.error_code, Some(ErrorCode::DeployCancelled));
+    assert_eq!(
+        message(&hub, &ended),
+        "the deployment was cancelled during its migration. No version of this space is active \
+         yet. A part of the changes may already be in the database, and the Hub does not undo \
+         them. The next deployment runs the migration again."
+    );
+}
+
+/// The first version of a project without the lines for the socket: its
+/// migration succeeds and its instance is never ready. The lines can be
+/// copied: nothing stands behind them. No earlier version is spoken of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_lines_of_the_socket_end_the_message_after_a_migration() {
+    use openseat_types::plan::ELIXIR_SOCKET_LINES;
+    let hub = fake(RunLimits::default()).await;
+    let space = elixir_space(&hub, "shop").await;
+    hub.fake
+        .push_behaviour(openseat_exec::fake::Behaviour::NeverReady);
+    let project = elixir::project("shop", "");
+    let begun = hub
+        .begin(space.id, &elixir::files(&project, "one", "migrate"))
+        .await;
+    let ended = over(&hub, &begun).await;
+    assert_eq!(ended.error_code, Some(ErrorCode::InstanceReadinessTimeout));
+    let said = message(&hub, &ended);
+    assert!(said.ends_with(&format!("\n\n{ELIXIR_SOCKET_LINES}")), "{said}");
+    let (before, _) = said.split_once("\n\n").unwrap();
+    for part in [
+        "No version of this space is active yet. The migration of this deployment succeeded, \
+         and its changes stay in the database. An Elixir application must listen",
+    ] {
+        assert!(before.contains(part), "{said}");
+    }
+    assert!(!said.contains("previous version"), "{said}");
+}
+
+/// The runs of a service are its migrations. A migration that ends leaves
+/// `runs_kept` of them; when the number is made smaller, the housekeeping
+/// does it. A version whose run is gone is still a target of a rollback, and
+/// its deployment names no run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_housekeeping_keeps_as_many_migrations_as_the_space_says() {
+    let hub = fake(RunLimits::default()).await;
+    let space = elixir_space(&hub, "shop").await;
+    let mut begun = Vec::new();
+    for text in ["one", "two", "three", "four"] {
+        begun.push(deployed(&hub, &space, text).await.id);
+    }
+    let kept = async || {
+        let runs = hub.store.list_runs(space.id, None, 50).await.unwrap();
+        runs.len()
+    };
+    assert_eq!(kept().await, 4);
+    let oldest = hub.deployment(begun[0]).await.run_id.unwrap();
+    let log = openseat_exec::runs::run_log(&hub.layout, oldest);
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, "ran\n").unwrap();
+
+    let mut space = hub.store.space(space.id).await.unwrap().unwrap();
+    space.settings.retention.runs_kept = Some(2);
+    let space = hub.store.update_space(&space).await.unwrap();
+    let report = hub.deployer.run_once(hub.now()).await;
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(kept().await, 2);
+    assert!(!log.exists(), "its log goes with it");
+    for (n, id) in begun.iter().enumerate() {
+        assert_eq!(hub.deployment(*id).await.run_id.is_some(), n >= 2);
+    }
+    let change = hub
+        .deployer
+        .activate_version(space.id, hub.user, 1, true, Asked::by_the_hub())
+        .await
+        .unwrap();
+    assert_eq!(hub.succeeded(&change).await.state, ChangeState::Succeeded);
+}
+
 /// The space's gate is held while a migration waits, so the wait has an
 /// end: `timeouts.queue`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

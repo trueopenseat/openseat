@@ -2323,7 +2323,10 @@ pub trait RunRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Run>> + Send;
 
     /// Deletes the finished runs of a space beyond the newest `keep`
-    /// runs, except those that produced an output that is still stored.
+    /// runs, except those that produced an output that is still stored, and
+    /// the migration that succeeded of a stored version without a
+    /// `definition_version`, which nothing else may show
+    /// ([`DeploymentRepo::migration_succeeded`]).
     /// Returns the ids of the deleted runs, whose logs can go: none for a
     /// space whose owner is not known.
     fn prune_runs(
