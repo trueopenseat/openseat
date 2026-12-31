@@ -131,6 +131,7 @@ fn env_spec(space: SpaceId) -> EnvironmentSpec {
         taking_up: None,
         rust: None,
         prebuilt: None,
+        elixir: None,
     }
 }
 

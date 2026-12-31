@@ -157,8 +157,10 @@ pub fn content_platform(row: &ImageRow) -> openseat_content::Platform {
             .collect(),
         r_versions: interpreters.r.iter().map(|i| i.version.clone()).collect(),
         tools: tools_of(row).into_keys().collect(),
-        // An image of a `podman` or `kubernetes` backend holds no Rust.
+        // An image of a `podman` or `kubernetes` backend holds no Rust
+        // and no Elixir.
         rust_versions: Vec::new(),
+        elixir_versions: Vec::new(),
     }
 }
 

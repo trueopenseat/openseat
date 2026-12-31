@@ -75,15 +75,38 @@ pub enum EnvironmentPlan {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         checked: Option<CheckedBinary>,
     },
+    /// The release of an Elixir project (EL-2), built by Mix from `mix.lock`
+    /// in two phases: a fetch, which runs nothing of the project, and a
+    /// compile with no network.
+    ElixirMix {
+        lockfile: String,
+        /// The version the project's settings ask for: a version or a
+        /// constraint. It wins over `tool_versions`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elixir: Option<String>,
+        /// The version that `.tool-versions` gives for `elixir`, such as
+        /// `1.18.2-otp-27`: the word, and not the file. Without either, the
+        /// newest Elixir listed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_versions: Option<String>,
+        /// The release to build, in a project with several.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        release: Option<String>,
+        /// The Mix task that builds the assets. `None`: none is run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assets: Option<String>,
+    },
 }
 
 impl EnvironmentPlan {
     /// Whether the environment is one program and no interpreter: built by
-    /// the Hub, or uploaded.
+    /// the Hub, or uploaded. A release of Elixir is one: it contains Erlang.
     pub fn is_program(&self) -> bool {
         match self {
             EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. } => false,
-            EnvironmentPlan::RustCargo { .. } | EnvironmentPlan::PrebuiltBinary { .. } => true,
+            EnvironmentPlan::RustCargo { .. }
+            | EnvironmentPlan::PrebuiltBinary { .. }
+            | EnvironmentPlan::ElixirMix { .. } => true,
         }
     }
 }
@@ -108,6 +131,9 @@ pub struct CheckedBinary {
 
 /// The lockfile of a `rust_cargo` environment, at the root of the bundle.
 pub const RUST_LOCKFILE: &str = "Cargo.lock";
+
+/// The lockfile of an `elixir_mix` environment, at the root of the bundle.
+pub const MIX_LOCKFILE: &str = "mix.lock";
 
 /// Where an instance listens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +329,35 @@ pub fn rust_name_refused(what: &str, text: &str) -> Option<String> {
         ));
     }
     None
+}
+
+/// Why `text` cannot be the name of a release or of a Mix task, or `None`.
+///
+/// Both become arguments of `mix`. The name of a release, for which `what` is
+/// `release`, is a small letter and then up to 63 small letters, digits and
+/// `_`; the name of a task may also have dots after its first letter. So
+/// neither can be read as an option or as two words.
+pub fn mix_name_refused(what: &str, text: &str) -> Option<String> {
+    let release = what == "release";
+    let fine = (1..=64).contains(&text.len())
+        && text.starts_with(|c: char| c.is_ascii_lowercase())
+        && text.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || (!release && b == b'.')
+        });
+    if fine {
+        return None;
+    }
+    Some(if release {
+        format!(
+            "`{what}` must be the name of a release: 1 to 64 lower-case letters, digits or `_`, \
+             with a letter first"
+        )
+    } else {
+        format!(
+            "`{what}` must be the name of a Mix task: 1 to 64 lower-case letters, digits, `_` \
+             or `.`, with a letter first"
+        )
+    })
 }
 
 /// The longest path of an uploaded program in its bundle, in bytes.
@@ -1205,6 +1260,62 @@ mod tests {
     }
 
     #[test]
+    fn an_elixir_plan_is_stored_without_its_defaults() {
+        let plan = EnvironmentPlan::ElixirMix {
+            lockfile: MIX_LOCKFILE.into(),
+            elixir: None,
+            tool_versions: None,
+            release: None,
+            assets: None,
+        };
+        let text = serde_json::to_string(&plan).unwrap();
+        assert_eq!(text, r#"{"kind":"elixir_mix","lockfile":"mix.lock"}"#);
+        assert_eq!(
+            serde_json::from_str::<EnvironmentPlan>(&text).unwrap(),
+            plan
+        );
+        let full = EnvironmentPlan::ElixirMix {
+            lockfile: MIX_LOCKFILE.into(),
+            elixir: Some(">=1.17".into()),
+            tool_versions: Some("1.18.2-otp-27".into()),
+            release: Some("hello".into()),
+            assets: Some("assets.deploy".into()),
+        };
+        let text = serde_json::to_string(&full).unwrap();
+        assert_eq!(
+            text,
+            r#"{"kind":"elixir_mix","lockfile":"mix.lock","elixir":">=1.17","tool_versions":"1.18.2-otp-27","release":"hello","assets":"assets.deploy"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<EnvironmentPlan>(&text).unwrap(),
+            full
+        );
+        let odd = r#"{"kind":"elixir_mix","lockfile":"mix.lock","otp":"27"}"#;
+        assert!(serde_json::from_str::<EnvironmentPlan>(odd).is_err());
+    }
+
+    #[test]
+    fn a_mix_name_cannot_read_as_an_option_or_as_two_words() {
+        for what in ["release", "assets"] {
+            for bad in [
+                "", "--eval", "-e", "a b", "A", "aB", "a\n", "a\nb", "\n", "1a", "_a", ".a", "a-b",
+                "a,b", "a+b", "é",
+            ] {
+                let why = mix_name_refused(what, bad).unwrap_or_else(|| panic!("{what} {bad:?}"));
+                assert!(why.contains(&format!("`{what}`")), "{why}");
+            }
+            for good in ["a", "hello", "hello_2"] {
+                assert_eq!(mix_name_refused(what, good), None, "{what} {good}");
+            }
+            assert_eq!(mix_name_refused(what, &"a".repeat(64)), None);
+            assert!(mix_name_refused(what, &"a".repeat(65)).is_some());
+        }
+        // Only the name of a task has dots.
+        assert_eq!(mix_name_refused("assets", "assets.deploy"), None);
+        assert!(mix_name_refused("release", "assets.deploy").is_some());
+    }
+
+    #[test]
     fn a_plan_with_an_uploaded_program_round_trips() {
         // As a definition gives it: nothing was checked yet.
         let plan = EnvironmentPlan::PrebuiltBinary {
@@ -1271,6 +1382,7 @@ mod tests {
                 true,
             ),
             (r#"{"kind":"prebuilt_binary","path":"dist/hello"}"#, true),
+            (r#"{"kind":"elixir_mix","lockfile":"mix.lock"}"#, true),
         ] {
             assert_eq!(of(text).is_program(), program, "{text}");
         }
@@ -1539,7 +1651,8 @@ mod tests {
     #[test]
     fn a_plan_of_a_kind_this_release_does_not_know_is_not_read() {
         // `rust_cargo` is read since the planning of Rust environments (RS3),
-        // and `prebuilt_binary` since this release knows the kind (RS6).
+        // `prebuilt_binary` since this release knows the kind (RS6), and
+        // `elixir_mix` since the planning of Elixir environments (EL3).
         let rust = serde_json::json!({
             "kind": "rust_cargo",
             "lockfile": "Cargo.lock",
@@ -1547,8 +1660,14 @@ mod tests {
             "profile": "release",
         });
         let prebuilt = serde_json::json!({"kind": "prebuilt_binary", "path": "dist/worker"});
+        let elixir = serde_json::json!({"kind": "elixir_mix", "lockfile": "mix.lock"});
         let unknown = serde_json::json!({"kind": "wasm_module", "path": "dist/worker"});
-        for (environment, known) in [(rust, true), (prebuilt, true), (unknown, false)] {
+        for (environment, known) in [
+            (rust, true),
+            (prebuilt, true),
+            (elixir, true),
+            (unknown, false),
+        ] {
             let mut service = serde_json::to_value(VersionPlan::from(fastapi_plan())).unwrap();
             service["environment"] = environment.clone();
             let mut job = serde_json::to_value(VersionPlan::from(quarto_plan())).unwrap();

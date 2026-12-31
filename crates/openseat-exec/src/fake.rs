@@ -2990,6 +2990,7 @@ mod tests {
             image: None,
             rust: None,
             prebuilt: None,
+            elixir: None,
         };
         let (sink, lines) = LogSink::collect();
         let first = Backend::prepare(&fake, env.clone(), sink).await.unwrap();

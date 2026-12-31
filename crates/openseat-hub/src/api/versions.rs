@@ -134,6 +134,9 @@ pub fn program_of(version: &model::Version) -> Option<Program> {
             toolchain: interpreter_of(version).map(str::to_owned),
         }),
         EnvironmentPlan::PrebuiltBinary { .. } => uploaded_of(&version.plan),
+        // `Built` is shown as built with Rust. The version of Elixir is the
+        // `interpreter_version` until the answer can name the language.
+        EnvironmentPlan::ElixirMix { .. } => None,
         EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. } => None,
     }
 }

@@ -104,8 +104,8 @@ pub struct SpecInputs {
 
 /// The variables an environment kind needs to work. The first map is part
 /// of source 1 and cannot be overridden; the second holds conveniences
-/// that every other source overrides.
-fn kind_env(plan: &EnvironmentPlan, env_path: &Path, interpreter: &Path) -> (Env, Env) {
+/// that every other source overrides. `url` is the space's `OPENSEAT_URL`.
+fn kind_env(plan: &EnvironmentPlan, env_path: &Path, interpreter: &Path, url: &str) -> (Env, Env) {
     let env = env_path.to_string_lossy();
     let mut fixed = Env::new();
     let mut soft = Env::new();
@@ -141,8 +141,33 @@ fn kind_env(plan: &EnvironmentPlan, env_path: &Path, interpreter: &Path) -> (Env
                 format!("{env}/bin:/usr/local/bin:/usr/bin:/bin"),
             );
         }
+        // The release contains Erlang, and is shown no toolchain either.
+        EnvironmentPlan::ElixirMix { .. } => {
+            fixed.insert("PATH".into(), format!("{env}/bin:{SYSTEM_PATH}"));
+            // An instance opens no port for other Erlang nodes, and writes
+            // no crash dump: one would hold the secrets (EL-13).
+            fixed.insert("RELEASE_DISTRIBUTION".into(), "none".into());
+            fixed.insert("ERL_CRASH_DUMP_BYTES".into(), "0".into());
+            // Without it Erlang reads names as Latin-1 (EL-27).
+            soft.insert("LANG".into(), "C.UTF-8".into());
+            // What the files that Phoenix generates read.
+            soft.insert("PHX_SERVER".into(), "true".into());
+            soft.insert("PHX_HOST".into(), host_of_url(url).to_owned());
+        }
     }
     (fixed, soft)
+}
+
+/// The host of an address of a space, without the scheme, the port and the
+/// path. Where spaces share the Hub's own host, it is that host.
+fn host_of_url(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    match authority.rsplit_once(':') {
+        // `[::1]` ends with a bracket, which is not a part of a port.
+        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => authority,
+    }
 }
 
 /// The `bin` directory of an R installation: `{r}`.
@@ -387,6 +412,7 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
         &inputs.plan.environment,
         &inputs.env_path,
         &inputs.interpreter_path,
+        &address.url,
     );
     let mut provided = provided_env(&inputs, &address);
     provided.extend(kind_fixed);
@@ -422,7 +448,8 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
         EnvironmentPlan::RRenv { .. } => r_bin(&inputs.interpreter_path),
         EnvironmentPlan::PythonUv { .. }
         | EnvironmentPlan::RustCargo { .. }
-        | EnvironmentPlan::PrebuiltBinary { .. } => None,
+        | EnvironmentPlan::PrebuiltBinary { .. }
+        | EnvironmentPlan::ElixirMix { .. } => None,
     };
     let template = Template {
         space_id: inputs.space_id,
@@ -582,6 +609,7 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
             plan,
             env_path,
             inputs.interpreter_path.as_deref().unwrap_or(Path::new("")),
+            &address.url,
         ),
         _ => {
             let mut fixed = Env::new();
@@ -1335,7 +1363,8 @@ mod tests {
 
     /// G-6: a change to one of these values means that every running
     /// instance of the kind would be replaced on upgrade. They were made
-    /// before `prebuilt_binary` was a kind.
+    /// before `prebuilt_binary` was a kind, and its own before `elixir_mix`
+    /// was one.
     #[test]
     fn the_spec_hash_of_each_older_kind_is_pinned() {
         let r = EnvironmentPlan::RRenv {
@@ -1357,6 +1386,11 @@ mod tests {
                 rust_plan(),
                 "/usr/lib/rust-toolchains/1.97.0/bin/cargo",
                 "b323581945edbba0a8a8aacaa344f102ea3e34ee73a56cd54538bea6b771567c",
+            ),
+            (
+                prebuilt_plan(),
+                "",
+                "79e456485d84545d1938aecfd8a3ebd8efa960fa375a1db661f1cf7610200841",
             ),
         ] {
             let mut plan = fastapi_plan();
@@ -1531,5 +1565,120 @@ mod tests {
             run.env["PATH"],
             "/data/envs/abab/bin:/usr/local/bin:/usr/bin:/bin"
         );
+    }
+
+    fn elixir_plan() -> EnvironmentPlan {
+        EnvironmentPlan::ElixirMix {
+            lockfile: "mix.lock".into(),
+            elixir: None,
+            tool_versions: None,
+            release: None,
+            assets: None,
+        }
+    }
+
+    /// EL-13 and EL-27: what a release is given, and what the space may
+    /// change of it.
+    #[test]
+    fn an_elixir_instance_and_run_get_what_a_release_needs() {
+        let elixir = "/opt/elixir/1.18.4/bin/elixir";
+        let mut plan = fastapi_plan();
+        plan.environment = elixir_plan();
+        let mut made = inputs(plan);
+        made.interpreter_path = elixir.into();
+        let instance = InstanceId::new();
+        let env_of = |inputs: SpecInputs| {
+            let spec = build(inputs, &config(), &layout()).unwrap();
+            spec.template.instance_spec(&instance).unwrap()
+        };
+        let one = env_of(made.clone());
+        assert_eq!(one.interpreter_path, PathBuf::new());
+        for (name, value) in [
+            ("PATH", "/data/envs/abab/bin:/usr/local/bin:/usr/bin:/bin"),
+            ("RELEASE_DISTRIBUTION", "none"),
+            ("ERL_CRASH_DUMP_BYTES", "0"),
+            ("LANG", "C.UTF-8"),
+            ("PHX_SERVER", "true"),
+        ] {
+            assert_eq!(one.env.get(name).map(String::as_str), Some(value), "{name}");
+        }
+        let url = one.env["OPENSEAT_URL"].clone();
+        let host = &one.env["PHX_HOST"];
+        assert!(!host.contains(['/', ':']), "{host}");
+        assert!(url.contains(&format!("://{host}")), "{host} of {url}");
+
+        let set: [(&str, &str); 5] = [
+            ("PHX_HOST", "other.example"),
+            ("PHX_SERVER", "false"),
+            ("LANG", "de_DE.UTF-8"),
+            ("RELEASE_DISTRIBUTION", "name"),
+            ("ERL_CRASH_DUMP_BYTES", "9"),
+        ];
+        for (name, value) in set {
+            made.settings.launch.env.insert(name.into(), value.into());
+        }
+        let own = env_of(made).env;
+        for (name, value) in set {
+            let fixed = matches!(name, "RELEASE_DISTRIBUTION" | "ERL_CRASH_DUMP_BYTES");
+            assert_eq!(own[name] == value, !fixed, "{name}: {}", own[name]);
+        }
+
+        let run = job_run(elixir_plan(), elixir);
+        assert_eq!(run.interpreter_path, None);
+        for name in [
+            "PATH",
+            "RELEASE_DISTRIBUTION",
+            "ERL_CRASH_DUMP_BYTES",
+            "LANG",
+            "PHX_SERVER",
+        ] {
+            assert_eq!(run.env[name], one.env[name], "{name}");
+        }
+        assert!(run.env["OPENSEAT_URL"].contains(&run.env["PHX_HOST"]));
+        // No other kind is given any of it.
+        let rust = job_run(rust_plan(), "").env;
+        for name in ["PHX_HOST", "PHX_SERVER", "LANG", "RELEASE_DISTRIBUTION"] {
+            assert!(!rust.contains_key(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_host_of_phoenix_is_that_of_the_address_without_its_port() {
+        let named = |rule: AddressRule, address: PrimaryAddress| {
+            host_of_url(&rule.address(&address).url).to_owned()
+        };
+        let generated = || PrimaryAddress::generated("hello");
+        let domain = |value: &str| PrimaryAddress {
+            value: value.into(),
+            kind: openseat_types::api::addresses::AddressKind::Domain,
+        };
+        let subdomain = |domain: &str| AddressRule::Subdomain {
+            scheme: "https".into(),
+            domain: domain.into(),
+        };
+        let shared = |origin: &str| AddressRule::SameOrigin {
+            origin: origin.into(),
+        };
+        for (rule, address, host) in [
+            (subdomain("apps.example"), generated(), "hello.apps.example"),
+            (
+                subdomain("apps.example:8443"),
+                generated(),
+                "hello.apps.example",
+            ),
+            (
+                subdomain("apps.example:8443"),
+                domain("shop.example"),
+                "shop.example",
+            ),
+            // One host for every space: the prefix is not part of it.
+            (shared("https://hub.example"), generated(), "hub.example"),
+            (shared("http://localhost:3000"), generated(), "localhost"),
+            (shared("http://192.0.2.7:3000"), generated(), "192.0.2.7"),
+            (shared("http://[::1]:3000"), generated(), "[::1]"),
+            (shared("http://[::1]"), generated(), "[::1]"),
+        ] {
+            assert_eq!(named(rule, address), host);
+        }
     }
 }
