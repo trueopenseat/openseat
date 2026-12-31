@@ -758,7 +758,7 @@ waits for the build, and has the deployment refused the same way.
 
 ### `deploy.migration_failed`
 
-HTTP 409 for a rollback, else none. Fault: bundle.
+HTTP 409. Fault: bundle.
 
 The version has a function that changes the project's database, its
 migration, and that function did not succeed. The Hub runs it once in each
