@@ -1071,7 +1071,13 @@ fn service_plan_from(slot_unit: SlotUnit, value: &Json, listing: &Listing) -> Re
     let in_plan = |e: String| script(format!("service_plan(): {e}"));
     let environment_object = made_by(
         object.get("environment"),
-        &["python_uv", "r_renv", "rust_cargo", "prebuilt_binary", "elixir_mix"],
+        &[
+            "python_uv",
+            "r_renv",
+            "rust_cargo",
+            "prebuilt_binary",
+            "elixir_mix",
+        ],
         "environment",
     )
     .map_err(in_plan)?;

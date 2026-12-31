@@ -594,5 +594,4 @@ mod tests {
         );
         assert_ne!(b.plan(&plan(), &root, space()).unwrap().key, first);
     }
-
 }

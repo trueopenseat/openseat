@@ -1847,7 +1847,11 @@ mod tests {
         .unwrap();
         let d3 = digest(&root);
         assert_ne!(d3, d2);
-        let modes: Vec<u32> = walk_source(&root, &RUST_LEFT_OUT).unwrap().iter().map(|f| f.mode).collect();
+        let modes: Vec<u32> = walk_source(&root, &RUST_LEFT_OUT)
+            .unwrap()
+            .iter()
+            .map(|f| f.mode)
+            .collect();
         assert!(modes.iter().all(|m| *m == 0o644 || *m == 0o755));
 
         std::os::unix::fs::symlink("/etc/passwd", root.join("src/l")).unwrap();

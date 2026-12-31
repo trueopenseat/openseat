@@ -1650,7 +1650,7 @@ mod tests {
         let generated = || PrimaryAddress::generated("hello");
         let domain = |value: &str| PrimaryAddress {
             value: value.into(),
-            kind: openseat_store::model::AddressKind::Domain,
+            kind: openseat_types::api::addresses::AddressKind::Domain,
         };
         let subdomain = |domain: &str| AddressRule::Subdomain {
             scheme: "https".into(),
@@ -1666,7 +1666,11 @@ mod tests {
                 generated(),
                 "hello.apps.example",
             ),
-            (subdomain("apps.example:8443"), domain("shop.example"), "shop.example"),
+            (
+                subdomain("apps.example:8443"),
+                domain("shop.example"),
+                "shop.example",
+            ),
             // One host for every space: the prefix is not part of it.
             (shared("https://hub.example"), generated(), "hub.example"),
             (shared("http://localhost:3000"), generated(), "localhost"),

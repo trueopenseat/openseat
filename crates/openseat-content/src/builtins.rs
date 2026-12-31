@@ -282,7 +282,13 @@ fn interface(builder: &mut GlobalsBuilder) {
         for (name, kinds) in [
             (
                 "environment",
-                &["python_uv", "r_renv", "rust_cargo", "prebuilt_binary", "elixir_mix"][..],
+                &[
+                    "python_uv",
+                    "r_renv",
+                    "rust_cargo",
+                    "prebuilt_binary",
+                    "elixir_mix",
+                ][..],
             ),
             ("launch", &["launch"][..]),
             ("readiness", &["http_get"][..]),

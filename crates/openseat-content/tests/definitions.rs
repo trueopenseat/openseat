@@ -1620,12 +1620,22 @@ fn the_documented_function_reads_the_elixir_line_of_tool_versions() {
             "elixir_mix(tool_versions = _tool_versions(ctx.bundle))"
         ),
     ));
+    let huge = "#".repeat((1 << 20) + 1);
     let large = format!("# {}\nelixir 1.18.2\n", "x".repeat(70_000));
     for (file, expected) in [
         (None, Ok(None)),
-        (Some("erlang 27.2\nelixir 1.18.2-otp-27\n"), Ok(Some("1.18.2-otp-27"))),
-        (Some("elixir\t 1.17.3   1.18.2 system # both"), Ok(Some("1.17.3"))),
-        (Some("# elixir 1.16.0\r\n  elixir 1.18.2#x\r\n"), Ok(Some("1.18.2"))),
+        (
+            Some("erlang 27.2\nelixir 1.18.2-otp-27\n"),
+            Ok(Some("1.18.2-otp-27")),
+        ),
+        (
+            Some("elixir\t 1.17.3   1.18.2 system # both"),
+            Ok(Some("1.17.3")),
+        ),
+        (
+            Some("# elixir 1.16.0\r\n  elixir 1.18.2#x\r\n"),
+            Ok(Some("1.18.2")),
+        ),
         // The first line that names it counts.
         (Some("elixir 1.18.2\nelixir 1.17.0\n"), Ok(Some("1.18.2"))),
         (Some("elixir-ls 0.2\nerlang 27.2\n"), Ok(None)),
@@ -1634,6 +1644,8 @@ fn the_documented_function_reads_the_elixir_line_of_tool_versions() {
         (Some("elixir ref:v1.18.2\n"), Ok(Some("ref:v1.18.2"))),
         (Some("elixir 1.18`\n"), Err(())),
         (Some(large.as_str()), Err(())),
+        // Larger than the Hub gives a definition as text.
+        (Some(huge.as_str()), Err(())),
     ] {
         let mut bundle = mix_bundle();
         if let Some(file) = file {
