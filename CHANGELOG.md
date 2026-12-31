@@ -296,6 +296,12 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Fixes
 
+- A Rust build gets the time that `builds.rust.timeout` says, an hour by
+  default. The restore step of a deployment ended after `builds.timeout` and
+  five minutes, 35 minutes by default, and with it any longer Rust build. The
+  step now waits for the longer of the two on a Hub that lists a Rust
+  toolchain or sets a key of `[builds.rust]`, and its message names the key
+  that limits the kind of build.
 - A Hub on PostgreSQL starts again on a database whose schema is between 21
   and 32. It joins such a database before it migrates it, and its join read
   what later migrations add (`nodes.drained_at`, and below 24 the tables of

@@ -755,7 +755,7 @@ pub struct EffectiveRustBuilds {
 }
 
 impl RustBuildsConfig {
-    fn is_default(&self) -> bool {
+    pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
 

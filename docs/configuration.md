@@ -469,6 +469,9 @@ this table does not set them.
 | `disk` | size | `"20GiB"` | The most a build may write, in its scratch directory and its environment together; at least `"1GiB"`. |
 | `concurrent` | integer | `1` | How many Rust builds run at once; at least `1`, and not more than `[builds] concurrent`. |
 
+The restore step of every deployment waits at least as long as `timeout` once
+an `[[interpreters.rust]]` entry is listed or a key of this table is set.
+
 With every key at its default a build gets 1 hour, 8 GiB of memory, 4 CPUs,
 20 GiB of disk, and runs alone.
 
