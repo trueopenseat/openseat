@@ -32,7 +32,7 @@ use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::event::Event;
 use openseat_types::id::{DeploymentId, InstanceId, OutputId, RunId, SpaceId, UserId};
 use openseat_types::params::ParamValues;
-use openseat_types::plan::{JobPlan, VersionPlan};
+use openseat_types::plan::{EnvironmentPlan, JobPlan, VersionPlan};
 use openseat_types::settings::{
     Concurrency, EffectiveSettings, SettingsFor, SpaceSettings, resolve_for,
 };
@@ -4334,7 +4334,9 @@ impl<S: Store + 'static> Deployer<S> {
     ///
     /// [`BackendRepo::move_queued_runs`]: openseat_store::repo::BackendRepo::move_queued_runs
     async fn after_move(&self, run: &Run) -> Option<Run> {
-        if run.trigger == RunTrigger::Deploy || run.state != RunState::Queued {
+        if matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Migrate)
+            || run.state != RunState::Queued
+        {
             return None;
         }
         let store = &self.inner.store;
@@ -4463,14 +4465,20 @@ impl<S: Store + 'static> Deployer<S> {
         let service = match (run.trigger, context.version.plan.service()) {
             (RunTrigger::Migrate, Some(plan)) => Some(crate::spec_builder::OfService {
                 workdir: plan.launch.workdir.clone(),
-                release_tmp: crate::migration::release_tmp_of_run(
-                    &inner.backends.kind_of(on),
-                    &inner.layout,
-                    &target.instance_id,
-                ),
             }),
             _ => None,
         };
+        let release_tmp = matches!(
+            context.job.environment,
+            Some(EnvironmentPlan::ElixirMix { .. })
+        )
+        .then(|| {
+            crate::spec_builder::release_tmp_of_run(
+                &inner.backends.kind_of(on),
+                &inner.layout,
+                &target.instance_id,
+            )
+        });
         let secrets = self.open_secrets(context.space.id).await?;
         let address = self.primary_address(&context.space).await?;
         let galaxy = self.galaxy_of(&space).await?;
@@ -4503,6 +4511,7 @@ impl<S: Store + 'static> Deployer<S> {
                 image_tools,
                 volumes: self.mounts_of(context.space.id).await?,
                 service,
+                release_tmp,
             },
             &inner.config,
             &inner.layout,

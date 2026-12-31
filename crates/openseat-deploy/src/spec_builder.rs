@@ -549,6 +549,24 @@ pub struct RunInputs {
     /// For the run of a service (EL5), which is made as an instance is.
     /// `None` for a job.
     pub service: Option<OfService>,
+    /// `RELEASE_TMP`, for a run in an environment of Elixir
+    /// ([`release_tmp_of_run`]).
+    pub release_tmp: Option<PathBuf>,
+}
+
+/// `RELEASE_TMP` of a run in an environment of Elixir, a migration's or a
+/// job's: a directory that goes with the run (EL-24). A release may write its
+/// settings there before it starts, secrets included. `backend` is the kind of the backend.
+///
+/// The unit or the container of a run has a `/tmp` of its own. The `process`
+/// kind has none, so there it is in the run's runtime directory, which only
+/// the Hub's user can enter and which is removed with the run.
+pub fn release_tmp_of_run(backend: &str, layout: &Layout, run: &InstanceId) -> PathBuf {
+    if backend == "process" {
+        layout.run_run_dir(run).join("release")
+    } else {
+        PathBuf::from("/tmp/openseat-release")
+    }
 }
 
 /// What a run of a service has as an instance does, and a job's has not.
@@ -557,8 +575,6 @@ pub struct RunInputs {
 pub struct OfService {
     /// The plan's working directory, with its placeholders.
     pub workdir: String,
-    /// `RELEASE_TMP`.
-    pub release_tmp: PathBuf,
 }
 
 /// The spec of one run: the plan's command with its placeholders
@@ -685,9 +701,11 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         provided.insert("OPENSEAT_OUTPUT_DIR".into(), text(output));
     }
     provided.insert("HOME".into(), RUN_HOME.to_owned());
-    if let Some(service) = &inputs.service {
+    if inputs.service.is_some() {
         provided.insert("HOME".into(), text(&space_data_path));
-        provided.insert("RELEASE_TMP".into(), text(&service.release_tmp));
+    }
+    if let Some(release_tmp) = &inputs.release_tmp {
+        provided.insert("RELEASE_TMP".into(), text(release_tmp));
     }
     if job.params == Some(ParamDelivery::Env) {
         provided.extend(inputs.params.to_env());
@@ -1325,6 +1343,7 @@ mod tests {
                 image: None,
                 image_tools: None,
                 service: None,
+                release_tmp: None,
             },
             &config(),
             &layout(),
@@ -1576,6 +1595,7 @@ mod tests {
                 image: None,
                 image_tools: None,
                 service: None,
+                release_tmp: None,
             },
             &with_quarto,
             &layout(),

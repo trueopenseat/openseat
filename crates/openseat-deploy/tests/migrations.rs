@@ -648,6 +648,136 @@ async fn a_failed_migration_leaves_the_old_version() {
     hub.end().await;
 }
 
+/// Writes a file into `RELEASE_TMP`, as a release does with its settings,
+/// and notes the directory.
+const WRITES_SETTINGS: &str = "umask 077; mkdir -p \"$RELEASE_TMP\"\n\
+                               echo secret > \"$RELEASE_TMP/sys.config\"\n\
+                               echo \"$RELEASE_TMP\" > \"$OPENSEAT_DATA_DIR/where\"\n";
+
+/// The files `sys.config` below `dir`.
+fn settings_in(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            found.extend(settings_in(&entry.path()));
+        } else if entry.file_name() == "sys.config" {
+            found.push(entry.path());
+        }
+    }
+    found
+}
+
+/// The run that wrote its settings had them in its own directory, and
+/// nothing of it is left.
+async fn its_settings_are_gone(hub: &Real, place: &Place, space: SpaceId, after: &str) {
+    let runs = hub.layout.run_run_dir(&InstanceId::new());
+    let runs = runs.parent().unwrap();
+    let note = hub.layout.space_data(space).join("where");
+    let used = std::fs::read_to_string(&note).unwrap();
+    assert!(Path::new(used.trim()).starts_with(runs), "{after}: {used}");
+    std::fs::remove_file(note).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let left = std::fs::read_dir(runs).map_or(0, Iterator::count);
+        let files = settings_in(place.dir.path());
+        if files.is_empty() && left == 0 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "after {after}: {files:?}, {left} directories of runs"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A release may write its settings into `RELEASE_TMP`, secrets included.
+/// The directory is the run's own and goes with the run, whatever its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_left_of_the_release_tmp_of_a_migration() {
+    let place = Place::new();
+    let hub = Real::at(&place, RunLimits::default()).await;
+    let space = hub.space("shop").await;
+    for (more, state) in [
+        ("", DeploymentState::Succeeded),
+        ("exit 3", DeploymentState::Failed),
+        ("sleep 300", DeploymentState::Cancelled),
+    ] {
+        let program = migration(&format!("{WRITES_SETTINGS}{more}"));
+        let begun = hub.begin(space.id, &program).await;
+        if state == DeploymentState::Cancelled {
+            hub.until_state(&begun, DeploymentState::Migrating).await;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            // The note is written last.
+            while !hub.layout.space_data(space.id).join("where").exists() {
+                assert!(Instant::now() < deadline, "the migration wrote nothing");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(settings_in(place.dir.path()).len(), 1);
+            hub.deployer.cancel_deployment(begun.id).await.unwrap();
+        }
+        assert_eq!(hub.finish(&begun).await.state, state);
+        its_settings_are_gone(&hub, &place, space.id, &format!("{state:?}")).await;
+    }
+    hub.end().await;
+}
+
+/// A job in an environment of Elixir has the same directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_of_elixir_has_a_release_tmp_that_goes_with_its_run() {
+    let place = Place::new();
+    let hub = Real::at(&place, RunLimits::default()).await;
+    let space = hub
+        .deployer
+        .ensure_space(
+            &"nightly".parse().unwrap(),
+            "elixir-job",
+            None,
+            None,
+            hub.user,
+        )
+        .await
+        .unwrap()
+        .0;
+    let project = elixir::project("nightly", "").replace("\"elixir\"", "\"elixir-job\"");
+    let program = format!("#!/bin/sh\n{WRITES_SETTINGS}");
+    let files = [
+        ("openseat.toml", project.as_str()),
+        ("mix.exs", "defmodule Nightly.MixProject do\nend\n"),
+        ("mix.lock", "%{\n}\n"),
+        ("release/job", program.as_str()),
+    ];
+    let bundles = hub.deployer.bundles();
+    let bundle = bundles
+        .store_archive(space.id, &archive(&files), 0)
+        .await
+        .unwrap()
+        .bundle;
+    let begun = hub
+        .deployer
+        .create_deployment(space.id, bundle.id, hub.user, false)
+        .await
+        .unwrap();
+    assert_eq!(hub.finish(&begun).await.state, DeploymentState::Succeeded);
+    let asked = hub
+        .deployer
+        .request_run(space.id, Some(hub.user))
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let run = hub.store.run(asked.id).await.unwrap().unwrap();
+        if run.state.is_terminal() {
+            assert_eq!(run.state, RunState::Succeeded, "{run:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "the run did not end");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    its_settings_are_gone(&hub, &place, space.id, "the job").await;
+    hub.end().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_migration_past_its_time_is_stopped() {
     let place = Place::new();

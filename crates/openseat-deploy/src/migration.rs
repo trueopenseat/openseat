@@ -16,12 +16,9 @@ use openseat_store::repo::Store;
 use openseat_types::api::deployments::DeploymentTrigger;
 use openseat_types::api::runs::RunTrigger;
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::id::InstanceId;
-use openseat_types::paths::Layout;
 use openseat_types::plan::{
     JobMark, JobPlan, Placeholders, Plan, RunPlan, Tools, VersionPlan, Workdir,
 };
-use std::path::PathBuf;
 
 /// What a person has to know after a migration that did not succeed.
 const STILL_ACTIVE: &str = "The previous version is still active. A part of the changes may \
@@ -75,21 +72,6 @@ pub(crate) fn job_of(plan: &Plan) -> Option<JobPlan> {
         build: Vec::new(),
         params: None,
     })
-}
-
-/// `RELEASE_TMP` of a run of a release: a directory that goes with the run
-/// (EL-24). A release may write its settings there before it starts, secrets
-/// included. `backend` is the kind of the backend.
-///
-/// The unit or the container of a run has a `/tmp` of its own. The `process`
-/// kind has none, so there it is in the run's runtime directory, which only
-/// the Hub's user can enter and which is removed with the run.
-pub(crate) fn release_tmp_of_run(backend: &str, layout: &Layout, run: &InstanceId) -> PathBuf {
-    if backend == "process" {
-        layout.run_run_dir(run).join("release")
-    } else {
-        PathBuf::from("/tmp/openseat-release")
-    }
 }
 
 impl<S: Store + 'static> Deployer<S> {

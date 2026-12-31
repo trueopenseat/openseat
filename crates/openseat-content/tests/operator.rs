@@ -1502,14 +1502,14 @@ fn only_the_built_in_type_elixir_may_give_before_start() {
     let text = |name: &str| {
         format!(
             r#"content_type(name = "{name}", api_version = 1, definition_version = "1.0.0",
-    kind = "service")
+    kind = "service", slot_unit = "session")
 def detect(bundle):
     return None
 def plan(ctx):
     return service_plan(
         environment = elixir_mix(lockfile = "mix.lock"),
         launch = launch(command = ["{{env}}/bin/x", "{{socket}}"], listen = unix_socket()),
-        readiness = http_get("/"),
+        readiness = http_get(path = "/"),
         routing = routing(websocket = True),
         before_start = ["{{env}}/bin/x", "eval"],
     )

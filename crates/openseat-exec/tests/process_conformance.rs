@@ -420,7 +420,10 @@ async fn a_run_past_its_time_limit_is_asked_to_end_first() {
         ),
         "{status:?}"
     );
-    let log = fixture.layout.run_log(run.space_id, run.run_id);
+    let log = fixture
+        .layout
+        .run_logs()
+        .join(format!("{}.log", run.run_id));
     let log = std::fs::read_to_string(log).unwrap();
     assert!(log.contains("asked"), "{log}");
     backend.remove_run(&run).await.unwrap();

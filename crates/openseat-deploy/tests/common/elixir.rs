@@ -36,10 +36,30 @@ def plan(ctx):
     )
 "#;
 
-/// A set of content types with the stand-in and no other type.
+/// A job in an environment of Elixir. Its program is `release/job`.
+const JOB: &str = r#"
+content_type(
+    name = "elixir-job", api_version = 1, definition_version = "1.0.0",
+    kind = "job",
+)
+
+def detect(bundle):
+    return None
+
+def plan(ctx):
+    return job_plan(
+        environment = elixir_mix(),
+        run = run(command = ["{env}/bin/job"]),
+    )
+"#;
+
+/// A set of content types with the stand-in, the job and no other type.
 pub fn registry() -> Registry {
     Registry::load(
-        &[DefinitionSource::new("elixir.star", TYPE)],
+        &[
+            DefinitionSource::new("elixir.star", TYPE),
+            DefinitionSource::new("elixir-job.star", JOB),
+        ],
         Limits::default(),
     )
     .unwrap()
