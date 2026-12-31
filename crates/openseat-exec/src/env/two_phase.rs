@@ -26,6 +26,9 @@ pub(super) struct Kind {
     /// What the publisher can do for less memory, and for less disk.
     pub less_memory: &'static str,
     pub less_disk: &'static str,
+    /// Whether a sandbox's log has a peak of its own for each command, of
+    /// which the largest is the build's. Else the last one is.
+    pub peak_of_each: bool,
 }
 
 /// The limits that a message names.
@@ -60,6 +63,15 @@ pub(super) struct Ended {
     /// When the compile began.
     since: Instant,
     peak: Peak,
+}
+
+impl Ended {
+    /// The end of the log, as [`super::log_tail`], and nothing of it from
+    /// before the compile.
+    pub(super) fn tail(&self, log: &Path, bytes: u64) -> String {
+        let len = std::fs::metadata(log).map_or(0, |m| m.len());
+        super::log_tail(log, bytes.min(len.saturating_sub(self.mark)))
+    }
 }
 
 /// What is known of a compile that succeeded.
@@ -154,19 +166,15 @@ impl TwoPhase<'_> {
 
     /// The proxy of the fetch, where the runner's builds can reach it.
     pub(super) async fn start_proxy(&self, runner: &impl BuildRunner) -> Result<BuildProxy> {
-        let allowed = self.settings.allowed_hosts.clone();
-        let log = self.log_path.to_path_buf();
+        let config = BuildProxyConfig {
+            allowed_hosts: self.settings.allowed_hosts.clone(),
+            allowed_ports: self.settings.proxy_ports.clone(),
+            log: self.log_path.to_path_buf(),
+            connect_timeout: Duration::from_secs(30),
+        };
         match runner.proxy_socket(self.spec.build_id) {
-            Some(socket) => BuildProxy::start_unix(allowed, log, socket).await,
-            None => {
-                BuildProxy::start_with(BuildProxyConfig {
-                    allowed_hosts: allowed,
-                    allowed_ports: self.settings.proxy_ports.clone(),
-                    log,
-                    connect_timeout: Duration::from_secs(30),
-                })
-                .await
-            }
+            Some(socket) => BuildProxy::start_unix_with(config, socket).await,
+            None => BuildProxy::start_with(config).await,
         }
         .map_err(Self::io("cannot start the build's proxy"))
     }
@@ -274,9 +282,10 @@ impl TwoPhase<'_> {
         counted: Option<&'static str>,
     ) -> Result<Compiled> {
         let (path, mark) = (self.log_path.to_path_buf(), ended.mark);
+        let largest = self.kind.peak_of_each;
         let seen = if counted.is_some() || runner.sandboxed() {
             long(self.lease, move || {
-                look_through(&path, mark, counted.unwrap_or("\n")).unwrap_or_default()
+                look_through(&path, mark, counted.unwrap_or("\n"), largest).unwrap_or_default()
             })
             .await?
         } else {
@@ -342,6 +351,7 @@ impl Kind {
             keys,
             less_memory,
             less_disk,
+            ..
         } = self;
         match outcome {
             BuildOutcome::OutOfMemory { .. } => Error::new(
@@ -388,20 +398,24 @@ pub(super) fn denied(report: &ProxyReport) -> Option<Error> {
     if report.denied.is_empty() {
         return None;
     }
-    let each = report
-        .denied
-        .iter()
-        .map(|h| format!("`{h}`"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let (ports, hosts): (Vec<&String>, Vec<&String>) =
+        report.denied.iter().partition(|h| super::names_a_port(h));
+    let mut said = Vec::new();
+    for (names, advice) in [
+        (hosts, "; add it to `repositories.allowed_hosts`".to_owned()),
+        (ports, format!(": {}", super::ONLY_PORT_443)),
+    ] {
+        if !names.is_empty() {
+            let each: Vec<String> = names.iter().map(|h| format!("`{h}`")).collect();
+            said.push(format!(
+                "the build was refused a connection to {} during the fetch{advice}",
+                each.join(", ")
+            ));
+        }
+    }
     Some(
-        Error::new(
-            ErrorCode::RestoreRepositoryDenied,
-            format!(
-                "the build was refused a connection to {each} during the fetch; add it to `repositories.allowed_hosts`"
-            ),
-        )
-        .with_detail(serde_json::json!({ "denied_hosts": report.denied })),
+        Error::new(ErrorCode::RestoreRepositoryDenied, said.join(". Also, "))
+            .with_detail(serde_json::json!({ "denied_hosts": report.denied })),
     )
 }
 
@@ -491,17 +505,26 @@ struct Seen {
 }
 
 /// Counts the lines after `from` bytes that begin with `counted`, spaces
-/// aside, and finds the largest size of the scratch that was written there.
-fn look_through(path: &Path, from: u64, counted: &str) -> std::io::Result<Seen> {
+/// aside, and finds the size of the scratch that was written there: the
+/// last one, or the `largest`.
+fn look_through(path: &Path, from: u64, counted: &str, largest: bool) -> std::io::Result<Seen> {
     let mut seen = Seen::default();
     for_each_line(path, from, |line| {
         if line.trim_start().starts_with(counted) {
             seen.lines += 1;
         }
-        seen.peak = reported_peak(line).or(seen.peak);
+        seen.peak = match reported_peak(line) {
+            Some(peak) if largest => seen.peak.max(Some(peak)),
+            Some(peak) => Some(peak),
+            None => seen.peak,
+        };
     })?;
     Ok(seen)
 }
+
+/// How the line begins that the helper's watch writes when its command has
+/// ended.
+pub(super) const PEAK_LINE: &str = "openseat: peak scratch ";
 
 /// The largest size of the scratch, which the helper's watch writes into the
 /// unit's output: the last such line counts.
@@ -510,12 +533,9 @@ fn look_through(path: &Path, from: u64, counted: &str) -> std::io::Result<Seen> 
 /// shares the file, so a line forged there can change a figure of the log;
 /// nothing may decide on it (no limit, no key, no error).
 pub(super) fn reported_peak(log: &str) -> Option<u64> {
-    log.lines().rev().find_map(|line| {
-        line.strip_prefix("openseat: peak scratch ")?
-            .trim()
-            .parse()
-            .ok()
-    })
+    log.lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(PEAK_LINE)?.trim().parse().ok())
 }
 
 /// Gives the jobs of a build the disk limit and the watch of the `process`
@@ -743,7 +763,7 @@ pub(super) mod tests {
         let mut longest = 0;
         for_each_line(&path, mark, |line| longest = longest.max(line.len())).unwrap();
         assert_eq!(longest, LOOKED_AT);
-        let seen = look_through(&path, mark, "Compiling ").unwrap();
+        let seen = look_through(&path, mark, "Compiling ", false).unwrap();
         assert_eq!(seen.lines, 300_003);
         assert_eq!(seen.peak, Some(77));
     }

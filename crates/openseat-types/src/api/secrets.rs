@@ -6,8 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// `GET /spaces/{name}/secrets`. `collaborator`, scope `read`. Query
-/// [`super::PageQuery`]; answers `200` with a page of [`SecretSummary`]:
-/// names only.
+/// [`super::PageQuery`]; answers `200` with a [`SecretList`]: names only.
 pub const LIST: Route = Route::new(Method::Get, "/api/v1/spaces/{name}/secrets");
 
 /// `PUT /spaces/{name}/secrets/{secret}`. `collaborator`, scope `deploy`.
@@ -42,6 +41,20 @@ pub struct SecretSummary {
     /// The variable's name.
     pub name: String,
     pub updated_at: Timestamp,
+}
+
+/// A page of the secrets, as [`super::Page`] is, and what stands beside them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretList {
+    pub items: Vec<SecretSummary>,
+    /// As [`super::Page::next`].
+    pub next: Option<String>,
+    /// The variables that the active version gets from values the Hub made
+    /// itself: `SECRET_KEY_BASE` for an Elixir space, while neither a secret
+    /// nor a plain variable has the name. The same on every page; left out
+    /// when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provided_by_hub: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +132,20 @@ mod tests {
             &item,
             json!({"name": "DATABASE_URL", "updated_at": "2026-11-29T12:00:00.000Z"}),
         );
+    }
+
+    #[test]
+    fn a_list_names_what_the_hub_provides_and_is_a_page_without_it() {
+        let plain = json!({"items": [], "next": "A"});
+        let mut list: SecretList = serde_json::from_value(plain.clone()).unwrap();
+        assert!(list.provided_by_hub.is_empty());
+        round_trip(&list, plain);
+        list.provided_by_hub = vec!["SECRET_KEY_BASE".into()];
+        let named = json!({"items": [], "next": "A", "provided_by_hub": ["SECRET_KEY_BASE"]});
+        round_trip(&list, named.clone());
+        // What reads a page reads this too.
+        let page: crate::api::Page<SecretSummary> = serde_json::from_value(named).unwrap();
+        assert_eq!(page.next.as_deref(), Some("A"));
     }
 
     #[test]

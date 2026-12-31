@@ -38,6 +38,7 @@ pub mod deploy_log;
 pub mod deployment;
 pub mod follower;
 pub mod foreign;
+pub mod generated;
 pub mod images;
 pub mod janitor;
 mod migration;
@@ -1249,7 +1250,7 @@ impl<S: Store + 'static> Deployer<S> {
             space,
             version,
             settings,
-            secrets,
+            Some(secrets),
             secrets_revision,
             address,
             true,
@@ -1273,7 +1274,7 @@ impl<S: Store + 'static> Deployer<S> {
             space,
             version,
             settings,
-            secrets,
+            Some(secrets),
             secrets_revision,
             address,
             false,
@@ -1297,8 +1298,31 @@ impl<S: Store + 'static> Deployer<S> {
             space,
             version,
             settings,
-            secrets,
+            Some(secrets),
             secrets_revision,
+            address,
+            true,
+            Number::Ask,
+        )
+        .await
+    }
+
+    /// The spec the space would have with these settings, to compare its
+    /// hash with that of another one of this method. The secrets are the
+    /// same on both sides, and none is opened.
+    pub(crate) async fn spec_to_compare(
+        &self,
+        space: &Space,
+        version: &Version,
+        settings: &SpaceSettings,
+    ) -> Result<WantedSpec> {
+        let address = self.primary_address(space).await?;
+        self.spec_with(
+            space,
+            version,
+            settings,
+            None,
+            0,
             address,
             true,
             Number::Ask,
@@ -1309,14 +1333,15 @@ impl<S: Store + 'static> Deployer<S> {
     /// `served`: the tree is the one the environment serves, the proved
     /// one; else the current one. `number`: the space's number as the
     /// caller read it, before it read the settings, or read here, or not
-    /// at all ([`Number`]).
+    /// at all ([`Number`]). `secrets` is `None` for a spec whose hash alone
+    /// is wanted: it has no secret and no value the Hub made.
     #[allow(clippy::too_many_arguments)]
     async fn spec_with(
         &self,
         space: &Space,
         version: &Version,
         settings: &SpaceSettings,
-        secrets: BTreeMap<String, String>,
+        secrets: Option<BTreeMap<String, String>>,
         secrets_revision: i64,
         address: PrimaryAddress,
         served: bool,
@@ -1370,6 +1395,18 @@ impl<S: Store + 'static> Deployer<S> {
         } else {
             self.tree_of(&environment).await?
         };
+        let generated = match &secrets {
+            Some(secrets) => {
+                let given = [
+                    secrets,
+                    &settings.launch.env,
+                    &plan.defaults.launch.env,
+                    &plan.launch.env,
+                ];
+                self.generated_env(space, &plan.environment, &given).await?
+            }
+            None => BTreeMap::new(),
+        };
         let inputs = spec_builder::SpecInputs {
             space_id: space.id,
             space_name: space.name.to_string(),
@@ -1393,8 +1430,9 @@ impl<S: Store + 'static> Deployer<S> {
             environment_key: tree,
             interpreter_path: version.interpreter_path.clone().unwrap_or_default().into(),
             space_data_path: inner.layout.space_data(space.id),
-            secrets,
+            secrets: secrets.unwrap_or_default(),
             secrets_revision: u64::try_from(secrets_revision).unwrap_or(0),
+            generated,
             image: version.image_id.clone(),
             volumes: self.mounts_of(space.id).await?,
         };

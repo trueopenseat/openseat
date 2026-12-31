@@ -158,6 +158,10 @@ and `HOME` are the space's writable data directory, which is kept across
 versions. `OPENSEAT_HUB_SOCKET` is the path of the instance's Hub socket
 ([hub-socket.md](./hub-socket.md)).
 
+A type can have more, which the space may set itself:
+[content-types.md](./content-types.md) lists them, such as the
+`SECRET_KEY_BASE` that the Hub makes for an `elixir` space.
+
 A space that a galaxy owns has two more, `OPENSEAT_GALAXY`, the name of the
 galaxy, and `OPENSEAT_GALAXY_ID`. When a space moves into a galaxy or out of
 one, its instances are replaced, each new one ready first, so that they have

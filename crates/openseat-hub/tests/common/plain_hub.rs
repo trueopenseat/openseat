@@ -7,6 +7,7 @@
 
 use crate::common::{Reply, http};
 use openseat_auth::session::CookieKind;
+use openseat_exec::set::KindBackend;
 use openseat_hub::state::App;
 use openseat_hub::{listener, startup};
 use openseat_store::model::{self, Owner, Principal, SpaceRole};
@@ -23,6 +24,9 @@ use std::time::Duration;
 pub const PASSWORD: &str = "a password of the test";
 /// A time before every `updated_at` a test gives a space.
 pub const T0: i64 = 1_700_000_000_000;
+
+/// Makes the backend of a Hub from its configuration.
+pub type MakeBackend<'a> = dyn Fn(&HubConfig) -> Arc<dyn KindBackend> + 'a;
 
 pub struct PlainHub {
     pub runtime: tokio::runtime::Runtime,
@@ -62,6 +66,18 @@ impl PlainHub {
     /// A Hub with these lines in `[content]`; `extra` is added at the end
     /// of the configuration.
     pub fn start_in(content: &str, extra: &str) -> PlainHub {
+        Self::start_as(content, extra, None)
+    }
+
+    /// As [`Self::start_in`], on the backend `make` returns for the
+    /// configuration: for a test that must set what no configuration can.
+    pub fn start_on(content: &str, extra: &str, make: &MakeBackend<'_>) -> PlainHub {
+        Self::start_as(content, extra, Some(make))
+    }
+
+    fn start_as(content: &str, extra: &str, make: Option<&MakeBackend<'_>>) -> PlainHub {
+        // The kind of an entry whose backend is given to the Hub.
+        let kind = if make.is_some() { "test" } else { "process" };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -82,7 +98,7 @@ impl PlainHub {
              data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
              [content]\n{content}\
              [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
-             [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n\
+             [[backends]]\nname = \"testing\"\nkind = \"{kind}\"\ndefault = true\n\n\
              [safeguards]\nallow_unprotected = true\n{extra}\n{1}",
             dir.path().display(),
             openseat_store::testing_postgres::database_table_for(dir.path())
@@ -90,7 +106,22 @@ impl PlainHub {
         let config = HubConfig::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
         listener::install_crypto_provider();
         let (app, admin) = runtime.block_on(async {
-            let app = startup::build(config, None).await.unwrap();
+            let app = match make {
+                None => startup::build(config, None).await,
+                Some(make) => {
+                    let given = vec![("testing".to_owned(), make(&config))];
+                    startup::build_with_backends(
+                        config,
+                        None,
+                        Arc::new(openseat_auth::SystemClock),
+                        openseat_hub::eval_child::Checker::new(env!("CARGO_BIN_EXE_openseat-hub")),
+                        Arc::new(openseat_dispatch::SystemClock::new()),
+                        given,
+                    )
+                    .await
+                }
+            }
+            .unwrap();
             let otp = app.auth.init_admin("admin", None).await.unwrap().password;
             let admin = token_for(&app, "admin", &otp, true).await;
             (app, admin)

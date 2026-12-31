@@ -4637,6 +4637,13 @@ impl<S: Store + 'static> Deployer<S> {
             )
         });
         let secrets = self.open_secrets(context.space.id).await?;
+        let generated = match &context.job.environment {
+            Some(environment) => {
+                let given = [&secrets, &context.settings.env, &context.job.run.env];
+                self.generated_env(&space, environment, &given).await?
+            }
+            None => Default::default(),
+        };
         let address = self.primary_address(&context.space).await?;
         let galaxy = self.galaxy_of(&space).await?;
         let mut spec = run_spec(
@@ -4662,6 +4669,7 @@ impl<S: Store + 'static> Deployer<S> {
                     .clone()
                     .map(std::path::PathBuf::from),
                 secrets,
+                generated,
                 params,
                 variant: run.variant.clone(),
                 image: context.version.image_id.clone(),

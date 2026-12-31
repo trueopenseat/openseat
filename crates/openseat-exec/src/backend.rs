@@ -2097,15 +2097,20 @@ pub trait Environments: Send + Sync + 'static {
     /// What the kind refuses of a plan on an image, asked when the
     /// deployment is planned, before anything is planned on the image, so
     /// that the refusal has the plan's phase and the cause's code
-    /// (C138(10)). Nothing, for a kind that builds whatever it plans.
+    /// (C138(10)). Nothing, for a kind that builds whatever it plans. Stated
+    /// by every kind, so that a wrapper cannot forget to forward it.
     fn refused_on_image(
         &self,
         plan: &EnvironmentPlan,
         steps: &[openseat_types::plan::PlanStep],
-    ) -> Result<()> {
-        let _ = (plan, steps);
-        Ok(())
-    }
+    ) -> Result<()>;
+
+    /// Whether the backend, as it is installed now, can build the environment
+    /// of `plan` at all. Asked when the deployment is planned, before anything
+    /// is copied or fetched, so that the refusal has the plan's phase. `Ok`
+    /// for a kind that needs nothing for it but what `plan` checks. Stated by
+    /// every kind, so that a wrapper cannot forget to forward it.
+    fn able_to_build(&self, plan: &EnvironmentPlan) -> BoxFuture<'_, Result<()>>;
 
     /// Checks an uploaded program: the file `path` of the unpacked bundle, at
     /// most `max` bytes, against the sandbox its instances get (RS-26). The
@@ -2210,6 +2215,18 @@ pub fn cannot_resolve() -> Error {
 }
 
 impl Environments for EnvBuilder {
+    fn refused_on_image(
+        &self,
+        _: &EnvironmentPlan,
+        _: &[openseat_types::plan::PlanStep],
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn able_to_build(&self, _: &EnvironmentPlan) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// The `process` backend's way: a child process of the Hub. Tests
     /// that give the deployer a bare builder get this.
     fn resolve(&self, request: ResolveRequest, log: LogSink) -> BoxFuture<'_, Result<Resolved>> {
@@ -2290,10 +2307,22 @@ impl Environments for EnvBuilder {
 }
 
 /// `Environments` for a backend that owns an environment builder and
-/// resolves in its own way. Each kind invokes it in its own module.
+/// resolves in its own way. Each kind invokes it in its own module, with its
+/// `able_to_build` in the braces.
 macro_rules! environments_of_backend {
-    ($backend:ty) => {
+    ($backend:ty, { $($own:tt)* }) => {
         impl $crate::backend::Environments for $backend {
+            $($own)*
+
+            // Neither kind has images.
+            fn refused_on_image(
+                &self,
+                _: &openseat_types::plan::EnvironmentPlan,
+                _: &[openseat_types::plan::PlanStep],
+            ) -> openseat_types::error::Result<()> {
+                Ok(())
+            }
+
             fn plan(
                 &self,
                 plan: &openseat_types::plan::EnvironmentPlan,

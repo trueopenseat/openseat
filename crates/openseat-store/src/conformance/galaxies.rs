@@ -143,7 +143,10 @@ async fn everything(store: &HubStore, of: &Full) -> String {
         (
             store.space(id).await.unwrap(),
             store.list_access_rules(id).await.unwrap(),
-            store.list_secrets(id).await.unwrap(),
+            (
+                store.list_secrets(id).await.unwrap(),
+                store.generated_values(id).await.unwrap(),
+            ),
             store.space_hub(id).await.unwrap(),
             store.attachments(id).await.unwrap(),
             grants,
@@ -217,6 +220,10 @@ async fn every_write(
         store.change_secret_if(id, &secret(), true, T0 + 2)
     );
     write!("change_secrets", store.change_secrets(id, &[], T0 + 2));
+    write!(
+        "insert_generated_value_if_absent",
+        store.insert_generated_value_if_absent(&super::generated::generated(id, "MADE", b"x"))
+    );
     // The space's title, settings and access of its own.
     let mut now = fresh().await;
     now.title = Some("Changed again".to_owned());
@@ -991,6 +998,7 @@ const NOT_REFUSED: &[(&str, &[&str])] = &[
             "delete_role",
             "update_integration",
             "reseal_secret",
+            "reseal_generated_value",
             "reseal_integration_secret",
             "reseal_connection",
             "reseal_hook",
@@ -1650,6 +1658,7 @@ pub async fn the_upgrade_changes_no_space(store: HubStore, reopen: impl AsyncFnO
             "galaxies",
             "galaxy_members",
             "galaxy_volumes",
+            "space_generated_values",
             "space_offers",
             "volume_former_users",
             "volume_mounts"

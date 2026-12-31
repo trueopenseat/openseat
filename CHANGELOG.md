@@ -9,6 +9,24 @@ evaluation and development on a machine where every publisher is trusted.
 See the status in [docs/status.md](./docs/status.md) and the known
 limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
+### A value the Hub makes for a space
+
+- A space of the type `elixir` gets a `SECRET_KEY_BASE` that the Hub makes when
+  it is first needed. It is the same for every version, on every node, and is
+  never shown. A secret or a plain variable of that name is used in its place.
+  The answer of `GET /api/v1/spaces/{name}/secrets` has a new field,
+  `provided_by_hub`, with the name while the Hub's value is in use; it is left
+  out for every other space. See
+  [docs/content-types.md](./docs/content-types.md#elixir).
+- Migration 42 adds the table `space_generated_values` for such values, which
+  are kept sealed and are not among the space's secrets.
+  `openseat-hub rotate-keys` seals it again and says how many it did; it leaves
+  and names one that does not open, and goes on. The safeguards of an
+  unprotected backend do not count these values. The value goes with its space;
+  `db copy` and a backup carry it. What a node without this migration does
+  beside it is in
+  [docs/upgrade.md](./docs/upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-52e2).
+
 ### Elixir builds
 
 - A deployment can run a command of the new version once, before that
@@ -30,29 +48,31 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 - A build that is cancelled, or stopped by the deployment's time limit, no
   longer leaves its scratch directory until the Hub starts again. This is so
   for every kind of environment.
-- On a `process` backend the Hub builds an environment of `elixir_mix(...)`:
-  it fetches the packages that `mix.lock` names, then compiles them, the
-  project and its assets without a proxy, and keeps the release that
+- On a `systemd` or `process` backend the Hub builds an environment of
+  `elixir_mix(...)`: it fetches the packages that `mix.lock` names, then
+  compiles them, the project and its assets, and keeps the release that
   `mix release` makes. The limits are those of `[builds.elixir]`. A step that
-  fails says what to change, for example an asset tool that is not listed. On
-  a `systemd` backend such a deployment still ends with
-  `plan.tool_unavailable`.
+  fails says what to change, for example an asset tool that is not listed.
+- On a `systemd` backend the project's code runs in a unit without a network,
+  as a user of the build's own. `openseat-helper` must be of this release: with
+  an older one a deployment of Elixir ends in its plan with
+  `plan.tool_unavailable`, and the message names the helper. Upgrade it
+  together with the Hub.
 - The package and the image hold a new program,
   `/usr/lib/openseat/openseat-mix`. It fetches the packages of an Elixir
   build, checks them against `mix.lock` and unpacks them, in the first of the
-  build's two steps. No built-in content type uses it yet.
+  build's two steps.
 - `openseat-helper` can run the two steps of an Elixir build, each in a unit
   of its own: fetching without Elixir, and compiling without a way to the
   network. It accepts only a toolchain that `[[interpreters.elixir]]` lists
   and applies the limits of `[builds.elixir]`. The helper's protocol is now
-  version 10; requests for everything else are written as before. The Hub
-  does not ask for an Elixir build yet.
+  version 10; requests for everything else are written as before.
 - The built-in content type `elixir`, for Phoenix, Phoenix LiveView and Plug.
   `openseat init` offers it for a project whose `mix.lock` names `phoenix`,
-  `bandit` or `plug_cowboy`. It is planned and not built yet: a deployment
-  ends with `plan.tool_unavailable`. A slot is a session, and a space has one
-  instance unless it sets `max_instances`. `[runtime] migrate` names the
-  function that a deployment runs once. See [docs/content-types.md](./docs/content-types.md#elixir).
+  `bandit` or `plug_cowboy`. It is built on a `systemd` or `process` backend.
+  A slot is a session, and a space has one instance unless it sets
+  `max_instances`. `[runtime] migrate` names the function that a deployment
+  runs once. See [docs/content-types.md](./docs/content-types.md#elixir).
 - An instance of a release gets `RELEASE_TMP`, a private directory that is
   gone with the instance. A run in an Elixir environment gets one too, which
   is gone with the run.
@@ -60,6 +80,30 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   `setting(type = "string", allow_empty = True)`. This part is unstable.
 - An operator's own content type named `elixir` is no longer loaded, because
   the name is now that of a built-in type. Give it another name.
+
+### Refusals at plan
+
+- Fixed: content that a `podman` or `kubernetes` backend does not build, such
+  as Rust, Elixir, or a content type with build steps, was refused only after
+  the deployment's plan had succeeded. It is now refused in the plan, as
+  [docs/troubleshooting.md](./docs/troubleshooting.md#plantool_unavailable)
+  says.
+
+### Package repositories on another port than 443
+
+- A build reaches port 443 only, but `repositories.cargo`, `repositories.hex`
+  and the `index` of a `[[repositories.cargo_registries]]` entry may name
+  another port. A project that would fetch from such an address is now refused
+  before its build, with a message that names the key and says what to do:
+  serve the repository on port 443, for example behind a reverse proxy, or
+  vendor the packages of a Rust project. Such a build failed before too, later.
+  The Hub still starts with such an address, and a vendored Rust project
+  still builds.
+- `openseat-hub check` names each such key as a problem, once a Rust or an
+  Elixir toolchain is listed.
+- Fixed: when a build was refused a connection to another port, the message
+  asked the operator to add `<host>:<port>` to `repositories.allowed_hosts`,
+  which takes no port. It now says what helps.
 
 ### Published outputs on an installed Hub
 

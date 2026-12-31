@@ -47,8 +47,8 @@ shown.
 
 | What | Where | In `openseat-hub backup` |
 | --- | --- | --- |
-| The database: users, spaces, versions, settings, sealed secrets, events | `<data_dir>/hub.db` | yes |
-| The keys: one signs tokens and sessions, one seals secrets | `<keys_dir>/` | yes |
+| The database: users, spaces, versions, settings, sealed secrets, the sealed values the Hub made for spaces, events | `<data_dir>/hub.db` | yes |
+| The keys: one signs tokens and sessions, one seals the secrets and the values the Hub made for spaces | `<keys_dir>/` | yes |
 | The layout version of the data directory | `<data_dir>/layout_version` | yes |
 | Bundles, unpacked, read-only | `<data_dir>/bundles/` | no |
 | Each space's writable data directory | `<data_dir>/spaces/<space id>/data/` | no |
@@ -569,7 +569,8 @@ What happens, and what the test checks:
     give them one. Instances started after the upgrade keep their socket
     across later restarts of the Hub.
 *   **Secret keys.** `openseat-hub rotate-keys`, with the Hub stopped, adds
-    a key and encrypts every stored secret again under it. Keep the older
+    a key and encrypts every stored secret, and every value the Hub made for a
+    space, again under it. Keep the older
     keys while a backup made before the rotation may be restored.
 *   **The configuration and the keys are untouched**: content, owner, mode
     and time of change of every file under `/etc/openseat`, and owner and
@@ -1131,6 +1132,17 @@ without migration 41. A build from between the two writes no rows to the
 table: when it ends a mount, another node may allow a second writer too
 early. Do not run such a build beside this release; stop all of its nodes
 first.
+
+Migration 42 adds the table `space_generated_values`: values that the Hub
+makes for a space itself, such as the `SECRET_KEY_BASE` of a Phoenix
+application, sealed with the keys in `keys_dir`. It changes no row of another
+table. The first deployment of a space of the type `elixir` makes its value;
+without such a space the table stays empty. `db copy` and a backup carry it,
+`rotate-keys` seals its values again, and a value goes with its space. A build
+without this migration runs beside this one, but does not know the table. It
+can delete a space that has such a value, and the value goes too. Its
+`rotate-keys` leaves these values under the older key, and its `db copy`
+refuses the database: do these two with this release.
 
 A build of serial 1 can run beside this release only if it knows that a
 space may have an owner other than an account. The first builds of serial 1

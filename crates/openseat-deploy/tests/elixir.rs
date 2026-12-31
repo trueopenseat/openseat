@@ -127,6 +127,7 @@ async fn a_release_writes_its_settings_only_into_its_own_runtime_directory() {
                 ("MARK".to_owned(), mark.clone()),
             ]),
             secrets_revision: 1,
+            generated: BTreeMap::new(),
             image: None,
             volumes: Vec::new(),
         };

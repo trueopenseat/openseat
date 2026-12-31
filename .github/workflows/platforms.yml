@@ -98,6 +98,8 @@ jobs:
           /opt/openseat-rust/toolchain/bin/cargo --version
       # R is left out here: there are no pre-built R packages for aarch64,
       # and the R types are covered on x86_64. The skip is said by name.
+      # So are the tests of Elixir builds: scripts/install-elixir.sh pins the
+      # programs for Ubuntu on x86_64 alone.
       # OPENSEAT_HOST_WORK is outside the checkout, whose `.cargo` a Rust
       # build refuses to read.
       - name: Host tests
@@ -105,6 +107,7 @@ jobs:
           sudo --preserve-env=PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG
           env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup"
           OPENSEAT_SKIP_R_TESTS=1 OPENSEAT_TEST_CARGO=/opt/openseat-rust/toolchain/bin/cargo
+          OPENSEAT_SKIP_ELIXIR_TESTS=1
           OPENSEAT_HOST_WORK=/var/tmp/openseat-host-tests
           "OPENSEAT_TEST_PYTHON=$(ls -d /opt/openseat-python/cpython-3.13*/bin/python3.13 | head -1)"
           scripts/host-tests.sh --on-host
@@ -206,9 +209,12 @@ jobs:
       # The state is beside the checkout: outside it, as a Rust build refuses
       # to read its `.cargo`, and on the runner's disk, not on the container's
       # overlay, where a volume is another case.
+      # The tests of Elixir builds are left out: the Erlang that
+      # scripts/install-elixir.sh pins is built for Ubuntu.
       - name: Host tests in a systemd booted in namespaces
         run: >
           env OPENSEAT_SKIP_R_TESTS=1 OPENSEAT_TEST_CARGO=/opt/openseat-rust/toolchain/bin/cargo
+          OPENSEAT_SKIP_ELIXIR_TESTS=1
           "OPENSEAT_HOST_WORK=$(dirname "$GITHUB_WORKSPACE")/openseat-host-tests"
           "OPENSEAT_LEAVE_OUT_TESTS=a_hard_quota_stops_the_writer_on_ext4 a_hard_quota_stops_the_writer_on_xfs"
           "OPENSEAT_TEST_PYTHON=$(ls -d /opt/openseat-python/cpython-3.13*/bin/python3.13 | head -1)"

@@ -3,10 +3,13 @@
 
 #[path = "support/elixir.rs"]
 mod elixir;
+#[path = "support/elixir_project.rs"]
+mod elixir_project;
 #[path = "../../openseat-mix/tests/stand_in/mod.rs"]
 mod stand_in;
 
 use elixir::{TestElixir, elixir_toolchain};
+use elixir_project::{Started, copy, fixture, lockfile, names, packages, plan, put, small_project};
 use openseat_exec::backend::{BoxFuture, EnvironmentRef, LogSink};
 use openseat_exec::env::{
     BuildJob, BuildOutcome, BuildRunner, BuildSettings, ElixirLimits, EnvBuilder, LocalRunner,
@@ -17,76 +20,13 @@ use openseat_types::id::SpaceId;
 use openseat_types::paths::Layout;
 use openseat_types::plan::EnvironmentPlan;
 use stand_in::{Package, Repository};
-use std::io::{Read, Write};
+use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
+use std::os::unix::net::{SocketAddr, UnixListener};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures")
-        .join(name)
-}
-
-fn copy(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).unwrap();
-        }
-    }
-}
-
-fn put(root: &Path, path: &str, text: &str) {
-    let file = root.join(path);
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(file, text).unwrap();
-}
-
-/// The files beneath `dir` with their text, sorted by path.
-fn files(dir: &Path) -> Vec<(String, String)> {
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                walk(root, &path, out);
-            } else {
-                let name = path.strip_prefix(root).unwrap().to_string_lossy();
-                out.push((name.into_owned(), std::fs::read_to_string(&path).unwrap()));
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(dir, dir, &mut out);
-    out.sort();
-    out
-}
-
-/// A package of `elixir-packages`.
-fn package(name: &str) -> Package {
-    files(&fixture("elixir-packages").join(name))
-        .iter()
-        .fold(Package::new(name, "1.0.0"), |package, (path, text)| {
-            package.file(path, text)
-        })
-}
-
-/// The packages of the fixtures, each with its application.
-fn packages() -> Vec<(&'static str, Package)> {
-    vec![
-        ("greeting", package("greeting")),
-        ("tiny_erl", package("tiny_erl")),
-        ("tiny_http", package("tiny_http_ex")),
-    ]
-}
 
 /// The program of the fetch: beside the test programs where the workspace
 /// was built, else built once for this test program.
@@ -155,21 +95,6 @@ fn git_repository(dir: &Path, name: &str, files: &[(&str, &str)]) -> String {
         &["clone", "-q", "--bare", &work, &format!("{name}.git")],
     );
     git(Path::new(&work), &["rev-parse", "HEAD"])
-}
-
-fn hex_entry(app: &str, package: &Package) -> String {
-    let (name, version, sum) = (&package.name, &package.version, package.sha256());
-    // Mix takes the tool that builds a package from here.
-    let tool = if package.files.iter().any(|(path, _)| path == "mix.exs") {
-        "mix"
-    } else {
-        "rebar3"
-    };
-    // The inner checksum is of Hex's own; nothing of a build reads it.
-    format!(
-        "  \"{app}\": {{:hex, :{name}, \"{version}\", \"{}\", [:{tool}], [], \"hexpm\", \"{sum}\"}},\n",
-        "0".repeat(64)
-    )
 }
 
 /// A server for one test: its directory, its repository and its settings.
@@ -251,26 +176,13 @@ impl Server {
     }
 
     fn lock(&self, bundle: &Path, apps: &[&str], more: &str) {
-        let entries: String = self
-            .packages
-            .iter()
-            .filter(|(app, _)| apps.contains(app))
-            .map(|(app, package)| hex_entry(app, package))
-            .collect();
-        put(bundle, "mix.lock", &format!("%{{\n{entries}{more}}}\n"));
+        put(bundle, "mix.lock", &lockfile(&self.packages, apps, more));
     }
 
     /// A project of one file, `mix.exs` with these entries, and no package.
     fn small(&self, name: &str, project: &str, files: &[(&str, &str)]) -> PathBuf {
         let bundle = self.tmp.path().join(format!("bundle-{name}"));
-        put(
-            &bundle,
-            "mix.exs",
-            &format!(
-                "defmodule Small.MixProject do\n  use Mix.Project\n  def project, do: \
-                 [app: :small, version: \"0.1.0\"{project}]\nend\n"
-            ),
-        );
+        put(&bundle, "mix.exs", &small_project(project));
         for (path, text) in files {
             put(&bundle, path, text);
         }
@@ -310,82 +222,6 @@ impl Server {
             Ok(_) => panic!("it was built\n{log}"),
             Err(e) => e,
         }
-    }
-}
-
-fn plan(release: Option<&str>, assets: Option<&str>) -> EnvironmentPlan {
-    EnvironmentPlan::ElixirMix {
-        lockfile: "mix.lock".into(),
-        elixir: None,
-        tool_versions: None,
-        release: release.map(str::to_owned),
-        assets: assets.map(str::to_owned),
-    }
-}
-
-/// A started release, as an instance is started: `openseat-release start`
-/// with a socket and only the variables given.
-struct Started {
-    dir: tempfile::TempDir,
-    child: std::process::Child,
-}
-
-impl Started {
-    fn start(environment: &Path, variables: &[(&str, &str)]) -> Started {
-        let dir = tempfile::tempdir().unwrap();
-        let log = std::fs::File::create(dir.path().join("log")).unwrap();
-        let child = Command::new(environment.join("bin/openseat-release"))
-            .arg("start")
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("LANG", "C.UTF-8")
-            .env("HOME", dir.path())
-            .env("RELEASE_TMP", dir.path().join("release"))
-            .env("RELEASE_DISTRIBUTION", "none")
-            .env("OPENSEAT_SOCKET", dir.path().join("socket"))
-            .envs(variables.iter().copied())
-            .stdin(std::process::Stdio::null())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        Started { dir, child }
-    }
-
-    /// The body of `GET <path>`, with the first answer waited for.
-    fn get(&mut self, path: &str) -> String {
-        let socket = self.dir.path().join("socket");
-        let since = Instant::now();
-        let mut stream = loop {
-            match UnixStream::connect(&socket) {
-                Ok(stream) => break stream,
-                Err(e) => {
-                    let ended = self.child.try_wait().unwrap();
-                    assert!(
-                        ended.is_none() && since.elapsed() < Duration::from_secs(60),
-                        "the release does not answer ({e}, {ended:?}):\n{}",
-                        std::fs::read_to_string(self.dir.path().join("log")).unwrap()
-                    );
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-            }
-        };
-        write!(stream, "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
-        let mut answer = String::new();
-        stream.read_to_string(&mut answer).unwrap();
-        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
-        assert!(head.starts_with("HTTP/1.1 200"), "{path}: {answer}");
-        body.to_owned()
-    }
-}
-
-impl Drop for Started {
-    fn drop(&mut self) {
-        let _ = Command::new("kill")
-            .args(["-9", "--", &format!("-{}", self.child.id())])
-            .status();
-        let _ = self.child.wait();
     }
 }
 
@@ -534,17 +370,6 @@ fn replace(file: &Path, from: &str, to: &str) {
     }
 }
 
-fn names(dir: &Path, prefix: &str) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with(prefix))
-        .collect();
-    names.sort();
-    names
-}
-
 impl BuildRunner for Looking<'_> {
     async fn run(&self, job: &BuildJob) -> Result<BuildOutcome> {
         LocalRunner.run(job).await
@@ -641,11 +466,22 @@ async fn a_hostile_project_reaches_nothing() {
     // Something that does answer, so that a refusal means something.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    let socket = server.tmp.path().join("socket");
+    let _socket = UnixListener::bind(&socket).unwrap();
+    let abstract_name = format!("openseat-test-{}", SpaceId::new());
+    let address = SocketAddr::from_abstract_name(&abstract_name).unwrap();
+    let _abstract = UnixListener::bind_addr(&address).unwrap();
+    let file = server.tmp.path().join("file");
+    std::fs::write(&file, "text").unwrap();
     put(
         &bundle,
         "addresses",
-        &format!("listener 127.0.0.1 {port}\n"),
+        &format!(
+            "listener 127.0.0.1 {port}\nsocket unix {}\nabstract-socket unix @{abstract_name}\n",
+            socket.display()
+        ),
     );
+    put(&bundle, "files", &format!("file {}\n", file.display()));
     let runner = Looking::at(&server.repository);
     let (built, log) = server.build(&plan(None, None), &bundle, &runner).await;
     built.unwrap_or_else(|e| panic!("{e}\n{log}"));
@@ -660,7 +496,16 @@ async fn a_hostile_project_reaches_nothing() {
     }
     // Without a sandbox the project does connect to what listens: the refusal
     // above is the proxy's end, not the end of the network.
-    assert_eq!(count("hostile: connect to the listener: done"), 3, "{log}");
+    // So it does to the rest of its kind, which the sandbox refuses it.
+    for what in [
+        "connect to the listener",
+        "connect to the socket",
+        "connect to the abstract-socket",
+        "connect to itself",
+        "read the file",
+    ] {
+        assert_eq!(count(&format!("hostile: {what}: done")), 3, "{what}\n{log}");
+    }
     // The other attempts were made, and nothing is said here of their end.
     for what in [
         "read the Hub's secrets",

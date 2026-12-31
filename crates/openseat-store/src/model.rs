@@ -2255,6 +2255,18 @@ pub struct Secret {
     pub ciphertext: Vec<u8>,
 }
 
+/// A value the Hub made for a space, such as its `SECRET_KEY_BASE`: sealed
+/// as a secret is, and not one of the space's secrets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GeneratedValue {
+    pub space_id: SpaceId,
+    pub name: String,
+    pub created_at: Millis,
+    /// The key the value is encrypted with.
+    pub key_id: String,
+    pub ciphertext: Vec<u8>,
+}
+
 /// One change to a space's secrets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecretChange {

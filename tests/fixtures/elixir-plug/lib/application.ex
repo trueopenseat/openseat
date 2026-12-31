@@ -10,4 +10,8 @@ defmodule Hello.Application do
 
     Supervisor.start_link(children, strategy: :one_for_one, name: Hello.Supervisor)
   end
+
+  # Called when the application was stopped in order, and not when its
+  # process was killed.
+  def stop(_state), do: IO.puts("hello: stopped in order")
 end

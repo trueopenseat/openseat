@@ -571,6 +571,12 @@ impl Environments for Scripted {
     ) -> Result<openseat_types::plan::CheckedBinary> {
         Environments::check_binary(&*self.envs(), bundle_dir, path, max)
     }
+    fn able_to_build(
+        &self,
+        plan: &openseat_types::plan::EnvironmentPlan,
+    ) -> openseat_exec::backend::BoxFuture<'_, Result<()>> {
+        Environments::able_to_build(&self.fake, plan)
+    }
     fn refused_on_image(
         &self,
         plan: &openseat_types::plan::EnvironmentPlan,
@@ -1126,7 +1132,7 @@ impl Hub {
 
     /// A Hub process whose set has the host's backend, named `default`,
     /// and `others` beside it. It takes nothing for left to adopt.
-    fn on_set(
+    pub fn on_set(
         host: Host,
         config: DeployConfig,
         settings: BuildSettings,

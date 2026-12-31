@@ -364,8 +364,8 @@ A Rust web program, built by Cargo from `Cargo.lock`.
 ## `elixir`
 
 A web application made with Phoenix, Phoenix LiveView or Plug, built by Mix
-from `mix.lock` into a release. This release plans the type and does not
-build it yet: a deployment ends with `plan.tool_unavailable`.
+from `mix.lock` into a release. It is built on a `systemd` or `process`
+backend; on another one a deployment ends with `plan.tool_unavailable`.
 
 *   **Detects:** `mix.exs` and `mix.lock` at the top of the bundle, where
     `mix.lock` has an entry `phoenix`, `bandit` or `plug_cowboy`. The
@@ -437,6 +437,7 @@ instance gets:
 | `PHX_HOST` | The host of `OPENSEAT_URL` | yes |
 | `PHX_SERVER` | `true` | yes |
 | `LANG` | `C.UTF-8` | yes |
+| `SECRET_KEY_BASE` | 64 random characters that the Hub makes for the space; see below | yes |
 | `RELEASE_TMP` | A private directory that goes with the instance | no |
 | `RELEASE_DISTRIBUTION` | `none`: the instance opens no port for other Erlang nodes | no |
 | `ERL_CRASH_DUMP_BYTES` | `0`: no crash dump, which would hold the secrets | no |
@@ -482,6 +483,23 @@ again.
 
 A rollback, a restart, a rebuild and a change of settings or secrets do not
 run it. A rollback does not undo what it changed.
+
+**`SECRET_KEY_BASE`.** Phoenix signs its sessions with it. The Hub makes the
+value when the space first needs it and keeps it sealed, as it keeps secrets.
+It stays the same across versions, rollbacks and restarts, on every node, and
+when the space moves, so visitors stay signed in. Every instance gets it, and
+so does every run in an Elixir environment. The Hub never shows it, and it is
+not one of the space's secrets: it cannot be deleted, and an owner's approval
+stands when it is made. The answer of `GET /api/v1/spaces/{name}/secrets` has
+the name under `provided_by_hub` while it is in use.
+
+To use a value of your own, set a secret of that name with at least 64
+characters, such as the output of `mix phx.gen.secret`:
+`openseat secrets set SECRET_KEY_BASE`. A plain variable of that name in
+`[launch] env` works too, but everyone who may read the settings can read it.
+Visitors then sign in again. When the secret and the variable are removed, the
+Hub's value is used again, the same one as before; so after the Hub's value was
+exposed, keep the secret.
 
 **Programs without cookies.** A session is recognised by its cookie. A
 program that calls the application and does not keep the cookie takes a new

@@ -99,6 +99,18 @@ count them and name their spaces, so that the operator replaces them.
 A `process` Hub whose configuration file its own user can change lets
 content set `allow_unprotected`; `check` warns of it.
 
+The safeguards leave out one kind of sealed value on purpose: those the Hub
+makes for a space itself (`space_generated_values`, such as the
+`SECRET_KEY_BASE` of a Phoenix application).
+They neither stop the start (`Stored::of` and `safeguard_facts`) nor hold a
+space back from a move (`unprotected_refusal` in `moving.rs`), and no warning
+counts them. They are not entrusted to the Hub by anyone and open nothing
+outside their application, and a `process` Hub that counted them would not
+start again after it had made one. What is accepted with this: content on an
+unprotected backend can read such a value and forge sessions of that
+application. A reader should look at whether a value the Hub makes ever opens
+more than that.
+
 **Not read by either reading:** connecting to an instance without
 following links (stage 4, piece 4.3-A, C74). Found while designing the
 `podman` backend, from the code, not from an exploit. Every kind reaches
@@ -1838,7 +1850,20 @@ build script left.
     units under systemd 255 booted in namespaces, with Elixir 1.18 and Erlang
     27 and a project with nine packages. CPU, memory and process limits are
     not enforced there, and the packaged unit file of the helper was not used.
-*   No host test starts these units yet.
+
+### Tested through the Hub
+
+`host_elixir.rs` of `openseat-exec` builds through the real helper. A hostile
+project tries, in three commands of the compile, listeners of the host on TCP
+and on Unix sockets, the helper's socket, the place of the build's proxy, an
+address outside, and files of the Hub, of another space and of another build.
+The test reaches each itself (but the address outside and the ended proxy),
+the project reaches none, and it does reach a listener of its own.
+
+The status of the compile unit names the command that failed. The project's
+code can end the unit with another command's status, for example by leaving the
+wrong files for the last one: this chooses the words of a message and nothing
+else. A status that is no command's gives a message that blames none.
 
 ## An Elixir build on the `process` backend (2026-12-31)
 

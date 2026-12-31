@@ -18,7 +18,9 @@ use super::{
 use crate::backend::{BoxFuture, EnvKind, EnvironmentSpec, Interpreter, LogSink};
 use openseat_types::config::ElixirToolName;
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::helper_protocol::{BuildPhase, ElixirStart};
+use openseat_types::helper_protocol::{
+    BuildPhase, ELIXIR_COMPILE_STEPS, ElixirStart, failed_build_step,
+};
 use openseat_types::id::{BuildId, SpaceId};
 use openseat_types::plan::{EnvironmentPlan, MIX_LOCKFILE, mix_options_refused};
 use serde::Serialize;
@@ -117,7 +119,11 @@ impl EnvBuilder {
         let lockfile = super::lockfile_in_bundle(bundle_dir, MIX_LOCKFILE)?;
         let text = super::read_lockfile(&lockfile)?;
         let lock = mix_lock::read(&text)?;
-        let hosts = lock.check(&self.settings.hex_repository, &self.settings.allowed_hosts)?;
+        let hosts = lock.check(
+            &self.settings.hex_repository,
+            &self.settings.allowed_hosts,
+            &self.settings.proxy_ports,
+        )?;
 
         let listed = elixir_toolchain::choose(
             elixir.as_deref(),
@@ -231,15 +237,17 @@ pub(super) fn not_installed(program: &Path, e: &std::io::Error) -> Option<Error>
     (e.kind() == std::io::ErrorKind::NotFound
         && program.file_name()? == "openseat-mix"
         && !program.exists())
-    .then(|| {
-        Error::new(
-            ErrorCode::PlanToolUnavailable,
-            format!(
-                "the installation of the Hub is not complete: its program `{}` is not there. The operator installs the release again",
-                program.display()
-            ),
-        )
-    })
+    .then(|| not_complete(program))
+}
+
+fn not_complete(program: &Path) -> Error {
+    Error::new(
+        ErrorCode::PlanToolUnavailable,
+        format!(
+            "the installation of the Hub is not complete: its program `{}` is not there. The operator installs the release again",
+            program.display()
+        ),
+    )
 }
 
 /// What the messages say of an Elixir build.
@@ -248,6 +256,7 @@ const ELIXIR: Kind = Kind {
     keys: "builds.elixir",
     less_memory: "Remove large dependencies",
     less_disk: "Remove large dependencies or files",
+    peak_of_each: true,
 };
 
 /// The directories of an Elixir build beneath its scratch directory.
@@ -600,6 +609,30 @@ impl Step {
             place + 1
         })
     }
+
+    /// The place of this step among the commands that ran: what [`Step::at`]
+    /// takes. `None` for the assets of a build without any.
+    fn place(self, assets: bool) -> Option<usize> {
+        (0..=ELIXIR_COMPILE_STEPS).find(|place| Step::at(*place, assets) == Some(self))
+    }
+}
+
+/// The end of a build unit, `outcome`, with the place of the command that
+/// failed. The compile unit's status names the command (`BuildPhase::Compile`).
+/// Any other status is of none of them: the unit could not be made, or was
+/// ended from outside or by the project's code. Its place is one after the
+/// last command.
+pub(crate) fn command_of_unit(outcome: BuildOutcome, job: &BuildJob) -> BuildOutcome {
+    match (outcome, &job.elixir) {
+        (BuildOutcome::Failed { code, .. }, Some(start)) if start.phase == BuildPhase::Compile => {
+            let place = failed_build_step(code, ELIXIR_COMPILE_STEPS)
+                .and_then(Step::numbered)
+                .and_then(|step| step.place(start.assets.is_some()))
+                .unwrap_or(job.steps.len() + 1);
+            BuildOutcome::Failed { step: place, code }
+        }
+        (outcome, _) => outcome,
+    }
 }
 
 /// The codes `openseat-mix` ends with. Nothing else that it, or a line that
@@ -628,6 +661,40 @@ fn last_command(tail: &str) -> &str {
         .max()
         .and_then(|at| tail[at + 1..].split_once('\n'))
         .map_or(tail, |(_, rest)| rest)
+}
+
+/// [`last_command`] for the log of a unit, in which the helper's watch ends
+/// the output of each command with a line of its own.
+fn last_command_of_unit(tail: &str) -> &str {
+    let of_watch = |line: &str| line.starts_with(two_phase::PEAK_LINE);
+    let text = tail.trim_end();
+    let (before, last) = text.rsplit_once('\n').unwrap_or(("", text));
+    // Without its line at the end, the watch of this command was killed.
+    let text = if of_watch(last) { before } else { text };
+    let mut begins = 0;
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        at += line.len();
+        if of_watch(line) {
+            begins = at;
+        }
+    }
+    &text[begins..]
+}
+
+/// The error of a compile unit whose end names none of its commands.
+fn unit_failure(code: Option<i32>, tail: &str) -> Error {
+    let how = code.map_or_else(
+        || "by a signal".to_owned(),
+        |code| format!("with the status {code}"),
+    );
+    Error::new(
+        ErrorCode::RestorePackageBuildFailed,
+        format!(
+            "the compile of the Elixir build ended before its commands were done, {how}. If the log shows no error of the project, the operator looks at the log of `openseat-helper`. The end of the build log:\n{}",
+            last_lines(tail)
+        ),
+    )
 }
 
 /// The error in the last line of `openseat-mix` in the log.
@@ -862,10 +929,6 @@ pub(super) async fn build(
     runner: &impl super::BuildRunner,
     lease: &super::Lease,
 ) -> Result<()> {
-    // The Hub does not ask the helper for one yet.
-    if runner.sandboxed() {
-        return Err(not_built_yet());
-    }
     let missing = |what: &str| {
         Error::new(
             ErrorCode::PlanScriptError,
@@ -875,10 +938,19 @@ pub(super) async fn build(
     let elixir = spec.elixir.as_ref().ok_or_else(|| missing("Elixir part"))?;
     let bundle = spec.bundle.as_deref().ok_or_else(|| missing("bundle"))?;
     let settings = &builder.settings;
+    // A unit without it is not started, and systemd says no more than that.
+    // The helper takes the one beside itself, from the same package.
+    if runner.sandboxed() && !settings.mix_program.exists() {
+        return Err(not_complete(&settings.mix_program));
+    }
 
     // The lockfile is read and checked again for what is built.
     let lock = mix_lock::read(&super::read_lockfile(&spec.lockfile)?)?;
-    let hosts = lock.check(&settings.hex_repository, &settings.allowed_hosts)?;
+    let hosts = lock.check(
+        &settings.hex_repository,
+        &settings.allowed_hosts,
+        &settings.proxy_ports,
+    )?;
     let packages = lock.hex.len() + lock.git.len();
 
     let dirs = Scratch::of(build_dir);
@@ -942,8 +1014,8 @@ pub(super) async fn build(
     let fetch = proxy
         .as_ref()
         .and_then(|proxy| fetch_job(spec, build_dir, proxy.port(), settings, log_path));
-    let compile =
-        compile_job(spec, build_dir, env_dir, settings, log_path).ok_or_else(not_built_yet)?;
+    let compile = compile_job(spec, build_dir, env_dir, settings, log_path)
+        .ok_or_else(built_in_two_phases)?;
     let fetched = |started: Instant| {
         let line = if packages == 0 {
             format!("fetch    none: `{MIX_LOCKFILE}` names no package")
@@ -977,10 +1049,16 @@ pub(super) async fn build(
             ));
         }
         BuildOutcome::Failed { step, code } => {
-            let step = Step::at(*step, elixir.assets.is_some()).unwrap_or(Step::Finish);
-            let tail = super::log_tail(log_path, TAIL);
-            let tail = last_command(&tail);
-            return Err(elixir_failure(step, *code, elixir, tail, &ended.report));
+            let tail = ended.tail(log_path, TAIL);
+            let tail = if runner.sandboxed() {
+                last_command_of_unit(&tail)
+            } else {
+                last_command(&tail)
+            };
+            return Err(match Step::at(*step, elixir.assets.is_some()) {
+                Some(step) => elixir_failure(step, *code, elixir, tail, &ended.report),
+                None => unit_failure(*code, tail),
+            });
         }
     }
 
@@ -992,12 +1070,13 @@ pub(super) async fn build(
     phases.finish(&builder.platform)
 }
 
-/// What a sandboxed backend says of an Elixir environment until the Hub asks
-/// its helper for one.
-pub(crate) fn not_built_yet() -> Error {
+/// What the ways of building that are not [`build`]'s say of an Elixir
+/// environment. None is asked for one: a backend that does not build it
+/// refuses it at plan.
+pub(crate) fn built_in_two_phases() -> Error {
     Error::new(
         ErrorCode::PlanToolUnavailable,
-        "this release does not build Elixir environments on a `systemd` backend yet",
+        "an Elixir environment is built in two phases, on a `systemd` or `process` backend alone",
     )
 }
 
@@ -1303,6 +1382,42 @@ mod tests {
         }
     }
 
+    /// A build reaches port 443 only, so an address with another port could
+    /// not be fetched from. It is said before the build.
+    #[test]
+    fn a_hex_repository_on_another_port_is_refused_at_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        let mut settings = settings(tmp.path());
+        settings.allowed_hosts = vec!["hex.example.test".into(), "git.example".into()];
+        let planned = |settings: &BuildSettings| {
+            builder(tmp.path(), settings.clone()).plan(&plan(), &root, space())
+        };
+        settings.hex_repository = "https://hex.example.test:8443/hex".into();
+        let e = planned(&settings).unwrap_err();
+        assert_eq!(e.code, ErrorCode::RestoreRepositoryDenied, "{e}");
+        for part in [
+            "`repositories.hex` is `https://hex.example.test:8443/hex`",
+            "a build reaches port 443 only",
+            "reverse proxy",
+        ] {
+            assert!(e.message.contains(part), "{part}: {e}");
+        }
+        assert!(!e.message.contains("vendor"), "{e}");
+        // Where the build's proxy serves the port, as in the tests of builds.
+        let mut served = settings.clone();
+        served.proxy_ports = vec![8443];
+        planned(&served).unwrap();
+        settings.hex_repository = "https://hex.example.test:443/hex".into();
+        planned(&settings).unwrap();
+        // Nothing comes from Hex: its address does not matter.
+        settings.hex_repository = "https://hex.example.test:8443/hex".into();
+        let text = lock(true);
+        let only_git: Vec<&str> = text.lines().filter(|l| !l.contains(":hex")).collect();
+        put(&root, "mix.lock", &only_git.join("\n"));
+        planned(&settings).unwrap();
+    }
+
     #[test]
     fn what_a_build_could_not_use_is_refused_at_plan() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1377,34 +1492,6 @@ mod tests {
             .plan_in_image(&plan(), &root, space(), "sha256:ab")
             .unwrap_err();
         assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{e}");
-    }
-
-    /// Until the Hub asks the helper for the build (the next piece of EL3), `prepare` says
-    /// so for a sandboxed backend, starts nothing and leaves no environment.
-    #[tokio::test]
-    async fn a_sandboxed_backend_does_not_build_elixir_yet() {
-        struct NoBuild;
-        impl BuildRunner for NoBuild {
-            fn sandboxed(&self) -> bool {
-                true
-            }
-
-            async fn run(&self, _job: &BuildJob) -> Result<BuildOutcome> {
-                panic!("a build was started");
-            }
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let root = bundle(tmp.path());
-        let b = builder(tmp.path(), settings(tmp.path()));
-        let spec = b.plan(&plan(), &root, space()).unwrap();
-        let key = spec.key.clone();
-        let e = b
-            .prepare(spec, LogSink::discard(), &NoBuild)
-            .await
-            .unwrap_err();
-        assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{e}");
-        assert!(e.message.contains("does not build Elixir"), "{e}");
-        assert!(b.record(&key).is_none());
     }
 
     /// `openseat-mix` is a program apart. What the Hub writes for it is read
@@ -1748,6 +1835,177 @@ mod tests {
             let spec = b.plan(&plan(), &root, space()).unwrap();
             leaves_no_scratch(b, spec, at).await;
         }
+    }
+
+    /// Stands for a `systemd` backend: the unit's output is in the log, with
+    /// the watch's line at the end of each command, and the runner says what
+    /// the unit's status meant.
+    struct Units {
+        log: PathBuf,
+        output: String,
+        ends: BuildOutcome,
+    }
+
+    impl BuildRunner for Units {
+        fn sandboxed(&self) -> bool {
+            true
+        }
+
+        async fn run(&self, _: &BuildJob) -> Result<BuildOutcome> {
+            unreachable!()
+        }
+
+        async fn run_two_phases(
+            &self,
+            _: Option<&BuildJob>,
+            compile: &BuildJob,
+            close: BoxFuture<'_, Result<()>>,
+        ) -> Result<BuildOutcome> {
+            close.await?;
+            let mut log = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.log)
+                .unwrap();
+            log.write_all(self.output.as_bytes()).unwrap();
+            // The hand-over of the helper.
+            let finish = compile.steps.last().unwrap();
+            put(Path::new(&finish.args[1]), "bin/openseat-release", "x");
+            Ok(self.ends.clone())
+        }
+    }
+
+    /// Builds the bundle on [`Units`]: the end, and the log.
+    async fn on_units(
+        plan: &EnvironmentPlan,
+        output: &str,
+        ends: BuildOutcome,
+    ) -> (Result<()>, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        put(&root, "mix.lock", "%{\n}\n");
+        let mut settings = settings(tmp.path());
+        put(tmp.path(), "openseat-mix", "");
+        settings.mix_program = tmp.path().join("openseat-mix");
+        let b = builder(tmp.path(), settings);
+        let spec = b.plan(plan, &root, space()).unwrap();
+        let log = crate::logs::build_log(&b.layout, spec.build_id);
+        let runner = Units {
+            log: log.clone(),
+            output: output.to_owned(),
+            ends,
+        };
+        let built = b.prepare(spec, LogSink::discard(), &runner).await;
+        // Read-only when it is finished; the directory of the test goes.
+        let _ = std::process::Command::new("chmod")
+            .args(["-R", "u+w"])
+            .arg(tmp.path())
+            .status();
+        (
+            built.map(|_| ()),
+            std::fs::read_to_string(log).unwrap_or_default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_peak_of_a_sandboxed_build_is_the_largest_of_its_commands() {
+        let output = "openseat: peak scratch 1073741824\nopenseat: peak scratch 3221225472\n\
+                      openseat: peak scratch 2147483648\n";
+        let (built, log) = on_units(&plan(), output, BuildOutcome::Succeeded).await;
+        built.unwrap();
+        assert!(log.contains("; peak scratch 3 GiB"), "{log}");
+    }
+
+    /// The same words as on `process`, from the output of the command that
+    /// failed and of no other.
+    #[tokio::test]
+    async fn a_failed_command_of_a_unit_is_named_with_its_advice() {
+        let failed = |step, code| BuildOutcome::Failed { step, code };
+        // Of the first command nothing but its own words.
+        let output = format!("** (RuntimeError) broken\n{}", "openseat: peak scratch 2\n");
+        let failed_first = failed(1, Some(91));
+        let (built, _) = on_units(&plan(), &output, failed_first).await;
+        let e = built.unwrap_err();
+        assert!(e.message.contains("`mix deps.compile` of the"), "{e}");
+        assert!(e.message.contains("(RuntimeError) broken"), "{e}");
+        assert!(!e.message.contains("network closed"), "{e}");
+        let before = "make: gcc: No such file or directory\nopenseat-mix: restore.disk_low: x\n\
+                      openseat: peak scratch 1\n";
+        let peak = "openseat: peak scratch 2\n";
+        for (plan, place, output, code, words) in [
+            (
+                plan(),
+                2,
+                "** (CompileError) lib/a.ex",
+                ErrorCode::RestorePackageBuildFailed,
+                "`mix compile` of the Elixir build failed: A build has no network",
+            ),
+            (
+                with("assets", "assets.deploy"),
+                3,
+                "The task \"assets.deploy\" could not be found",
+                ErrorCode::RestorePackageBuildFailed,
+                "the project has no Mix task `assets.deploy`",
+            ),
+            (
+                plan(),
+                3,
+                "but there are multiple releases",
+                ErrorCode::RestorePackageBuildFailed,
+                "`mix release` of the Elixir build failed: the project has several releases",
+            ),
+            (
+                plan(),
+                4,
+                "openseat-mix: restore.package_build_failed: there are two releases",
+                ErrorCode::RestorePackageBuildFailed,
+                "there are two releases",
+            ),
+            (
+                plan(),
+                5,
+                "openseat-helper: the directory is another one",
+                ErrorCode::RestorePackageBuildFailed,
+                "ended before its commands were done",
+            ),
+        ] {
+            let status = Some(90);
+            let output = format!("{before}{output}\n{peak}");
+            let (built, _) = on_units(&plan, &output, failed(place, status)).await;
+            let e = built.unwrap_err();
+            assert_eq!(e.code, code, "{e}");
+            assert!(e.message.contains(words), "no `{words}` in\n{e}");
+            assert!(!e.message.contains("gcc"), "of another command: {e}");
+            assert!(!e.message.contains("peak scratch"), "{e}");
+        }
+        // The project's code killed the watch: no line of it at the end.
+        let output = format!("{before}the last words\n");
+        let (built, _) = on_units(&plan(), &output, failed(5, None)).await;
+        let e = built.unwrap_err();
+        assert!(e.message.contains("by a signal"), "{e}");
+        assert!(e.message.contains("the log of `openseat-helper`"), "{e}");
+        assert!(e.message.contains("the last words"), "{e}");
+        assert!(!e.message.contains("gcc"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_sandboxed_build_without_openseat_mix_says_so_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        let mut settings = settings(tmp.path());
+        settings.mix_program = tmp.path().join("openseat-mix");
+        let b = builder(tmp.path(), settings);
+        let spec = b.plan(&plan(), &root, space()).unwrap();
+        let runner = Units {
+            log: PathBuf::new(),
+            output: String::new(),
+            ends: BuildOutcome::Succeeded,
+        };
+        let e = b
+            .prepare(spec, LogSink::discard(), &runner)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanToolUnavailable);
+        assert!(e.message.contains("installation of the Hub"), "{e}");
     }
 
     #[test]

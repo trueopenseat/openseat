@@ -1196,6 +1196,14 @@ impl Environments for KubernetesBackend {
             image,
         )
     }
+    // What the kind does not build is refused by `refused_on_image`.
+    fn able_to_build(
+        &self,
+        _: &openseat_types::plan::EnvironmentPlan,
+    ) -> crate::backend::BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn refused_on_image(&self, plan: &EnvironmentPlan, steps: &[PlanStep]) -> Result<()> {
         crate::env::refuse_programs(plan, "kubernetes")?;
         if self.stand_in().is_none() && !steps.is_empty() {
