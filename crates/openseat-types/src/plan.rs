@@ -360,6 +360,57 @@ pub fn mix_name_refused(what: &str, text: &str) -> Option<String> {
     })
 }
 
+/// Whether `text` can be a version or a constraint such as `>=3.11, <3.14`.
+pub fn is_version_constraint(text: &str) -> bool {
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b".*,<>=!~ ".contains(&b);
+    (1..=64).contains(&text.len()) && text.bytes().all(allowed)
+}
+
+/// At most the first 64 characters of `text`, escaped, for a message.
+fn shortened(text: &str) -> String {
+    let start: String = text.chars().take(64).collect();
+    start.escape_default().to_string()
+}
+
+/// Why `text` cannot be the `elixir` of an `elixir_mix` plan, or `None`.
+pub fn elixir_version_refused(text: &str) -> Option<String> {
+    (!is_version_constraint(text))
+        .then(|| format!("`elixir` is `{}`, which is not a version", shortened(text)))
+}
+
+/// Why `text` cannot be what `.tool-versions` gives for `elixir`, or `None`.
+///
+/// It is one word, which may also be a form that names no release, such as
+/// `ref:v1.18.2`. Such a one is refused later, with the versions the server
+/// lists.
+pub fn tool_versions_refused(text: &str) -> Option<String> {
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b".-_+:/".contains(&b);
+    if (1..=64).contains(&text.len()) && text.bytes().all(allowed) {
+        return None;
+    }
+    Some(format!(
+        "`.tool-versions` gives `{}` for `elixir`, which is not a version: write one such as \
+         `1.18.4` or `1.18.4-otp-27`",
+        shortened(text)
+    ))
+}
+
+/// Why the options of an `elixir_mix` plan cannot be used, or `None`: the
+/// first fault of [`elixir_version_refused`], [`tool_versions_refused`] and
+/// [`mix_name_refused`]. For a plan that no definition of this process made.
+pub fn mix_options_refused(
+    elixir: Option<&str>,
+    tool_versions: Option<&str>,
+    release: Option<&str>,
+    assets: Option<&str>,
+) -> Option<String> {
+    elixir
+        .and_then(elixir_version_refused)
+        .or_else(|| tool_versions.and_then(tool_versions_refused))
+        .or_else(|| release.and_then(|name| mix_name_refused("release", name)))
+        .or_else(|| assets.and_then(|name| mix_name_refused("assets", name)))
+}
+
 /// The longest path of an uploaded program in its bundle, in bytes.
 pub const MAX_UPLOADED_PATH: usize = 512;
 
@@ -1313,6 +1364,50 @@ mod tests {
         // Only the name of a task has dots.
         assert_eq!(mix_name_refused("assets", "assets.deploy"), None);
         assert!(mix_name_refused("release", "assets.deploy").is_some());
+    }
+
+    #[test]
+    fn the_versions_of_an_elixir_plan_are_a_constraint_and_one_word() {
+        let long = "1".repeat(65);
+        for good in ["1", "1.18.4", ">=1.17, <2", "==1.18.*", &long[..64]] {
+            assert_eq!(elixir_version_refused(good), None, "{good}");
+        }
+        for bad in ["", "1.18`", "1.18\n", "1.18-otp-27", "é", &long] {
+            let why = elixir_version_refused(bad).unwrap_or_else(|| panic!("{bad:?}"));
+            assert!(why.contains("`elixir`"), "{why}");
+            assert!(!why.contains(['\n', 'é']) && why.len() < 200, "{why}");
+        }
+        for good in [
+            "1.18.2-otp-27",
+            "ref:v1.18.2",
+            "main",
+            "path:/x_y+z",
+            &long[..64],
+        ] {
+            assert_eq!(tool_versions_refused(good), None, "{good}");
+        }
+        for bad in ["", "1.18 1.17", "elixir 1.18\n", "1.18`", "é", &long] {
+            let why = tool_versions_refused(bad).unwrap_or_else(|| panic!("{bad:?}"));
+            assert!(why.contains("`.tool-versions`"), "{why}");
+            assert!(!why.contains(['\n', 'é']) && why.len() < 250, "{why}");
+        }
+        // The four together: the first fault is said.
+        assert_eq!(mix_options_refused(None, None, None, None), None);
+        let some = Some("a.b");
+        assert_eq!(
+            mix_options_refused(Some("1.18"), Some("1.18-otp-27"), Some("a"), some),
+            None
+        );
+        for (options, names) in [
+            ([Some("`"), None, None, None], "`elixir`"),
+            ([None, Some("`"), None, None], "`.tool-versions`"),
+            ([None, None, some, None], "`release`"),
+            ([None, None, None, Some("-e")], "`assets`"),
+        ] {
+            let [elixir, tool_versions, release, assets] = options;
+            let why = mix_options_refused(elixir, tool_versions, release, assets).unwrap();
+            assert!(why.contains(names), "{why}");
+        }
     }
 
     #[test]
