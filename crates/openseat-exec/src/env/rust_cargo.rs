@@ -775,6 +775,7 @@ fn job_of(
         disk_limit: None,
         watch: None,
         rust: Some(rust_start(rust, phase)),
+        elixir: None,
     }
 }
 
@@ -2350,6 +2351,7 @@ mod tests {
             disk_limit: None,
             watch: None,
             rust: None,
+            elixir: None,
         }
     }
 

@@ -2817,12 +2817,14 @@ name = "openseat-exec"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "http-body-util",
  "hyper",
  "hyper-util",
  "object",
  "openseat-agent",
  "openseat-exec",
+ "openseat-mix",
  "openseat-shim",
  "openseat-types",
  "rcgen",
@@ -2832,6 +2834,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "tempfile",
  "time",
  "tokio",
