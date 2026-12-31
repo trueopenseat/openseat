@@ -1249,7 +1249,7 @@ jobs:
           shared-key: release
           save-if: false
       - name: Build the Hub and the client
-        run: cargo build --release --locked -p openseat-hub -p openseat-cli
+        run: cargo build --release --locked -p openseat-hub -p openseat-cli -p openseat-mix
       - name: Build the image
         run: scripts/build-image.sh --out dist-image
       - name: Test the image

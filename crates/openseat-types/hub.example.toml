@@ -231,6 +231,8 @@ allowed_hosts = ["pypi.org", "files.pythonhosted.org"]
 # r = "https://cran.example.com"
 # The platform part of a binary repository path.
 r_platform = "noble"
+# The Hex repository of Elixir builds. Its host must be in allowed_hosts.
+#   hex = "https://repo.hex.pm"
 
 # Installed interpreters. At least one in total.
 [[interpreters.python]]
@@ -350,6 +352,31 @@ poll_interval = "5m"
 # Following stops when the person who set it up has not signed in, in
 # person, for this long.
 follow_max_idle = "90d"
+
+# Elixir applications: an Elixir with its Erlang and with Hex and Rebar, and
+# the tools that build a project's assets, all installed by the operator. The
+# values of [elixir] and [builds.elixir] are the defaults. See
+# docs/configuration.md.
+#   [[interpreters.elixir]]
+#   version = "1.18.4"
+#   path = "/opt/elixir/1.18.4/bin/elixir"
+#   erlang = "/opt/erlang/27.3.4"    # the directory with bin/erl
+#   mix_home = "/opt/elixir/mix-1.18"   # with Hex and Rebar
+#
+#   [[elixir.tools]]
+#   name = "tailwind"                # or "esbuild"
+#   version = "4.3.3"
+#   path = "/opt/elixir/tools/tailwindcss-4.3.3"
+#
+#   [elixir]
+#   migrate_timeout = "10m"          # how long a migration may take
+#
+#   [builds.elixir]
+#   timeout = "30m"
+#   memory = "4GiB"
+#   cpu = 4
+#   disk = "10GiB"                   # the most a build may write
+#   concurrent = 1
 
 # Whether a publisher may bring a finished program instead of source. The
 # publisher's role needs `space.deploy_binary` as well.
