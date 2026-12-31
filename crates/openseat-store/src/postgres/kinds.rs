@@ -468,6 +468,13 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Guard::First(spaces::LOCK_SPACE),
     ),
     ("delete_foreign_bundle", Kind::R, Guard::None),
+    // generated.rs
+    (
+        "insert_generated_value_if_absent",
+        Kind::S,
+        Guard::First(spaces::LOCK_SPACE),
+    ),
+    ("reseal_generated_value", Kind::R, Guard::None),
     // hub_socket.rs
     ("put_attachment", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     (

@@ -108,7 +108,9 @@ is asked again in
 ## On a test installation
 
 A Hub with an *unprotected* backend holds no integration, connection or
-secret, and hands out no token. A backend is unprotected when content on
+secret, and hands out no token. (A [value the Hub
+made](troubleshooting.md#safeguardsbackend_unprotected) for a space is not
+counted as a secret here.) A backend is unprotected when content on
 it could read what the Hub's user reads: the testing-only `process`
 backend always, and a `systemd` backend whose probe found
 `distinct_identity` missing or partial, or `fs_isolation` missing. The
@@ -137,9 +139,10 @@ loopback `server.listen` and `server.hub_host = "localhost"`. With it,
 every publisher gets every external token. Every start logs a warning.
 
 `openseat-hub rotate-keys`, run while the Hub is stopped, adds a secret key
-and encrypts every stored secret again under it: space secrets, client
-secrets and connection tokens. Tokens that do not decrypt are left as they
-are and reported; their users connect again.
+and encrypts every stored secret and every value the Hub made for a space again
+under it. The secrets are space secrets, client secrets, connection tokens, and
+those of push hooks and notifications. Tokens that do not decrypt are left as
+they are and reported; their users connect again.
 
 ## The Hub's calls to services
 
