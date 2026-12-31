@@ -429,6 +429,28 @@ umbrella project do not read `PHX_HOST`. Such a project also adds
 without it LiveView refuses the visitors' WebSocket. A space with more than
 one address lists them in `check_origin`.
 
+**A database in a file.** What `mix phx.new --database sqlite3` generates
+stops at start when `DATABASE_PATH` is not set. Give it a file in the space's
+data directory, which every version of the space keeps, in
+`config/runtime.exs`:
+
+```elixir
+database_path =
+  System.get_env("DATABASE_PATH") ||
+    Path.join(System.fetch_env!("OPENSEAT_DATA_DIR"), "hello.db")
+```
+
+Such a project changes its tables by itself: its `application.ex` runs the
+migrations whenever a release starts.
+
+**HTTPS.** What Phoenix generates in `config/prod.exs` (`force_ssl`) sends a
+visitor of plain HTTP to `https`. The Hub tells the application how the visitor
+came. Behind a proxy that ends TLS, the proxy must send
+`X-Forwarded-Proto: https` and be listed in the Hub's
+[`server.trusted_proxies`](./configuration.md#server); else the browser is sent
+from `https` to `https` without end. On a Hub that serves plain HTTP only, take
+`force_ssl` out.
+
 **Variables.** Besides the [common ones](./project-file.md#launch), an
 instance gets:
 
