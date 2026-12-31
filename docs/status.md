@@ -94,6 +94,12 @@ from source, or build the package yourself.
     ([docs/schedules.md](./schedules.md)). Tested with a clock the
     tests move: a Hub stopped across firings, a clock set forward and back,
     clock changes, and two schedulers on one database. One Hub node only.
+*   **Elixir applications work: Phoenix, LiveView and Plug.** The Hub builds
+    a project from `mix.lock` on a `systemd` or `process` backend, can change
+    its database before a new version starts, and gives it the key of its
+    sessions ([docs/phoenix.md](./phoenix.md)). Tested in Chromium with a
+    project of Phoenix 1.8 and SQLite, on both backends; the change of the
+    database in the browser, and PostgreSQL, on `process` only.
 
 Before it is used for code you do not trust, know what has **not** been
 done: no person but its authors has read the helper and the proxy; it is

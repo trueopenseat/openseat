@@ -1333,6 +1333,12 @@ The process ended before it was ready. The event carries the exit code.
 Usual causes: an import error, a wrong `entrypoint`, a missing variable or
 secret, or an unsupported Streamlit version. The logs show the traceback.
 
+For an Elixir application on a `process` backend, `:eaddrinuse` in the log
+says that it listens on a port, 4000 as Phoenix generates it, which another
+program has. Add the lines that let it listen on the Hub's socket:
+`openseat init` prints them, and [phoenix.md](./phoenix.md#when-it-does-not-start)
+has the other causes.
+
 ### `instance.oom_killed`
 
 HTTP none. Fault: bundle.
