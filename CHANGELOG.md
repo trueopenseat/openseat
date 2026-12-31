@@ -15,6 +15,12 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   `/usr/lib/openseat/openseat-mix`. It will fetch the packages of an Elixir
   build, check them against `mix.lock` and unpack them inside the build's
   sandbox. No content type uses it yet.
+- `openseat-helper` can run the two steps of an Elixir build, each in a unit
+  of its own: fetching without Elixir, and compiling without a way to the
+  network. It accepts only a toolchain that `[[interpreters.elixir]]` lists
+  and applies the limits of `[builds.elixir]`. The helper's protocol is now
+  version 10; requests for everything else are written as before. The Hub
+  does not ask for an Elixir build yet.
 
 ### Published outputs on an installed Hub
 
