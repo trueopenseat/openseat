@@ -1628,53 +1628,67 @@ async fn a_lost_migration_of_a_followed_commit_is_not_tried_again() {
     assert!(source.tried_given_up, "{source:?}");
 }
 
-/// Two nodes. The one that deploys goes away while the other one runs its
-/// migration, and the space is deployed again at once. The first migration
-/// does not hear the signal: the second one starts only after its end.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_migrations_of_a_space_never_run_at_the_same_time() {
+/// Two nodes. The process of the one that deploys is killed while the other
+/// one runs its migration, and the space is deployed again at once. The
+/// first migration does not hear the signal: the second one starts only
+/// after its end.
+#[test]
+fn two_migrations_of_a_space_never_run_at_the_same_time() {
     let place = Place::new();
-    let one = Real::starting_as(&place, RunLimits::default(), "node-1", false).await;
-    let one = Real::started(one);
+    let runtime = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let (first, second) = (runtime(), runtime());
+    let node = async |name: &str| {
+        Real::started(Real::starting_as(&place, RunLimits::default(), name, false).await)
+    };
+    let one = first.block_on(node("node-1"));
     if matches!(place.database.get().unwrap(), StoreAt::Sqlite(_)) {
         eprintln!("skipped: SQLite admits one member; the test needs OPENSEAT_TEST_POSTGRES");
         return;
     }
-    join_member_as(&one.store, "node-2", "node-2", false).await;
-    let holder = NodeId("node-2".into());
-    one.store.activate_member(&holder).await.unwrap();
-    let two = Real::starting_as(&place, RunLimits::default(), "node-2", false).await;
-    let two = Real::started(two);
-    let space = one.space("shop").await;
-    let alone = "[capacity]\nnodes = \"one\"\n";
-    let held = one.store.hold_space(space.id, &holder).await.unwrap();
-    assert_eq!(held, Some(holder));
-
     let slow = migration(
         "trap '' TERM\nsleep 3\necho \"end $OPENSEAT_VERSION $(date +%s%N)\" >> \"$HOME/ran\"",
     );
-    let first = one.begin_with(space.id, &slow, alone).await;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while one.ran(space.id).is_empty() {
-        assert!(Instant::now() < deadline, "{:?}", one.log(&first));
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let runs = one.runs(space.id).await;
-    assert_eq!(runs[0].node_id, "node-2", "the holder runs it");
-    goes_away(&one.store, "node-1", "node-2").await;
-    let row = two.store.deployment(first.id).await.unwrap().unwrap();
-    assert_eq!(row.error_code, Some(ErrorCode::DeployInterrupted));
+    let alone = "[capacity]\nnodes = \"one\"\n";
+    let two = second.block_on(node("node-2"));
+    let holder = NodeId("node-2".into());
+    let (space, begun) = first.block_on(async {
+        join_member_as(&one.store, "node-2", "node-2", false).await;
+        one.store.activate_member(&holder).await.unwrap();
+        let space = one.space("shop").await;
+        let held = one.store.hold_space(space.id, &holder).await.unwrap();
+        assert_eq!(held.as_ref(), Some(&holder));
+        let begun = one.begin_with(space.id, &slow, alone).await;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while one.ran(space.id).is_empty() {
+            assert!(Instant::now() < deadline, "{:?}", one.log(&begun));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let runs = one.runs(space.id).await;
+        assert_eq!(runs[0].node_id, "node-2", "the holder runs it");
+        (space, begun)
+    });
+    first.shutdown_timeout(Duration::from_secs(10));
 
-    let second = two.begin_with(space.id, &slow, alone).await;
-    let ended = two.finish(&second).await;
-    let who: Vec<String> = two.ran(space.id).into_iter().map(|ran| ran.0).collect();
-    assert_eq!(
-        ended.state,
-        DeploymentState::Succeeded,
-        "{:?}",
-        two.log(&ended)
-    );
-    assert_eq!(who, ["migrate", "end", "migrate", "end", "instance"]);
-    two.end().await;
-    one.end().await;
+    second.block_on(async {
+        goes_away(&two.store, "node-1", "node-2").await;
+        let row = two.store.deployment(begun.id).await.unwrap().unwrap();
+        assert_eq!(row.error_code, Some(ErrorCode::DeployInterrupted));
+        let again = two.begin_with(space.id, &slow, alone).await;
+        let ended = two.finish(&again).await;
+        let who: Vec<String> = two.ran(space.id).into_iter().map(|ran| ran.0).collect();
+        assert_eq!(
+            ended.state,
+            DeploymentState::Succeeded,
+            "{who:?}: {:?}",
+            two.deployer.deployment_error(&ended)
+        );
+        assert_eq!(who, ["migrate", "end", "migrate", "end", "instance"]);
+        two.end().await;
+    });
 }
