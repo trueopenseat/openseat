@@ -366,6 +366,8 @@ A Rust web program, built by Cargo from `Cargo.lock`.
 A web application made with Phoenix, Phoenix LiveView or Plug, built by Mix
 from `mix.lock` into a release. It is built on a `systemd` or `process`
 backend; on another one a deployment ends with `plan.tool_unavailable`.
+[phoenix.md](./phoenix.md) leads from a new Phoenix project to its open page;
+this section is the reference.
 
 *   **Detects:** `mix.exs` and `mix.lock` at the top of the bundle, where
     `mix.lock` has an entry `phoenix`, `bandit` or `plug_cowboy`. The
@@ -480,7 +482,9 @@ database_path =
 `openseat init` prints these lines for such a project.
 
 The project changes its tables by itself: its `application.ex` runs the
-migrations whenever a release starts. At its very first start the log may hold
+migrations whenever a release starts. If you set `migrate`, take the child
+`{Ecto.Migrator, …}` and the function `skip_migrations?` out of that file, as
+[the guide](./phoenix.md#migrations) shows, or both run them. At its very first start the log may hold
 one `[error]` line of `Exqlite.Connection` that ends with `database is locked`:
 the application's own connections met on the new file, and the one that failed
 connects again.

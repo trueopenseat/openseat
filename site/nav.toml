@@ -17,6 +17,7 @@ id = "publish"
 title = "Publish"
 pages = [
   { doc = "docs/content-types.md", nav_title = "Content types" },
+  { doc = "docs/phoenix.md", nav_title = "Phoenix" },
   { doc = "docs/jobs.md", nav_title = "Jobs: scripts and documents" },
   { doc = "docs/schedules.md", nav_title = "Schedules" },
   { doc = "docs/reports.md", nav_title = "Reports with variants" },

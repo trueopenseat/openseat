@@ -55,6 +55,9 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Elixir builds
 
+- [docs/phoenix.md](./docs/phoenix.md) is a guide from a new Phoenix project to
+  its open page: the server's Elixir and Erlang, SQLite and PostgreSQL,
+  migrations, several instances, and what does not build.
 - A deployment can run a command of the new version once, before that
   version's first instance starts. It is for the function that changes an
   Elixir project's database. The version before serves meanwhile and stays

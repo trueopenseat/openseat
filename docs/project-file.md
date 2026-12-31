@@ -103,7 +103,7 @@ the operator allows it: see [content-types.md](./content-types.md#rust).
 The type `elixir` takes the version of Elixir, the release, the task for the
 assets, the function that changes the database and a health path: see [content-types.md](./content-types.md#elixir).
 `assets = ""` builds no assets; no other setting of a built-in type may be
-empty.
+empty. [phoenix.md](./phoenix.md) leads through a first project.
 
 ## `[capacity]`
 

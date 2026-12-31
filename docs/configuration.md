@@ -613,8 +613,8 @@ and looks for the C linker (`cc`) that a Rust build links with.
 ## `[[interpreters.elixir]]`
 
 One entry for each installed Elixir, with the Erlang, Hex and Rebar it is used
-with. The operator installs all four. Entries are optional, and this release
-builds nothing with them yet.
+with. The operator installs all four; [phoenix.md](./phoenix.md#on-the-server-once)
+shows how on Ubuntu 24.04. Without an entry the Hub builds no Elixir project.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -637,7 +637,8 @@ mix_home = "/opt/elixir/mix-1.18"
 At their real places Elixir and Erlang each have the directories `bin` and
 `lib`, and `mix_home` has `archives` and `elixir`; none of these may be a link.
 All three lie outside the Hub's own directories. `openseat-hub check` and
-`openseat-helper` refuse an entry otherwise.
+`openseat-helper` refuse an entry otherwise. Nobody but root may write in them;
+the archives of Erlang need `chmod -R go-w` for that.
 
 Fill `mix_home` once, as root, for each Elixir that uses it:
 

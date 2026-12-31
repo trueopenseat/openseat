@@ -1743,7 +1743,7 @@ systemd. The other tests give `openat2` the same answer with a seccomp filter.
 
 An Elixir build is two requests `start_build` with the procedure
 `elixir_mix`, one for each phase. The commands are the helper's; a request
-adds a release and a task at most. The Hub does not send this request yet.
+adds a release and a task at most.
 
 ### What a request can choose
 
@@ -1864,6 +1864,14 @@ The status of the compile unit names the command that failed. The project's
 code can end the unit with another command's status, for example by leaving the
 wrong files for the last one: this chooses the words of a message and nothing
 else. A status that is no command's gives a message that blames none.
+
+### The migration of a database
+
+The function that `migrate` names is the publisher's code, and the Hub starts
+it as a run of the space: with the user, the sandbox, the network rule, the
+variables, the secrets and the data directory of an instance, and without
+`OPENSEAT_SOCKET`. It can do what an instance of the space can. Its output goes
+to the deployment's log, so what it prints of a secret stands there.
 
 ## An Elixir build on the `process` backend (2026-12-31)
 
