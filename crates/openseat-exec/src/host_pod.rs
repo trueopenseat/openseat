@@ -989,6 +989,10 @@ impl Environments for HostPodBackend {
         self.inner
             .plan_on_image(plan, bundle_dir, space, steps, bundle, image)
     }
+    fn able_to_build(&self, plan: &EnvironmentPlan) -> BoxFuture<'_, Result<()>> {
+        self.inner.able_to_build(plan)
+    }
+
     fn check_binary(
         &self,
         bundle_dir: &Path,

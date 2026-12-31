@@ -327,6 +327,8 @@ struct Inner {
     /// The operations a test can find no other trace of, by name, in
     /// order: `images` and `plan_on_image`.
     asked: Vec<&'static str>,
+    /// What `able_to_build` refuses with.
+    unable: Option<Error>,
     /// What `images` answers (4.3-G).
     images: Vec<crate::backend::FoundImage>,
     /// What `attempts` and `check_report` answer (stage 6, 6.1-F).
@@ -575,6 +577,7 @@ impl FakeBackend {
                 failing_heals: HashMap::new(),
                 prepare_with: None,
                 asked: Vec::new(),
+                unable: None,
                 images: Vec::new(),
                 attempts: None,
                 environment_look: Ok(false),
@@ -941,6 +944,12 @@ impl FakeBackend {
         let mut inner = self.lock();
         inner.capabilities.platforms = images.iter().map(|i| i.name.clone()).collect();
         inner.images = images;
+    }
+
+    /// From now on the backend cannot build any environment, as one whose
+    /// helper is of an earlier release.
+    pub fn set_unable_to_build(&self, why: Error) {
+        self.lock().unable = Some(why);
     }
 
     /// What the kind says to `check` of its own, and the attempts it
@@ -2695,6 +2704,11 @@ impl Environments for FakeBackend {
             }
             None => Err(crate::backend::no_images()),
         }
+    }
+
+    fn able_to_build(&self, _: &EnvironmentPlan) -> BoxFuture<'_, Result<()>> {
+        let unable = self.lock().unable.clone();
+        Box::pin(async move { unable.map_or(Ok(()), Err) })
     }
 
     fn check_binary(

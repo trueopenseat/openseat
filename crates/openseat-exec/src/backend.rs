@@ -2107,6 +2107,16 @@ pub trait Environments: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Whether the backend, as it is installed now, can build the environment
+    /// of `plan` at all. Asked when the deployment is planned, before anything
+    /// is copied or fetched, so that the refusal has the plan's phase. `Ok`
+    /// for a kind that needs nothing for it but what `plan` checks. A wrapper
+    /// must forward it.
+    fn able_to_build(&self, plan: &EnvironmentPlan) -> BoxFuture<'_, Result<()>> {
+        let _ = plan;
+        Box::pin(async { Ok(()) })
+    }
+
     /// Checks an uploaded program: the file `path` of the unpacked bundle, at
     /// most `max` bytes, against the sandbox its instances get (RS-26). The
     /// file is read and never run. A `binary.*` refusal says what to change.
@@ -2290,10 +2300,16 @@ impl Environments for EnvBuilder {
 }
 
 /// `Environments` for a backend that owns an environment builder and
-/// resolves in its own way. Each kind invokes it in its own module.
+/// resolves in its own way. Each kind invokes it in its own module, with the
+/// methods it answers itself in the braces.
 macro_rules! environments_of_backend {
     ($backend:ty) => {
+        $crate::backend::environments_of_backend!($backend, {});
+    };
+    ($backend:ty, { $($own:tt)* }) => {
         impl $crate::backend::Environments for $backend {
+            $($own)*
+
             fn plan(
                 &self,
                 plan: &openseat_types::plan::EnvironmentPlan,

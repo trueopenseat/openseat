@@ -54,7 +54,7 @@ pub fn read(kind: EnvKind, text: &str) -> Result<LockInfo> {
         EnvKind::RRenv => read_renv_lock(text),
         EnvKind::RustCargo => Err(super::rust_cargo::not_built_yet()),
         // Read by `mix_lock`, which answers with another structure.
-        EnvKind::ElixirMix => Err(super::elixir_mix::not_built_yet()),
+        EnvKind::ElixirMix => Err(super::elixir_mix::built_in_two_phases()),
         // It has no lockfile.
         EnvKind::PrebuiltBinary => Err(super::uploaded_program_refused()),
     }

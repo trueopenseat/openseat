@@ -31,6 +31,7 @@ use helper_client::{HelperClient, HelperError};
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{InstanceId, SpaceId, VolumeId};
 use openseat_types::paths::{Layout, SOCKET_NAME};
+use openseat_types::plan::EnvironmentPlan;
 use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
 use protocol::{
     ENV_FILE_NAME, HelperErrorCode, Operation, ProbeCheck, ProbeOutcome, ProbeScope, Procedure,
@@ -1194,10 +1195,10 @@ impl BuildRunner for HelperRunner {
         true
     }
 
-    /// A Rust build: the build's directory is handed to the build user once,
-    /// then a fetch unit with the build's proxy, `close`, and a compile unit
-    /// with no network; the environment is handed back once. One deadline
-    /// covers both units, and the compile has what is left of it.
+    /// A Rust or an Elixir build: the build's directory is handed to the
+    /// build user once, then a fetch unit with the build's proxy, `close`, and
+    /// a compile unit with no network; the environment is handed back once.
+    /// One deadline covers both units, and the compile has what is left of it.
     async fn run_two_phases(
         &self,
         fetch: Option<&BuildJob>,
@@ -1206,7 +1207,11 @@ impl BuildRunner for HelperRunner {
     ) -> Result<BuildOutcome> {
         // The helper's version is found first: a helper of an earlier
         // release cannot read the request, and says `invalid` with no id.
-        require_rust_helper(&self.client).await?;
+        if compile.elixir.is_some() {
+            require_elixir_helper(&self.client).await?;
+        } else {
+            require_rust_helper(&self.client).await?;
+        }
         // A fetch given registry tokens is a request of version 8, which
         // an earlier helper cannot read: asked here, so that it is said
         // plainly and before anything is prepared.
@@ -1258,28 +1263,35 @@ impl BuildRunner for HelperRunner {
                     return Ok(BuildOutcome::TimedOut);
                 }
             }
-            let Some(rust) = job.rust.clone() else {
-                cleanup().await;
-                return Err(crate::env::rust_cargo::not_built_yet());
+            let (procedure, lockfile) = match (&job.rust, &job.elixir) {
+                (Some(_), None) => (Procedure::RustCargo, "Cargo.lock"),
+                (None, Some(_)) => (Procedure::ElixirMix, "mix.lock"),
+                _ => {
+                    cleanup().await;
+                    return Err(crate::env::rust_cargo::not_built_yet());
+                }
             };
             let started = self
                 .client
                 .start(Operation::StartBuild {
                     build_id: id,
-                    lockfile: self.layout.build(id).join("project").join("Cargo.lock"),
+                    lockfile: self.layout.build(id).join("project").join(lockfile),
                     interpreter_path: job.interpreter.clone(),
                     environment_key: key.clone(),
-                    procedure: Procedure::RustCargo,
+                    procedure,
                     proxy_port: job.proxy_port,
                     steps: Vec::new(),
                     bundle_path: None,
-                    rust: Some(rust),
-                    elixir: None,
+                    rust: job.rust.clone(),
+                    elixir: job.elixir.clone(),
                 })
                 .await;
             if let Err(e) = started {
                 cleanup().await;
-                return Err(rust_start_error(e));
+                return Err(match procedure {
+                    Procedure::ElixirMix => elixir_start_error(e),
+                    _ => rust_start_error(e),
+                });
             }
             let waited = self.wait_for_unit(&unit, deadline, step).await;
             // The unit's record is released in every case.
@@ -1292,7 +1304,7 @@ impl BuildRunner for HelperRunner {
                 Ok(BuildOutcome::Succeeded) => {}
                 Ok(other) => {
                     cleanup().await;
-                    return Ok(other);
+                    return Ok(crate::env::elixir_mix::command_of_unit(other, job));
                 }
             }
         }
@@ -1320,7 +1332,7 @@ impl BuildRunner for HelperRunner {
             EnvKind::PythonPylock => (Procedure::PythonPylock, "pylock.toml"),
             EnvKind::RRenv => (Procedure::RRenv, "renv.lock"),
             EnvKind::RustCargo => return Err(crate::env::rust_cargo::not_built_yet()),
-            EnvKind::ElixirMix => return Err(crate::env::elixir_mix::not_built_yet()),
+            EnvKind::ElixirMix => return Err(crate::env::elixir_mix::built_in_two_phases()),
             // It is copied, not built: no unit is started for it.
             EnvKind::PrebuiltBinary => return Err(crate::env::uploaded_program_refused()),
         };
@@ -1437,7 +1449,7 @@ impl BuildRunner for HelperRunner {
 }
 
 impl HelperRunner {
-    /// Waits until the build unit of a Rust phase has ended or `deadline`
+    /// Waits until the build unit of a phase has ended or `deadline`
     /// has passed. The unit's end is told from its record: the kernel's
     /// out-of-memory kill, the disk watch's own status, or any other failure.
     /// A unit that cannot be looked at is the error; the caller stops it.
@@ -1525,6 +1537,34 @@ async fn require_rust_helper(client: &HelperClient) -> Result<()> {
 fn rust_start_error(e: HelperError) -> Error {
     if e.is_older_helper() {
         older_helper_for_rust()
+    } else {
+        e.into()
+    }
+}
+
+/// Refuses, as the operator's to fix, when the helper is of a release before
+/// the Elixir kind.
+async fn require_elixir_helper(client: &HelperClient) -> Result<()> {
+    match client.can_build_elixir().await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(older_helper_for_elixir()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The error of a helper that cannot build Elixir: the server's fault, so
+/// the operator's code.
+fn older_helper_for_elixir() -> Error {
+    Error::new(
+        ErrorCode::PlanToolUnavailable,
+        openseat_types::helper_protocol::OLDER_HELPER_FOR_ELIXIR,
+    )
+}
+
+/// What a helper's refusal of the start of a phase of an Elixir build is.
+fn elixir_start_error(e: HelperError) -> Error {
+    if e.is_older_helper() {
+        older_helper_for_elixir()
     } else {
         e.into()
     }
@@ -1779,7 +1819,19 @@ impl SystemdBackend {
     }
 }
 
-crate::backend::environments_of_backend!(SystemdBackend);
+crate::backend::environments_of_backend!(SystemdBackend, {
+    /// Elixir needs a helper of its release. A Rust build asks for its own
+    /// when it is restored.
+    fn able_to_build(&self, plan: &EnvironmentPlan) -> crate::backend::BoxFuture<'_, Result<()>> {
+        let elixir = matches!(plan, EnvironmentPlan::ElixirMix { .. });
+        Box::pin(async move {
+            if elixir {
+                require_elixir_helper(&self.client).await?;
+            }
+            Ok(())
+        })
+    }
+});
 
 #[cfg(test)]
 mod tests {
@@ -3230,7 +3282,8 @@ mod tests {
         std::fs::write(env.join("record"), "x").unwrap();
     }
 
-    /// What one Rust unit ends as: `(state, exit status, killed for memory)`.
+    /// What one unit of a build in two phases, of Rust or of Elixir, ends
+    /// as: `(state, exit status, killed for memory)`.
     type RustEnd = (UnitState, Option<i32>, bool);
 
     /// A stand-in helper that ends the fetch unit and the compile unit as
@@ -3268,13 +3321,16 @@ mod tests {
                 match &request.operation {
                     Operation::StartBuild {
                         build_id,
-                        rust: Some(rust),
+                        rust,
+                        elixir,
                         ..
-                    } => {
-                        let (state, status, oom) = match rust.phase {
-                            openseat_types::helper_protocol::RustPhase::Fetch => ends[0],
-                            openseat_types::helper_protocol::RustPhase::Compile => ends[1],
-                        };
+                    } if rust.is_some() || elixir.is_some() => {
+                        use openseat_types::helper_protocol::{BuildPhase, RustPhase};
+                        let fetches = rust.as_ref().is_some_and(|r| r.phase == RustPhase::Fetch)
+                            || elixir
+                                .as_ref()
+                                .is_some_and(|e| e.phase == BuildPhase::Fetch);
+                        let (state, status, oom) = ends[usize::from(!fetches)];
                         let name = build_unit(*build_id);
                         let mut info = unit(&name, state);
                         info.exit_code = status;
@@ -3647,6 +3703,212 @@ mod tests {
             .map(|r| r.version)
             .collect();
         assert_eq!(versions, [7, CREDENTIALS_PROTOCOL_VERSION]);
+    }
+
+    fn elixir_job(
+        layout: &Layout,
+        phase: openseat_types::helper_protocol::BuildPhase,
+        assets: bool,
+    ) -> BuildJob {
+        use openseat_types::helper_protocol::{BuildPhase, ElixirStart};
+        let mut job = job(layout);
+        let step = job.steps[0].clone();
+        job.kind = EnvKind::ElixirMix;
+        job.interpreter = "/opt/elixir/1.18.4/bin/elixir".into();
+        (job.proxy_port, job.steps) = match phase {
+            BuildPhase::Fetch => (40000, vec![step]),
+            BuildPhase::Compile => (0, vec![step; if assets { 5 } else { 4 }]),
+        };
+        job.elixir = Some(ElixirStart {
+            phase,
+            elixir_dir: "/opt/elixir/1.18.4".into(),
+            erlang_dir: "/opt/erlang/27.3".into(),
+            mix_home: "/opt/elixir/mix-1.18".into(),
+            release: Some("web".into()),
+            assets: assets.then(|| "assets.deploy".to_owned()),
+        });
+        job
+    }
+
+    /// Runs both phases of an Elixir build whose units end so, on a helper
+    /// that reads the protocol up to `newest`.
+    async fn elixir_build(
+        ends: [RustEnd; 2],
+        assets: bool,
+        newest: u32,
+    ) -> (Result<BuildOutcome>, FakeHelper, Fixture) {
+        use openseat_types::helper_protocol::BuildPhase;
+        let (f, helper) = rust_fixture(ends, newest);
+        let runner = rust_runner(&helper, &f.layout);
+        let fetch = elixir_job(&f.layout, BuildPhase::Fetch, assets);
+        let compile = elixir_job(&f.layout, BuildPhase::Compile, assets);
+        let outcome = runner
+            .run_two_phases(Some(&fetch), &compile, Box::pin(async { Ok(()) }))
+            .await;
+        (outcome, helper, f)
+    }
+
+    #[tokio::test]
+    async fn an_elixir_build_is_two_units_prepared_and_finished_once() {
+        use openseat_types::helper_protocol::{BuildPhase, ELIXIR_PROTOCOL_VERSION};
+        let ok: RustEnd = (UnitState::Exited, None, false);
+        let (outcome, helper, f) = elixir_build([ok, ok], true, u32::MAX).await;
+        assert_eq!(outcome.unwrap(), BuildOutcome::Succeeded);
+        assert_eq!(
+            helper.operations(),
+            [
+                "list",
+                "prepare_build",
+                "start_build",
+                "unit_status",
+                "stop",
+                "start_build",
+                "unit_status",
+                "stop",
+                "finish_build"
+            ]
+        );
+        let requests = helper.requests.lock().unwrap();
+        assert_eq!(requests[0].version, ELIXIR_PROTOCOL_VERSION);
+        let mut phases = Vec::new();
+        for request in requests.iter() {
+            let Operation::StartBuild {
+                build_id,
+                lockfile,
+                interpreter_path,
+                procedure,
+                proxy_port,
+                steps,
+                bundle_path,
+                rust,
+                elixir,
+                ..
+            } = &request.operation
+            else {
+                continue;
+            };
+            assert_eq!(request.version, ELIXIR_PROTOCOL_VERSION);
+            assert_eq!(*procedure, Procedure::ElixirMix);
+            assert_eq!(
+                *lockfile,
+                f.layout.build(*build_id).join("project/mix.lock")
+            );
+            assert!(steps.is_empty() && bundle_path.is_none() && rust.is_none());
+            // The whole of the job's own words for the helper, and nothing
+            // of its commands or variables.
+            let elixir = elixir.clone().unwrap();
+            let sent = elixir_job(&f.layout, elixir.phase, true);
+            assert_eq!(*interpreter_path, sent.interpreter);
+            assert_eq!(*proxy_port, sent.proxy_port);
+            assert_eq!(Some(&elixir), sent.elixir.as_ref());
+            phases.push(elixir.phase);
+        }
+        assert_eq!(phases, [BuildPhase::Fetch, BuildPhase::Compile]);
+        let sent = serde_json::to_string(&*requests).unwrap();
+        assert!(!sent.contains("/bin/false"));
+    }
+
+    /// The unit's status names the command. The Hub counts the commands that
+    /// it has, so without assets the two after them are one place before.
+    #[tokio::test]
+    async fn the_status_of_an_elixir_unit_says_which_command_failed() {
+        use openseat_types::helper_protocol::{DISK_LIMIT_STATUS, DISK_LOW_STATUS};
+        let ok: RustEnd = (UnitState::Exited, None, false);
+        let failed = |status: i32| (UnitState::Failed, Some(status), false);
+        for (assets, places) in [(true, [1, 2, 3, 4, 5]), (false, [1, 2, 5, 3, 4])] {
+            for (status, place) in (91..=95).zip(places) {
+                let ends = [ok, failed(status)];
+                let (outcome, helper, _f) = elixir_build(ends, assets, u32::MAX).await;
+                let wanted = BuildOutcome::Failed {
+                    step: place,
+                    code: Some(status),
+                };
+                assert_eq!(outcome.unwrap(), wanted, "{status}, assets: {assets}");
+                assert_eq!(helper.operations().last(), Some(&"remove_build"));
+            }
+        }
+        // What is no command's own: a place after the last. The watch could
+        // not start the command, systemd could not make the unit, and the
+        // project's code killed the watch.
+        for end in [
+            failed(126),
+            failed(226),
+            failed(1),
+            failed(90),
+            failed(96),
+            (UnitState::Failed, None, false),
+        ] {
+            let (outcome, ..) = elixir_build([ok, end], true, u32::MAX).await;
+            let wanted = BuildOutcome::Failed {
+                step: 6,
+                code: end.1,
+            };
+            assert_eq!(outcome.unwrap(), wanted, "{:?}", end.1);
+        }
+        for (end, wanted) in [
+            (
+                (UnitState::Failed, Some(92), true),
+                BuildOutcome::OutOfMemory { step: 1 },
+            ),
+            (
+                failed(DISK_LIMIT_STATUS.into()),
+                BuildOutcome::DiskLimit { step: 1 },
+            ),
+            (
+                failed(DISK_LOW_STATUS.into()),
+                BuildOutcome::DiskLow { step: 1 },
+            ),
+        ] {
+            let (outcome, helper, _f) = elixir_build([ok, end], true, u32::MAX).await;
+            assert_eq!(outcome.unwrap(), wanted);
+            assert_eq!(helper.operations().last(), Some(&"remove_build"));
+        }
+        // The one command of the fetch keeps its own status.
+        let (outcome, helper, _f) = elixir_build([failed(92), ok], true, u32::MAX).await;
+        let wanted = BuildOutcome::Failed {
+            step: 0,
+            code: Some(92),
+        };
+        assert_eq!(outcome.unwrap(), wanted);
+        let starts = helper.operations();
+        assert_eq!(starts.iter().filter(|o| **o == "start_build").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_older_helper_is_named_when_an_elixir_build_is_refused() {
+        use openseat_types::helper_protocol::OLDER_HELPER_FOR_ELIXIR;
+        let ok: RustEnd = (UnitState::Exited, None, false);
+        // Version 9 builds Rust, and not Elixir.
+        let (outcome, helper, _f) = elixir_build([ok, ok], false, 9).await;
+        let e = outcome.unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanToolUnavailable);
+        assert_eq!(e.message, OLDER_HELPER_FOR_ELIXIR);
+        assert_eq!(helper.operations(), ["list"], "nothing was prepared");
+
+        // Asked at plan already, so nothing is copied or fetched first. The
+        // helper is asked for Elixir alone.
+        let able = async |helper: &FakeHelper, plan: &EnvironmentPlan| {
+            let backend = backend_on(helper);
+            crate::backend::Environments::able_to_build(&backend, plan).await
+        };
+        let elixir = EnvironmentPlan::ElixirMix {
+            lockfile: "mix.lock".into(),
+            elixir: None,
+            tool_versions: None,
+            release: None,
+            assets: None,
+        };
+        let python = EnvironmentPlan::PythonUv {
+            lockfile: "uv.lock".into(),
+            python: None,
+        };
+        let e = able(&helper, &elixir).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanToolUnavailable);
+        assert_eq!(e.message, OLDER_HELPER_FOR_ELIXIR);
+        able(&helper, &python).await.unwrap();
+        assert_eq!(helper.operations(), ["list", "list"]);
+        let (_f, helper) = rust_fixture([ok, ok], u32::MAX);
+        able(&helper, &elixir).await.unwrap();
     }
 
     #[tokio::test]
