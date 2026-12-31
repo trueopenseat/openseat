@@ -656,7 +656,10 @@ has `path = "/usr/bin/elixir"` and `erlang = "/usr"`.
 `openseat-hub check` runs `elixir --version` and compares the release it
 reports, asks that Elixir which Hex and Rebar it finds in `mix_home`, compiles
 a small project of its own, and looks for the C compiler (`cc`) that packages
-with C code need.
+with C code need. It also looks for `openseat-mix` and `git`, which fetch the
+packages, and on a `systemd` backend asks the running `openseat-helper`
+whether it can build Elixir. See
+[cli.md](./cli.md#openseat-hub-check).
 
 A project's `.tool-versions` chooses by major and minor version: `1.18.2-otp-27`
 gets the newest listed 1.18. The setting `[runtime] elixir` is matched as a

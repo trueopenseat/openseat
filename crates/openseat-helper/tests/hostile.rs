@@ -24,9 +24,9 @@ use openseat_helper::volumes::{
 };
 use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::{
-    BuildPhase, DISK_LIMIT_STATUS, ElixirStart, HelperErrorCode, MAX_FRAME, Operation, Outcome, PROTOCOL_VERSION,
-    Procedure, Reply, Request, Response, RustPhase, RustStart, UnitInfo, UnitState, encode_frame,
-    read_frame,
+    BuildPhase, DISK_LIMIT_STATUS, ElixirStart, HelperErrorCode, MAX_FRAME, Operation, Outcome,
+    PROTOCOL_VERSION, Procedure, Reply, Request, Response, RustPhase, RustStart, UnitInfo,
+    UnitState, encode_frame, read_frame,
 };
 use openseat_types::id::{BuildId, BundleId, InstanceId, SpaceId, VolumeId};
 use openseat_types::paths::Prefix;
@@ -12432,7 +12432,10 @@ fn what_a_command_of_an_elixir_build_left_counts_against_the_limit() {
         Some(i32::from(DISK_LIMIT_STATUS)),
         "{said}"
     );
-    assert!(said.contains("(builds.elixir.disk); it is stopped"), "{said}");
+    assert!(
+        said.contains("(builds.elixir.disk); it is stopped"),
+        "{said}"
+    );
     assert!(said.contains("openseat: peak scratch "), "{said}");
     // Within the limit it is the command's own status.
     let output = watch_elixir("elixir-1", 1 << 30, dir.path(), script);
@@ -12491,7 +12494,10 @@ fn what_a_command_left_is_measured_while_it_is_ended() {
         "emptied before the end: {}: {said}",
         dir.path().join("emptied").exists()
     );
-    assert!(said.contains("(builds.elixir.disk); it is stopped"), "{said}");
+    assert!(
+        said.contains("(builds.elixir.disk); it is stopped"),
+        "{said}"
+    );
 }
 
 #[test]

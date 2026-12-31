@@ -55,6 +55,15 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Elixir builds
 
+- The disk limit and the free space of an Elixir build on a `systemd` backend
+  are now also checked while `openseat-helper` ends what a command left
+  running, and once more after that. Such processes could fill the disk until
+  the build's time was over. Rust builds are measured as before.
+- With an `[[interpreters.elixir]]` entry, `openseat-hub check` also reports a
+  missing `openseat-mix` and, on a `systemd` backend, a running
+  `openseat-helper` of an earlier release as problems, and warns when `git` is
+  missing. It compares the toolchain with the real places of the Hub's
+  directories, so it finds one inside a directory that is configured by a link.
 - [docs/phoenix.md](./docs/phoenix.md) is a guide from a new Phoenix project to
   its open page: the server's Elixir and Erlang, SQLite and PostgreSQL,
   migrations, several instances, and what does not build.
