@@ -11,7 +11,8 @@
 //! differs from what the plan says is refused, whenever it was changed.
 
 use super::elf::{self, ElfFacts, ElfRefusal, GlibcVersion, Linking};
-use super::rust_cargo::{mib, only_the_program, put_program};
+use super::rust_cargo::{only_the_program, put_program};
+use super::two_phase::mib;
 use super::{
     CacheScope, EnvBuilder, EnvRecord, KeyInput, Lease, Libc, PROCEDURE_VERSION, RustKey,
     environment_key, finish, hex, now_millis, off_runtime, remove_tree, uploaded_program_refused,

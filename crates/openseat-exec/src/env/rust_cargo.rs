@@ -7,9 +7,12 @@
 
 use super::cargo_lock::{self, CargoRegistry, CargoRepositories, GitRef, GitSource, LockSource};
 use super::toolchain::{self, Toolchain};
+use super::two_phase::{self, Kind, Limits, TwoPhase, blocking, last_lines, mib};
+#[cfg(test)]
+use super::two_phase::{arm_disk_watch, gib, reported_peak};
 use super::{CacheScope, EnvBuilder, KeyInput, PROCEDURE_VERSION, RustKey, environment_key, hex};
 use crate::backend::{EnvKind, EnvironmentSpec, Interpreter, LogSink};
-use crate::logs;
+use crate::build_proxy::BuildProxy;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::helper_protocol::RustPhase;
 use openseat_types::id::{BuildId, SpaceId};
@@ -17,8 +20,11 @@ use openseat_types::plan::{EnvironmentPlan, RUST_LOCKFILE, rust_name_refused};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Instant;
 
 /// What to build from a bundle: one binary of one package, with features
@@ -883,10 +889,6 @@ pub(crate) fn rust_failure(
             "`Cargo.lock` does not match `Cargo.toml`, and a Rust build never changes it. Run `cargo update -w` locally, commit the new `Cargo.lock` and deploy again",
         );
     }
-    let last = || {
-        let last: Vec<&str> = tail.lines().rev().take(12).collect();
-        last.into_iter().rev().collect::<Vec<_>>().join("\n")
-    };
     if step != 0 {
         // The compile has no network: whatever it says about one is a build
         // script that tried to download.
@@ -894,31 +896,18 @@ pub(crate) fn rust_failure(
             ErrorCode::RestorePackageBuildFailed,
             format!(
                 "the compile of the Rust build failed. A build script cannot download during the compile; vendor what it needs. Cargo's message:\n{}",
-                last()
+                last_lines(tail)
             ),
         );
     }
-    if !proxy.denied.is_empty() {
-        let each = proxy
-            .denied
-            .iter()
-            .map(|h| format!("`{h}`"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut error = Error::new(
-            ErrorCode::RestoreRepositoryDenied,
-            format!(
-                "the build was refused a connection to {each} during the fetch; add it to `repositories.allowed_hosts`"
-            ),
-        );
-        error.detail = Some(serde_json::json!({ "denied_hosts": proxy.denied }));
+    if let Some(error) = two_phase::denied(proxy) {
         return error;
     }
     let mut error = super::classify_failure(step, code, tail, proxy);
     if error.code == ErrorCode::RestorePackageBuildFailed {
         error.message = format!(
             "the fetch of the Rust build failed. Cargo's message:\n{}",
-            last()
+            last_lines(tail)
         );
     }
     error
@@ -942,14 +931,6 @@ fn cargo_config_above(dir: &Path) -> Option<PathBuf> {
             std::fs::symlink_metadata(&file).ok().map(|_| file)
         })
     })
-}
-
-/// Runs a small blocking job of the build off the runtime, as a call of the
-/// Hub's file gate.
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
-    openseat_types::shared::files::call(move || Ok(work()))
-        .await
-        .map_err(|e| super::io_error("a file call of the build failed", &e))
 }
 
 /// Whether the bundle holds a `.cargo` directory anywhere below it (not
@@ -1014,15 +995,6 @@ fn reported_fetch(log: &str) -> Option<(u64, u64)> {
     })
 }
 
-fn reported_peak(log: &str) -> Option<u64> {
-    log.lines().rev().find_map(|line| {
-        line.strip_prefix("openseat: peak scratch ")?
-            .trim()
-            .parse()
-            .ok()
-    })
-}
-
 /// The crates and the bytes of `cargo-home/registry/cache`.
 fn fetched(cargo_home: &Path) -> (u64, u64) {
     let (mut crates, mut bytes) = (0, 0);
@@ -1045,87 +1017,25 @@ fn fetched(cargo_home: &Path) -> (u64, u64) {
     (crates, bytes)
 }
 
-/// Gives the jobs of a build the disk limit and the watch of the `process`
-/// backend. A sandbox is measured by its helper, so its jobs get neither.
-fn arm_disk_watch<'a>(
-    jobs: impl Iterator<Item = &'a mut super::BuildJob>,
-    sandboxed: bool,
-    limit: u64,
-    env_dir: &Path,
-    peak: &super::Peak,
-) {
-    if sandboxed {
-        return;
-    }
-    let watch = super::DiskWatch::new(env_dir.to_path_buf(), peak.clone());
-    for job in jobs {
-        job.disk_limit = Some(limit);
-        job.watch = Some(watch.clone());
-    }
-}
+/// What the messages say of a Rust build.
+const RUST: Kind = Kind {
+    name: "Rust",
+    keys: "builds.rust",
+    less_memory: "Use fewer codegen-units or no lto in the release profile",
+    less_disk: "Remove large build dependencies",
+};
 
 /// The error of a build that was stopped for time, memory or disk. Each
 /// says which key of `[builds.rust]` to change.
 fn stop_error(outcome: &super::BuildOutcome, limits: &super::RustLimits) -> Error {
-    match outcome {
-        super::BuildOutcome::OutOfMemory { .. } => Error::new(
-            ErrorCode::RestorePackageBuildFailed,
-            format!(
-                "the Rust build ran out of memory (builds.rust.memory, {}). Use fewer codegen-units or no lto in the release profile, or ask the operator to raise the key",
-                gib(limits.memory)
-            ),
-        )
-        .with_detail(serde_json::json!({ "cause": "out_of_memory" })),
-        super::BuildOutcome::DiskLow { .. } => disk_low_error(),
-        super::BuildOutcome::DiskLimit { .. } => Error::new(
-            ErrorCode::RestoreDiskLimit,
-            format!(
-                "the Rust build wrote more than {} (builds.rust.disk). Remove large build dependencies, or ask the operator to raise the key",
-                gib(limits.disk)
-            ),
-        ),
-        _ => Error::new(
-            ErrorCode::RestoreTimeout,
-            format!(
-                "the Rust build did not finish within {} (builds.rust.timeout). Raise the key, or look at the build log for what it was doing",
-                minutes(limits.timeout)
-            ),
-        ),
-    }
-}
-
-/// A limit in GiB as the messages say it.
-fn gib(bytes: u64) -> String {
-    if bytes < (1 << 30) {
-        format!("{} MiB", bytes >> 20)
-    } else if bytes.is_multiple_of(1 << 30) {
-        format!("{} GiB", bytes >> 30)
-    } else {
-        format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
-    }
-}
-
-/// The error of a disk with too little free space: the operator's.
-fn disk_low_error() -> Error {
-    Error::new(
-        ErrorCode::RestoreDiskLow,
-        "the disk the Rust build works on has too little free space (less than 1 GiB or 5 % of the disk, whichever is smaller), so the build was stopped or not begun. The operator frees space on the disk of the data directory",
+    RUST.stopped(
+        outcome,
+        Limits {
+            timeout: limits.timeout,
+            memory: limits.memory,
+            disk: limits.disk,
+        },
     )
-    .with_detail(serde_json::json!({ "cause": "low_free_space" }))
-}
-
-/// A time limit as the messages say it.
-fn minutes(limit: std::time::Duration) -> String {
-    let secs = limit.as_secs();
-    if secs >= 60 && secs.is_multiple_of(60) {
-        format!("{} minutes", secs / 60)
-    } else {
-        format!("{secs} seconds")
-    }
-}
-
-pub(super) fn mib(bytes: u64) -> String {
-    format!("{:.1}", bytes as f64 / (1024.0 * 1024.0))
 }
 
 /// Builds a Rust environment on a runner: the copy, the configuration, the
@@ -1142,7 +1052,6 @@ pub(super) async fn build(
     runner: &impl super::BuildRunner,
     lease: &super::Lease,
 ) -> Result<()> {
-    use crate::build_proxy::{BuildProxy, ProxyReport};
     let fs_error = |what: &str, e: std::io::Error| super::io_error(what, &e);
     let rust = spec.rust.as_ref().ok_or_else(|| {
         Error::new(
@@ -1173,42 +1082,30 @@ pub(super) async fn build(
         refuse_private_registry(&lock, &settings.cargo_registries)?;
     }
 
-    let (unfinished, old_build) = (env_dir.to_path_buf(), build_dir.to_path_buf());
-    super::off_runtime(Some(lease), move || super::remove_tree(&unfinished))
-        .await
-        .map_err(|e| fs_error("cannot remove an unfinished environment", e))?;
-    super::off_runtime(Some(lease), move || super::remove_tree(&old_build))
-        .await
-        .map_err(|e| fs_error("cannot remove an old build directory", e))?;
     let dirs = Scratch::of(build_dir);
-    for dir in [
-        &dirs.project,
-        &dirs.cargo_home,
-        &dirs.target,
-        &dirs.home(),
-        &dirs.tmp(),
-    ] {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| fs_error("cannot create the build directory", e))?;
-    }
-    if let Some(parent) = env_dir.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| fs_error("cannot create the environments directory", e))?;
-    }
-    // A nearly full disk is no place to begin: nothing is fetched on it.
-    let (scratch_disk, env_disk) = (
-        dirs.root.clone(),
-        env_dir.parent().unwrap_or(env_dir).to_path_buf(),
-    );
-    let full = blocking(move || super::disk_is_low(&scratch_disk) || super::disk_is_low(&env_disk))
-        .await?;
-    if full {
-        return Err(disk_low_error());
-    }
-
-    let log = |line: &str| {
-        logs::append_line(log_path, line).map_err(|e| fs_error("cannot write the build log", e))
+    let phases = TwoPhase {
+        kind: &RUST,
+        settings,
+        spec,
+        env_dir,
+        build_dir,
+        log_path,
+        sink,
     };
+    phases
+        .prepare(
+            &[
+                &dirs.project,
+                &dirs.cargo_home,
+                &dirs.target,
+                &dirs.home(),
+                &dirs.tmp(),
+            ],
+            lease,
+        )
+        .await?;
+
+    let log = |line: &str| phases.log(line);
     log(&format!(
         "restore  rust_cargo: Rust {} (asked: {})",
         rust.toolchain.release,
@@ -1250,51 +1147,18 @@ pub(super) async fn build(
         )?;
     }
 
-    // The source: the files that were planned, and nothing else.
-    let (from, into) = (bundle.to_path_buf(), dirs.project.clone());
-    let copied = blocking(move || {
-        let files = walk_source(&from, &RUST_LEFT_OUT)?;
-        copy_source(&from, &files, &into)
-    })
-    .await??;
-    if copied != rust.source_digest {
-        return Err(Error::new(
-            ErrorCode::RequestInvalid,
-            "the bundle changed after it was planned; deploy again",
-        ));
-    }
+    phases
+        .copy(bundle, RUST_LEFT_OUT, &dirs.project, &rust.source_digest)
+        .await?;
 
-    if let Some(port) = settings
-        .proxy_ports
-        .iter()
-        .find(|p| **p < 1024 && **p != 443)
-    {
-        return Err(Error::new(
-            ErrorCode::RestorePackageBuildFailed,
-            format!("the build's proxy may not allow the privileged port {port}"),
-        ));
-    }
+    phases.check_proxy_ports()?;
     // The proxy is for the fetch alone; a vendored build has none.
-    let mut proxy = None;
-    let mut proxy_port = 0;
-    if rust.vendor.is_none() {
-        let allowed = settings.allowed_hosts.clone();
-        let started = match runner.proxy_socket(spec.build_id) {
-            Some(socket) => BuildProxy::start_unix(allowed, log_path.to_path_buf(), socket).await,
-            None => {
-                BuildProxy::start_with(crate::build_proxy::BuildProxyConfig {
-                    allowed_hosts: allowed,
-                    allowed_ports: settings.proxy_ports.clone(),
-                    log: log_path.to_path_buf(),
-                    connect_timeout: std::time::Duration::from_secs(30),
-                })
-                .await
-            }
-        }
-        .map_err(|e| fs_error("cannot start the build's proxy", e))?;
-        proxy_port = started.port();
-        proxy = Some(started);
-    }
+    let proxy = if rust.vendor.is_none() {
+        Some(phases.start_proxy(runner).await?)
+    } else {
+        None
+    };
+    let proxy_port = proxy.as_ref().map_or(0, BuildProxy::port);
     let vendor_dir = rust
         .vendor
         .as_ref()
@@ -1334,43 +1198,8 @@ pub(super) async fn build(
         job
     });
     let compile = compile_job(spec, &dirs, settings, log_path, jobs).ok_or_else(not_built_yet)?;
-    // Where the Hub measures the build itself (`process`), it counts the
-    // scratch directory and the environment together against
-    // `builds.rust.disk`; a sandbox is measured by its helper.
-    let peak = super::Peak::default();
-    let (mut fetch, mut compile) = (fetch, compile);
-    arm_disk_watch(
-        fetch.iter_mut().chain(std::iter::once(&mut compile)),
-        runner.sandboxed(),
-        settings.rust_limits.disk,
-        env_dir,
-        &peak,
-    );
-
-    // The build writes to its log file; the sink hears it from there.
-    let forwarded = Arc::new(AtomicU64::new(0));
-    let follower = {
-        let mut stream = logs::read(log_path, 0, true);
-        let sink = sink.clone();
-        let forwarded = Arc::clone(&forwarded);
-        super::AbortOnDrop::spawn(async move {
-            while let Some(line) = stream.next().await {
-                sink.line(&line.text);
-                forwarded.store(line.next_offset, Ordering::SeqCst);
-            }
-        })
-    };
-
-    let started = Instant::now();
-    let proxy_cell = Arc::new(tokio::sync::Mutex::new(proxy));
-    let report_cell: Arc<std::sync::Mutex<Option<ProxyReport>>> = Arc::default();
-    let fetch_started = Instant::now();
-    let fetch_ended: Arc<std::sync::Mutex<Option<Instant>>> = Arc::default();
-    let compile_mark: Arc<std::sync::Mutex<u64>> = Arc::default();
     let sandboxed = runner.sandboxed();
-    let close = {
-        let (proxy_cell, report_cell) = (Arc::clone(&proxy_cell), Arc::clone(&report_cell));
-        let (fetch_ended, compile_mark) = (Arc::clone(&fetch_ended), Arc::clone(&compile_mark));
+    let fetched = |fetch_started: Instant| {
         let (log_path, cargo_home, hosts) = (
             log_path.to_path_buf(),
             dirs.cargo_home.clone(),
@@ -1385,12 +1214,6 @@ pub(super) async fn build(
         let (git_sources, used_registries) = (git_sources.clone(), used_registries.clone());
         let vendored = rust.vendor.is_some();
         Box::pin(async move {
-            if let Some(proxy) = proxy_cell.lock().await.take() {
-                let report = proxy.stop().await;
-                *report_cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
-            }
-            let now = Instant::now();
-            *fetch_ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
             // The compile has no proxy and no network: the configuration is
             // written again without the one and with the other closed.
             let again = cargo_config(&CargoConfig {
@@ -1461,98 +1284,35 @@ pub(super) async fn build(
                     Err(_) => format!("fetch    done{from}, {secs} s"),
                 }
             };
-            let _ = logs::append_line(&log_path, &line);
-            let _ = logs::append_line(&log_path, "compile  network closed");
-            *compile_mark.lock().unwrap_or_else(|e| e.into_inner()) =
-                std::fs::metadata(&log_path).map_or(0, |m| m.len());
-            Ok(())
-        }) as crate::backend::BoxFuture<'_, Result<()>>
+            Ok(line)
+        }) as crate::backend::BoxFuture<'_, Result<String>>
     };
-    let outcome = runner.run_two_phases(fetch.as_ref(), &compile, close).await;
-    // A fetch that failed never ran `close`: the proxy is stopped here.
-    if let Some(proxy) = proxy_cell.lock().await.take() {
-        let report = proxy.stop().await;
-        *report_cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
-    }
-    follower.stop().await;
-    let mut rest = logs::read(log_path, forwarded.load(Ordering::SeqCst), false);
-    while let Some(line) = rest.next().await {
-        sink.line(&line.text);
-    }
-    let report = report_cell
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .unwrap_or_default();
-
     let limits = &settings.rust_limits;
-    match outcome? {
+    let ended = phases
+        .run(runner, proxy, fetch, compile, limits.disk, fetched)
+        .await?;
+    match &ended.outcome {
         super::BuildOutcome::Succeeded => {}
         stopped @ (super::BuildOutcome::TimedOut
         | super::BuildOutcome::OutOfMemory { .. }
         | super::BuildOutcome::DiskLimit { .. }
         | super::BuildOutcome::DiskLow { .. }) => {
-            return Err(stop_error(&stopped, limits));
+            return Err(stop_error(stopped, limits));
         }
         super::BuildOutcome::Failed { step, code } => {
             let tail = super::log_tail(log_path, 4096);
-            let report = if step == 0 {
-                report
-            } else {
-                ProxyReport::default()
-            };
-            return Err(rust_failure(step, code, &tail, &report));
+            return Err(rust_failure(*step, *code, &tail, &ended.report));
         }
     }
 
     // The compile's own line.
-    let compile_text = {
-        let mark = *compile_mark.lock().unwrap_or_else(|e| e.into_inner());
-        let path = log_path.to_path_buf();
-        let whole = blocking(move || std::fs::read_to_string(path).unwrap_or_default()).await?;
-        whole
-            .get(usize::try_from(mark).unwrap_or(0)..)
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let compiled = compile_text
+    let compile = phases.compiled(runner, &ended).await?;
+    let compiled = compile
+        .text
         .lines()
         .filter(|l| l.trim_start().starts_with("Compiling "))
         .count();
-    let compile_secs = fetch_ended
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .map_or(started.elapsed(), |t| t.elapsed())
-        .as_secs();
-    // A sandboxed build's scratch is gone: its unit's helper removed it
-    // with the hand-over.
-    let scratch_text = if sandboxed {
-        match reported_peak(&compile_text) {
-            Some(u64::MAX) => "; peak scratch unknown".to_owned(),
-            Some(bytes) => format!("; peak scratch {}", gib(bytes)),
-            None => String::new(),
-        }
-    } else {
-        let scratch = dirs.root.clone();
-        let size = tokio::task::spawn_blocking(move || super::measure_tree(&scratch))
-            .await
-            .unwrap_or(0);
-        // The largest figure of the measures during the build, and this one.
-        let most = size.max(peak.0.load(Ordering::Relaxed));
-        let shown = if most == u64::MAX {
-            "unknown".to_owned()
-        } else {
-            gib(most)
-        };
-        format!("; peak scratch {shown}")
-    };
-    let line = format!(
-        "compile  {compiled} crates in {} min {} s{scratch_text}",
-        compile_secs / 60,
-        compile_secs % 60
-    );
-    log(&line)?;
-    sink.line(&line);
+    phases.say(&format!("compile  {compiled} crates in {}", compile.took))?;
 
     // The hand-over: one regular file, copied.
     let selection = &rust.selection;
@@ -1612,18 +1372,9 @@ pub(super) async fn build(
         }
         Err(refusal) => format!("binary   {}, {}", selection.bin, refusal.says()),
     };
-    log(&binary_line)?;
-    sink.line(&binary_line);
+    phases.say(&binary_line)?;
 
-    let record = super::EnvRecord {
-        key: spec.key.clone(),
-        kind: spec.kind,
-        platform: builder.platform.clone(),
-        interpreter: spec.interpreter.clone(),
-        private_space_id: spec.private_space_id,
-        built_at: super::now_millis(),
-    };
-    super::finish(env_dir, &record).map_err(|e| fs_error("cannot finish the environment", e))
+    phases.finish(&builder.platform)
 }
 
 /// What an environment holds besides `bin/<bin>`, said as a short text, or

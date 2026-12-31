@@ -20,6 +20,7 @@ pub mod python_uv;
 pub mod r_renv;
 pub mod rust_cargo;
 pub mod toolchain;
+mod two_phase;
 
 use crate::backend::{
     BoxFuture, EnvKind, EnvironmentRef, EnvironmentSpec, Interpreter, LogSink, io_error,
