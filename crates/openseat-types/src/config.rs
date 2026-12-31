@@ -6337,6 +6337,12 @@ impl HubConfig {
                     .to_owned(),
             );
         }
+        if self.elixir.migrate_timeout > self.limits.run_timeout {
+            warnings.push(format!(
+                "elixir.migrate_timeout is {}, and limits.run_timeout is {}: no run may take longer than limits.run_timeout, so a migration is ended after {}. Raise limits.run_timeout, or lower elixir.migrate_timeout.",
+                self.elixir.migrate_timeout, self.limits.run_timeout, self.limits.run_timeout
+            ));
+        }
         if self.safeguards.allow_unprotected {
             warnings.push(
                 "[safeguards] allow_unprotected is set: NOT FOR PRODUCTION. The safeguards of a backend whose content runs as the Hub's user are lifted: every publisher gets every external token, and secrets, integrations and connections are stored where any content can read them. Remove it before anything of value is stored."
@@ -8025,6 +8031,23 @@ path = "/usr/bin/python3.12"
         assert_eq!(
             serde_json::to_string(&config.interpreters).unwrap(),
             r#"{"python":[{"version":"3.12","path":"/usr/bin/python3.12"}],"r":[]}"#
+        );
+    }
+
+    #[test]
+    fn a_migration_that_may_take_longer_than_any_run_is_warned_about() {
+        let with = |time: &str| {
+            let text = format!("{MINIMAL}\n[elixir]\nmigrate_timeout = \"{time}\"\n");
+            HubConfig::parse(&text).unwrap()
+        };
+        let most = with("10m").limits.run_timeout;
+        assert!(with(&most.to_string()).warnings().is_empty());
+        let warnings = with("30d").warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("elixir.migrate_timeout is 30d")
+                && warnings[0].contains(&format!("limits.run_timeout is {most}")),
+            "{warnings:?}"
         );
     }
 

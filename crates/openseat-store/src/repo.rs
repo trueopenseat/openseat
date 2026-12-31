@@ -2317,6 +2317,11 @@ pub trait RunRepo: Send + Sync {
     /// placement row: the space is not held by another member, and
     /// `gate` allows one more over the space's running runs.
     ///
+    /// A run with the trigger `migrate` is taken only while a deployment
+    /// that names it (`run_id`) is `migrating`, and only while no other
+    /// migration of the space runs, waits for longer, or may still run as a
+    /// stray unit at `run.updated_at` (EL5). Otherwise: `Taken::NoRoom`.
+    ///
     /// A take that finds the row `running` under `node` with the
     /// instance that `run` holds is the same take, made before and
     /// answered again (C41, C129(3)): `Taken::Yes` with the stored row.

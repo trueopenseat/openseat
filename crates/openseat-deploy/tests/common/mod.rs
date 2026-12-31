@@ -736,6 +736,35 @@ pub async fn join_member_as(store: &openseat_store::HubStore, id: &str, name: &s
     join_member_of_serial(store, id, name, first, openseat_types::release::SERIAL).await;
 }
 
+/// The member `gone` stops answering and `by` declares and cleans it, as a
+/// janitor does: its unfinished deployments are ended, and its tasks here
+/// are told nothing.
+pub async fn goes_away(store: &openseat_store::HubStore, gone: &str, by: &str) {
+    use openseat_store::model::{Leased, NodeId};
+    use openseat_store::repo::{LeaseRepo, MemberRepo};
+    let (gone, by) = (NodeId(gone.to_owned()), NodeId(by.to_owned()));
+    let held = store
+        .hold_lease(
+            openseat_deploy::janitor::LEASE,
+            &by,
+            openseat_deploy::janitor::LEASE_TTL,
+        )
+        .await
+        .unwrap();
+    let Leased::Held(lease) = held else {
+        panic!("`by` takes the lease");
+    };
+    let members = store.members().await.unwrap();
+    let seen = members
+        .into_iter()
+        .find(|(member, _)| member.id == gone)
+        .and_then(|(_, beat)| beat)
+        .expect("a heartbeat of the member")
+        .beat_at;
+    assert!(store.declare_gone(&gone, seen, &lease).await.unwrap());
+    assert!(store.clean_member(&gone, &lease).await.unwrap().is_some());
+}
+
 /// As [`join_member_as`], for a member of the release with this serial.
 pub async fn join_member_of_serial(
     store: &openseat_store::HubStore,

@@ -2123,6 +2123,7 @@ pub async fn bundles_and_deployments<S: Store>(store: &S) {
     let mut current = planning;
     for next in [
         DeploymentState::Restoring,
+        DeploymentState::Migrating,
         DeploymentState::Starting,
         DeploymentState::Activating,
     ] {

@@ -1518,7 +1518,7 @@ mod tests {
         assert_eq!(own["RELEASE_DISTRIBUTION"], "none");
     }
 
-    /// EL-24: a release may write its settings there, secrets included.
+    /// The same for a run, whose directory is not an instance's.
     #[test]
     fn a_run_of_a_release_never_has_the_shared_tmp_or_the_directory_of_an_instance() {
         let (layout, run) = (layout(), InstanceId::new());
@@ -1536,6 +1536,7 @@ mod tests {
         assert_ne!(own, release_tmp("process", &layout, &run));
     }
 
+    /// EL-24: a release may write its settings there, secrets included.
     #[test]
     fn a_release_has_a_private_directory_that_goes_with_its_instance() {
         use openseat_types::config::BackendKind;

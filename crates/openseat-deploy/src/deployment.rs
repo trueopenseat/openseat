@@ -249,6 +249,8 @@ pub(crate) struct Run {
     pub(crate) row: Deployment,
     pub(crate) log: DeployLog,
     pub(crate) cancel: watch::Receiver<bool>,
+    /// Its migration ran to its end (EL5).
+    pub(crate) migrated: bool,
     content_type: String,
     phase: Option<Phase>,
     phase_started: u64,
@@ -821,6 +823,7 @@ impl<S: Store + 'static> Deployer<S> {
             cancel: cancel_rx,
             content_type: space.content_type.clone(),
             phase: None,
+            migrated: false,
             phase_started: inner.clock.now(),
             proves: None,
             asked,
@@ -1062,7 +1065,10 @@ impl<S: Store + 'static> Deployer<S> {
                     .hub(&format!("version {} is active", version.number));
                 (DeploymentState::Succeeded, None)
             }
-            Err(error) => {
+            Err(mut error) => {
+                if run.migrated {
+                    error.message = crate::migration::with_its_changes(&error.message);
+                }
                 let mut body = ErrorBody::from(error).log_tail(run.log.take_tail());
                 if let Some(phase) = run.phase.take() {
                     run.log.phase(phase, PhaseStatus::Failed, took);
@@ -1080,6 +1086,7 @@ impl<S: Store + 'static> Deployer<S> {
         let failed = error.as_ref().map(|body| {
             let mut e = Error::new(body.code, body.message.clone());
             e.fault = body.fault;
+            e.detail.clone_from(&body.detail);
             e
         });
         // What a failure means for the source's commit is recorded while

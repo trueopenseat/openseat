@@ -20,10 +20,12 @@ use openseat_types::plan::{
     JobMark, JobPlan, Placeholders, Plan, RunPlan, Tools, VersionPlan, Workdir,
 };
 
-/// What a person has to know after a migration that did not succeed.
-const STILL_ACTIVE: &str = "The previous version is still active. A part of the changes may \
-                            already be in the database, and the Hub does not undo them. Correct \
-                            the migration and deploy again.";
+/// What a migration that began may leave behind.
+const NOT_UNDONE: &str =
+    "A part of the changes may already be in the database, and the Hub does not undo them.";
+
+/// What a migration that never began leaves behind.
+const UNCHANGED: &str = "The database was not changed by it.";
 
 /// Whether a deployment with this trigger runs the migration of `plan`.
 pub(crate) fn applies(plan: &VersionPlan, trigger: DeploymentTrigger) -> bool {
@@ -74,13 +76,25 @@ pub(crate) fn job_of(plan: &Plan) -> Option<JobPlan> {
     })
 }
 
+/// The message of a deployment that failed after its migration succeeded.
+pub(crate) fn with_its_changes(message: &str) -> String {
+    let message = message.trim_end();
+    let end = if message.ends_with('.') { "" } else { "." };
+    format!(
+        "{message}{end} The migration of this deployment succeeded, and its changes stay in the \
+         database."
+    )
+}
+
 impl<S: Store + 'static> Deployer<S> {
     /// Runs the migration of `version` and waits for its end. The caller
     /// holds the space's gate; the deployment is `migrating` meanwhile.
     ///
-    /// Errors: `deploy.migration_failed`, `deploy.migration_timeout`, and
-    /// `deploy.cancelled` when the deployment was cancelled. A run that was
-    /// never started keeps the code of what stood in its way.
+    /// Errors: `deploy.migration_failed`, `deploy.migration_timeout`,
+    /// `run.lost` when the Hub does not know how far it came,
+    /// `deploy.in_progress` when it waited for too long to begin, and
+    /// `deploy.cancelled` when the deployment was cancelled. A run that a
+    /// backend refused keeps that code.
     pub(crate) async fn migrate(
         &self,
         run: &mut Run,
@@ -105,33 +119,195 @@ impl<S: Store + 'static> Deployer<S> {
         match ended {
             Ok((ended, _)) => {
                 run.row.run_id = Some(ended.id);
+                run.migrated = true;
                 run.log.hub("the migration succeeded");
                 Ok(())
             }
-            Err(error) => Err(failed(error)),
+            Err(error) => {
+                let began = self.migration_began(run).await;
+                Err(failed(error, began, space.active_version_id.is_some()))
+            }
+        }
+    }
+
+    /// Whether a node took the run of this deployment's migration. `true`
+    /// when that cannot be read: the text then claims no more than is known.
+    async fn migration_began(&self, run: &Run) -> bool {
+        let store = &self.inner.store;
+        let row = match store.deployment(run.row.id).await {
+            Ok(Some(row)) => row,
+            Ok(None) | Err(_) => return true,
+        };
+        // Named right after it was stored, and taken only then.
+        let Some(id) = row.run_id else {
+            return false;
+        };
+        match store.run(id).await {
+            Ok(Some(migration)) => migration.started_at.is_some(),
+            Ok(None) | Err(_) => true,
         }
     }
 }
 
-/// The error of a deployment whose migration ended with `error`.
-fn failed(error: Error) -> Error {
-    let code = match error.code {
-        ErrorCode::RunTimedOut => ErrorCode::DeployMigrationTimeout,
-        // The run's own ends: the program failed, used too much memory, was
-        // cancelled by itself, or was lost.
-        code if code.as_str().starts_with("run.") => ErrorCode::DeployMigrationFailed,
-        // The deployment was cancelled, or nothing was started.
-        _ => return error,
+/// The error of a deployment whose migration ended with `error`. `began`:
+/// the program may have run. `serves`: the space has an active version.
+fn failed(error: Error, began: bool, serves: bool) -> Error {
+    let active = if serves {
+        "The previous version is still active."
+    } else {
+        "No version of this space is active yet."
     };
-    let of = Error::new(
-        code,
-        format!(
-            "the migration did not succeed: {}. {STILL_ACTIVE}",
-            error.message
+    let why = &error.message;
+    let mut detail = error.detail.clone();
+    let (code, message) = match error.code {
+        ErrorCode::DeployCancelled if began => (
+            error.code,
+            format!(
+                "the deployment was cancelled during its migration. {active} {NOT_UNDONE} The \
+                 next deployment runs the migration again."
+            ),
         ),
-    );
-    match error.detail {
+        ErrorCode::DeployCancelled => (
+            error.code,
+            format!(
+                "the deployment was cancelled before its migration started. {UNCHANGED} {active}"
+            ),
+        ),
+        ErrorCode::RunTimedOut => (
+            ErrorCode::DeployMigrationTimeout,
+            format!(
+                "the migration did not succeed: {why}. {active} {NOT_UNDONE} Correct the \
+                 migration and deploy again."
+            ),
+        ),
+        // The Hub's fault and not the bundle's. The mark keeps following
+        // from trying the commit again by itself.
+        ErrorCode::RunLost => {
+            if let Some(serde_json::Value::Object(detail)) = &mut detail {
+                detail.insert(OF_A_MIGRATION.to_owned(), true.into());
+            }
+            (
+                error.code,
+                format!(
+                    "the Hub lost the run of the migration and does not know how far it came: \
+                     {why}. {active} {NOT_UNDONE} The migration is not tried again by itself. \
+                     Look at the database, then deploy again: that runs the migration again."
+                ),
+            )
+        }
+        // The run's own ends: the program failed, used too much memory, or
+        // was cancelled by itself.
+        code if began && code.as_str().starts_with("run.") => (
+            ErrorCode::DeployMigrationFailed,
+            format!(
+                "the migration did not succeed: {why}. {active} {NOT_UNDONE} Correct the \
+                 migration and deploy again."
+            ),
+        ),
+        // It could not go on, or it is not certain that nothing ran.
+        code if began => (
+            code,
+            format!("the migration could not run: {why}. {active} {NOT_UNDONE} Deploy again."),
+        ),
+        code => (
+            if code.as_str().starts_with("run.") {
+                ErrorCode::DeployMigrationFailed
+            } else {
+                code
+            },
+            format!("the migration was not started: {why}. {UNCHANGED} {active} Deploy again."),
+        ),
+    };
+    let of = Error::new(code, message);
+    match detail {
         Some(detail) => of.with_detail(detail),
         None => of,
+    }
+}
+
+/// The key of an error's detail that says it is a migration's.
+const OF_A_MIGRATION: &str = "migration";
+
+/// Whether `error` is a migration's that the Hub lost: how far it came is
+/// not known, so nobody but a person starts it again.
+pub(crate) fn was_lost(error: &Error) -> bool {
+    error.code == ErrorCode::RunLost
+        && error
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail.get(OF_A_MIGRATION).is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PART: &str = " A part of the changes may already be in the database, and the Hub does \
+                        not undo them.";
+
+    fn said(code: ErrorCode, began: bool, serves: bool) -> (ErrorCode, String) {
+        let error = Error::new(code, "why").with_detail(serde_json::json!({ "run": "x" }));
+        let error = failed(error, began, serves);
+        assert_eq!(was_lost(&error), code == ErrorCode::RunLost);
+        (error.code, error.message)
+    }
+
+    #[test]
+    fn the_text_says_what_is_active_and_what_may_be_changed() {
+        for (serves, active) in [
+            (true, "The previous version is still active."),
+            (false, "No version of this space is active yet."),
+        ] {
+            let correct = format!("{active}{PART} Correct the migration and deploy again.");
+            for (code, of) in [
+                (ErrorCode::RunFailed, ErrorCode::DeployMigrationFailed),
+                (ErrorCode::RunOomKilled, ErrorCode::DeployMigrationFailed),
+                (ErrorCode::RunTimedOut, ErrorCode::DeployMigrationTimeout),
+            ] {
+                let (code, message) = said(code, true, serves);
+                assert_eq!(code, of);
+                assert_eq!(
+                    message,
+                    format!("the migration did not succeed: why. {correct}")
+                );
+            }
+            let cancelled = ErrorCode::DeployCancelled;
+            assert_eq!(
+                said(cancelled, true, serves),
+                (
+                    cancelled,
+                    format!(
+                        "the deployment was cancelled during its migration. {active}{PART} The \
+                         next deployment runs the migration again."
+                    )
+                )
+            );
+            assert_eq!(
+                said(cancelled, false, serves),
+                (
+                    cancelled,
+                    format!(
+                        "the deployment was cancelled before its migration started. The database \
+                         was not changed by it. {active}"
+                    )
+                )
+            );
+            let (code, message) = said(ErrorCode::RunLost, true, serves);
+            assert_eq!(code, ErrorCode::RunLost);
+            assert!(message.contains(&format!(
+                "does not know how far it came: why. {active}{PART}"
+            )));
+            let (code, message) = said(ErrorCode::DeployInProgress, false, serves);
+            assert_eq!(code, ErrorCode::DeployInProgress);
+            assert!(
+                message.contains("The database was not changed by it."),
+                "{message}"
+            );
+        }
+        assert_eq!(
+            with_its_changes("it did not start; the previous version is still active"),
+            "it did not start; the previous version is still active. The migration of this \
+             deployment succeeded, and its changes stay in the database."
+        );
     }
 }

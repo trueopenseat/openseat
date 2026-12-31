@@ -24,10 +24,12 @@ use openseat_exec::{
 use openseat_secrets::Keys;
 use openseat_store::HubStore;
 use openseat_store::model::{
-    ChangeState, Deployment, DeploymentState, Integration, Run, ServerRole, Source, Space, User,
+    ChangeState, Deployment, DeploymentState, Integration, NodeId, Run, ServerRole, Source, Space,
+    User,
 };
 use openseat_store::repo::{
-    BackendRepo, DeploymentRepo, GalaxyRepo, IntegrationRepo, RunRepo, SpaceRepo, UserRepo,
+    BackendRepo, DeploymentRepo, GalaxyRepo, IntegrationRepo, MemberRepo, PlacementRepo, RunRepo,
+    SpaceRepo, UserRepo,
 };
 use openseat_store::testing_postgres::StoreAt;
 use openseat_types::api::deployments::{DeploymentLogEvent, DeploymentTrigger};
@@ -42,7 +44,7 @@ use openseat_types::paths::Layout;
 use openseat_types::ports::{
     FetchedBundle, FollowGuard, FollowedSource, PollError, PortFuture, SourcePoller,
 };
-use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
+use openseat_types::spec::{InstanceSpec, RunEnd, RunFinished, RunSpec, RunStatus};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -52,6 +54,15 @@ use std::time::{Duration, Instant};
 const STILL_ACTIVE: &str = "The previous version is still active. A part of the changes may \
                             already be in the database, and the Hub does not undo them. Correct \
                             the migration and deploy again.";
+
+/// The same for a space that has no version yet.
+const NONE_ACTIVE: &str = "No version of this space is active yet. A part of the changes may \
+                           already be in the database, and the Hub does not undo them. Correct \
+                           the migration and deploy again.";
+
+/// The end of a failure that came after the migration.
+const ITS_CHANGES: &str = "The migration of this deployment succeeded, and its changes stay in \
+                           the database.";
 
 /// A program that notes its start and answers with its version.
 const SERVER: &str = r#"#!/usr/local/bin/python3
@@ -308,6 +319,10 @@ struct Real {
 impl Real {
     /// A Hub at `place`, before it takes up what an earlier one left.
     async fn starting(place: &Place, runs: RunLimits) -> Self {
+        Self::starting_as(place, runs, "node-1", true).await
+    }
+
+    async fn starting_as(place: &Place, runs: RunLimits, node: &str, one_member: bool) -> Self {
         let layout = place.layout.clone();
         let file = layout.database();
         let database = place.database.get_or_init(|| StoreAt::new(&file)).await;
@@ -369,6 +384,8 @@ impl Real {
             config: openseat_deploy::DeployConfig {
                 timeouts: Default::default(),
                 runs,
+                node_id: node.into(),
+                one_member,
                 ..config()
             },
         });
@@ -386,7 +403,10 @@ impl Real {
     }
 
     async fn at(place: &Place, runs: RunLimits) -> Self {
-        let real = Self::starting(place, runs).await;
+        Self::started(Self::starting(place, runs).await)
+    }
+
+    fn started(real: Self) -> Self {
         real.dispatcher.nothing_to_adopt();
         real.deployer.start_runner();
         real
@@ -833,10 +853,9 @@ async fn a_first_deployment_that_fails_to_migrate_leaves_the_space_undeployed() 
     let ended = hub
         .finish(&hub.begin(space.id, &migration("exit 1")).await)
         .await;
-    assert_eq!(
-        hub.failed(&ended).await.code,
-        ErrorCode::DeployMigrationFailed
-    );
+    let error = hub.failed(&ended).await;
+    assert_eq!(error.code, ErrorCode::DeployMigrationFailed);
+    assert!(error.message.ends_with(NONE_ACTIVE), "{}", error.message);
     let row = hub.store.space(space.id).await.unwrap().unwrap();
     assert_eq!(row.active_version_id, None);
     assert_eq!(hub.order(space.id), pairs(&[("migrate", 1)]));
@@ -1196,6 +1215,11 @@ async fn a_deployment_cancelled_while_its_migration_waits_runs_nothing() {
     let ended = over(&hub, &begun).await;
     assert_eq!(ended.state, DeploymentState::Cancelled);
     assert_eq!(ended.error_code, Some(ErrorCode::DeployCancelled));
+    assert_eq!(
+        message(&hub, &ended),
+        "the deployment was cancelled before its migration started. The database was not \
+         changed by it. No version of this space is active yet."
+    );
     let runs = hub.store.list_runs(space.id, None, 50).await.unwrap();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].state, RunState::Cancelled);
@@ -1342,4 +1366,315 @@ async fn nobody_can_ask_for_a_migration_run() {
         );
     }
     assert_eq!(migrations(&hub, &space).await, 1);
+}
+
+/// The message of a deployment that did not succeed.
+fn message(hub: &Hub, ended: &Deployment) -> String {
+    hub.deployer.deployment_error(ended).unwrap().message
+}
+
+/// The lines of the deployment's log.
+fn lines(hub: &Hub, of: &Deployment) -> Vec<String> {
+    let records = hub.deployer.logs().read(of.id, 0);
+    let text = records.into_iter().filter_map(|record| match record.event {
+        DeploymentLogEvent::Line(line) => Some(line.text),
+        _ => None,
+    });
+    text.collect()
+}
+
+/// The migration of the space that is not over.
+async fn unfinished(hub: &Hub, space: &Space) -> Option<Run> {
+    let runs = hub.store.list_unfinished_runs_of(space.id).await.unwrap();
+    runs.into_iter().next()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_migration_says_what_it_may_leave() {
+    let hub = fake(RunLimits::default()).await;
+    let space = elixir_space(&hub, "shop").await;
+    let project = elixir::project("shop", "");
+    for active in [
+        "No version of this space is active yet.",
+        "The previous version is still active.",
+    ] {
+        hub.fake.push_run_behaviour(RunBehaviour::Hangs);
+        let begun = hub
+            .begin(space.id, &elixir::files(&project, active, "migrate"))
+            .await;
+        hub.until("the migration to run", || async {
+            hub.clock.advance(Duration::from_millis(500));
+            !hub.fake.running_runs().is_empty()
+        })
+        .await;
+        hub.deployer.cancel_deployment(begun.id).await.unwrap();
+        let ended = over(&hub, &begun).await;
+        assert_eq!(ended.error_code, Some(ErrorCode::DeployCancelled));
+        assert_eq!(
+            message(&hub, &ended),
+            format!(
+                "the deployment was cancelled during its migration. {active} A part of the \
+                 changes may already be in the database, and the Hub does not undo them. The \
+                 next deployment runs the migration again."
+            )
+        );
+        assert!(hub.fake.running_runs().is_empty());
+        deployed(&hub, &space, &format!("after: {active}")).await;
+    }
+}
+
+/// The space's gate is held while a migration waits, so the wait has an
+/// end: `timeouts.queue`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_migration_that_finds_no_place_says_so_and_ends_with_nothing_run() {
+    let host = Hub::host(elixir::registry()).await;
+    let settings = elixir::settings(host.dir.path());
+    let mut config = config();
+    config.runs.concurrent = 0;
+    config.timeouts.queue = Duration::from_secs(120);
+    let hub = Hub::on_with_settings(host, config, settings);
+    hub.deployer.start_runner();
+    let space = elixir_space(&hub, "shop").await;
+    let project = elixir::project("shop", "");
+    let begun = hub
+        .begin(space.id, &elixir::files(&project, "one", "migrate"))
+        .await;
+    let ended = over(&hub, &begun).await;
+    assert_eq!(ended.state, DeploymentState::Failed);
+    assert_eq!(ended.error_code, Some(ErrorCode::DeployInProgress));
+    let said = message(&hub, &ended);
+    assert!(said.contains("no free place for a run in 2m"), "{said}");
+    assert!(
+        said.contains("The database was not changed by it. No version of this space is active"),
+        "{said}"
+    );
+    let log = lines(&hub, &ended);
+    let waits = "the migration waits for a free place for a run";
+    assert_eq!(log.iter().filter(|l| *l == waits).count(), 1, "{log:?}");
+    let runs = hub.store.list_runs(space.id, None, 50).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        (runs[0].state, runs[0].started_at),
+        (RunState::Cancelled, None)
+    );
+    assert!(hub.fake.run_specs().is_empty());
+    assert_eq!(hub.starts(), 0);
+}
+
+/// The unit of an earlier migration that could not be stopped may still
+/// change the database: the next one waits for it, and not for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_migration_waits_for_the_unit_of_an_earlier_one() {
+    let host = Hub::host(elixir::registry()).await;
+    let settings = elixir::settings(host.dir.path());
+    let mut config = config();
+    config.timeouts.queue = Duration::from_secs(120);
+    let hub = Hub::on_with_settings(host, config, settings);
+    hub.deployer.start_runner();
+    hub.fake.set_run_behaviour(RunBehaviour::succeeds(&[]));
+    let space = elixir_space(&hub, "shop").await;
+    deployed(&hub, &space, "one").await;
+    let first = hub
+        .store
+        .list_runs(space.id, None, 1)
+        .await
+        .unwrap()
+        .remove(0);
+    let unit = openseat_store::model::StrayUnit {
+        run_id: first.id,
+        space_id: space.id,
+        instance_id: InstanceId::new(),
+        until: hub.now() + 24 * 60 * 60_000,
+    };
+    hub.store.put_stray_unit(&unit, hub.now()).await.unwrap();
+    let project = elixir::project("shop", "");
+    let begun = hub
+        .begin(space.id, &elixir::files(&project, "two", "migrate"))
+        .await;
+    let ended = over(&hub, &begun).await;
+    assert_eq!(ended.error_code, Some(ErrorCode::DeployInProgress));
+    let said = message(&hub, &ended);
+    assert!(
+        said.contains("an earlier migration of this space may still be running")
+            && said.contains("The previous version is still active."),
+        "{said}"
+    );
+    assert_eq!(hub.fake.run_specs().len(), 1, "nothing was run");
+
+    let begun = hub
+        .begin(space.id, &elixir::files(&project, "three", "migrate"))
+        .await;
+    let waits = "the migration waits until an earlier migration of this space has ended";
+    hub.until("the wait to be said", || async {
+        hub.clock.advance(Duration::from_millis(500));
+        lines(&hub, &begun).iter().any(|line| line == waits)
+    })
+    .await;
+    assert_eq!(hub.fake.run_specs().len(), 1);
+    hub.store.delete_stray_unit(first.id).await.unwrap();
+    assert_eq!(over(&hub, &begun).await.state, DeploymentState::Succeeded);
+    assert_eq!(hub.fake.run_specs().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_after_the_migration_says_that_its_changes_stay() {
+    let hub = fake(RunLimits::default()).await;
+    let space = elixir_space(&hub, "shop").await;
+    deployed(&hub, &space, "one").await;
+    hub.fake
+        .set_behaviour(openseat_exec::fake::Behaviour::ExitsAtStart { code: 1 });
+    let project = elixir::project("shop", "");
+    let begun = hub
+        .begin(space.id, &elixir::files(&project, "two", "migrate"))
+        .await;
+    let ended = over(&hub, &begun).await;
+    assert_eq!(ended.state, DeploymentState::Failed);
+    let said = message(&hub, &ended);
+    assert!(said.ends_with(ITS_CHANGES), "{said}");
+
+    // Without a migration there is nothing to say.
+    let begun = hub
+        .begin(space.id, &elixir::files(&project, "three", ""))
+        .await;
+    let ended = over(&hub, &begun).await;
+    assert_eq!(ended.state, DeploymentState::Failed);
+    let said = message(&hub, &ended);
+    assert!(!said.contains("migration"), "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_timeout_names_the_key_that_applied() {
+    let hub = fake(RunLimits {
+        migrate_timeout: Duration::from_secs(60),
+        migrate_timeout_key: "limits.run_timeout",
+        ..RunLimits::default()
+    })
+    .await;
+    let space = elixir_space(&hub, "shop").await;
+    hub.fake.push_run_behaviour(RunBehaviour::Hangs);
+    let project = elixir::project("shop", "");
+    let begun = hub
+        .begin(space.id, &elixir::files(&project, "one", "migrate"))
+        .await;
+    hub.until("the migration to run", || async {
+        hub.clock.advance(Duration::from_millis(500));
+        !hub.fake.running_runs().is_empty()
+    })
+    .await;
+    let going = unfinished(&hub, &space).await.unwrap();
+    assert!(hub.fake.end_run(going.id, RunEnd::TimedOut, None));
+    let ended = over(&hub, &begun).await;
+    assert_eq!(ended.error_code, Some(ErrorCode::DeployMigrationTimeout));
+    let said = message(&hub, &ended);
+    assert!(
+        said.contains("(`limits.run_timeout`)") && !said.contains("migrate_timeout"),
+        "{said}"
+    );
+}
+
+/// The Hub does not know how far a lost migration came: its own fault, and
+/// still nothing that is tried again by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_migration_of_a_followed_commit_is_not_tried_again() {
+    let hub = fake(RunLimits::default()).await;
+    let space = elixir_space(&hub, "shop").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Lost);
+    let project = elixir::project("shop", "");
+    let files = elixir::files(&project, "one", "migrate");
+    hub.deployer.set_follow(FollowParts {
+        poller: Arc::new(OneCommit {
+            deployer: hub.deployer.clone(),
+            files: files
+                .iter()
+                .map(|(name, text)| ((*name).to_owned(), (*text).to_owned()))
+                .collect(),
+        }),
+        guard: Arc::new(MayDeploy),
+        interval: Duration::from_secs(300),
+    });
+    follow(&hub, &space).await;
+    hub.until("the commit to be tried", || async {
+        hub.clock.advance(Duration::from_secs(1));
+        hub.deployer.tick_follow().await.unwrap();
+        let all = hub.store.list_deployments(space.id, None, 5).await.unwrap();
+        all.first().is_some_and(|newest| newest.state.is_terminal())
+    })
+    .await;
+    let ended = hub
+        .store
+        .list_deployments(space.id, None, 5)
+        .await
+        .unwrap()
+        .remove(0);
+    let error = hub.deployer.deployment_error(&ended).unwrap();
+    assert_eq!(error.code, ErrorCode::RunLost);
+    assert_eq!(error.fault, openseat_types::error::Fault::Hub);
+    assert!(
+        error.message.contains("does not know how far it came")
+            && error
+                .message
+                .contains("No version of this space is active yet."),
+        "{}",
+        error.message
+    );
+    for _ in 0..60 {
+        hub.clock.advance(Duration::from_secs(60));
+        hub.deployer.tick_follow().await.unwrap();
+        hub.breathe().await;
+    }
+    let all = hub.store.list_deployments(space.id, None, 5).await.unwrap();
+    assert_eq!(all.len(), 1, "it was tried again");
+    let source = hub.store.source(space.id).await.unwrap().unwrap();
+    assert!(source.tried_given_up, "{source:?}");
+}
+
+/// Two nodes. The one that deploys goes away while the other one runs its
+/// migration, and the space is deployed again at once. The first migration
+/// does not hear the signal: the second one starts only after its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_migrations_of_a_space_never_run_at_the_same_time() {
+    let place = Place::new();
+    let one = Real::starting_as(&place, RunLimits::default(), "node-1", false).await;
+    let one = Real::started(one);
+    if matches!(place.database.get().unwrap(), StoreAt::Sqlite(_)) {
+        eprintln!("skipped: SQLite admits one member; the test needs OPENSEAT_TEST_POSTGRES");
+        return;
+    }
+    join_member_as(&one.store, "node-2", "node-2", false).await;
+    let holder = NodeId("node-2".into());
+    one.store.activate_member(&holder).await.unwrap();
+    let two = Real::starting_as(&place, RunLimits::default(), "node-2", false).await;
+    let two = Real::started(two);
+    let space = one.space("shop").await;
+    let alone = "[capacity]\nnodes = \"one\"\n";
+    let held = one.store.hold_space(space.id, &holder).await.unwrap();
+    assert_eq!(held, Some(holder));
+
+    let slow = migration(
+        "trap '' TERM\nsleep 3\necho \"end $OPENSEAT_VERSION $(date +%s%N)\" >> \"$HOME/ran\"",
+    );
+    let first = one.begin_with(space.id, &slow, alone).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while one.ran(space.id).is_empty() {
+        assert!(Instant::now() < deadline, "{:?}", one.log(&first));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let runs = one.runs(space.id).await;
+    assert_eq!(runs[0].node_id, "node-2", "the holder runs it");
+    goes_away(&one.store, "node-1", "node-2").await;
+    let row = two.store.deployment(first.id).await.unwrap().unwrap();
+    assert_eq!(row.error_code, Some(ErrorCode::DeployInterrupted));
+
+    let second = two.begin_with(space.id, &slow, alone).await;
+    let ended = two.finish(&second).await;
+    let who: Vec<String> = two.ran(space.id).into_iter().map(|ran| ran.0).collect();
+    assert_eq!(
+        ended.state,
+        DeploymentState::Succeeded,
+        "{:?}",
+        two.log(&ended)
+    );
+    assert_eq!(who, ["migrate", "end", "migrate", "end", "instance"]);
+    two.end().await;
+    one.end().await;
 }
