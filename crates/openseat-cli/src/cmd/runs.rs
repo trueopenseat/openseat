@@ -242,14 +242,21 @@ fn keep_running_on_interrupt(id: RunId) {
     });
 }
 
+/// The run of an answer. The error quotes the answer, so it is cleaned.
+fn read_run(answer: Json) -> Result<Run> {
+    serde_json::from_value(answer).map_err(|e| {
+        let e = output::clean(&e.to_string());
+        Failure::unreachable(format!("The server's answer is not a run: {e}."))
+    })
+}
+
 /// The run a request with values started. A Hub older than parameters
 /// ignores the values and answers without `params`: the run it started
 /// uses the defaults, so the command fails and names the run, which the
 /// user may cancel (M2 of the review of 3d.1-B).
 fn taken_values(answer: Json) -> Result<Run> {
     let has_params = answer.get("params").is_some();
-    let run: Run = serde_json::from_value(answer)
-        .map_err(|e| Failure::unreachable(format!("The server's answer is not a run: {e}.")))?;
+    let run = read_run(answer)?;
     if !has_params {
         return Err(Failure::unreachable(format!(
             "The Hub is older than parameters and did not take the values given with \
@@ -266,8 +273,7 @@ fn taken_values(answer: Json) -> Result<Run> {
 /// does not render the variant: the command fails and names the run it
 /// started instead, which the user may cancel.
 fn of_variant(answer: Json, variant: &str) -> Result<Run> {
-    let run: Run = serde_json::from_value(answer)
-        .map_err(|e| Failure::unreachable(format!("The server's answer is not a run: {e}.")))?;
+    let run = read_run(answer)?;
     if run.variant.as_deref() != Some(variant) {
         return Err(Failure::unreachable(format!(
             "The Hub is older than variants and did not take `--variant`: run {id} of \
@@ -596,5 +602,19 @@ pub fn runs(ctx: &Ctx, args: RunsArgs) -> Result<()> {
             let name = space_name(space.as_deref())?;
             outputs(ctx, &name, variant)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_that_is_no_run_is_quoted_without_control_characters() {
+        let Err(Failure::Unreachable(message)) = read_run(Json::from("\u{1b}[2J")) else {
+            panic!("not refused");
+        };
+        assert!(message.starts_with("The server's answer is not a run: "));
+        assert!(!message.contains(char::is_control), "{message:?}");
     }
 }
