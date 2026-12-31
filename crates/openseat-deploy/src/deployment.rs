@@ -233,6 +233,7 @@ pub(crate) async fn step<T>(
 fn build_time_key(environment: Option<&EnvironmentPlan>) -> &'static str {
     match environment {
         Some(EnvironmentPlan::RustCargo { .. }) => "builds.rust.timeout",
+        Some(EnvironmentPlan::ElixirMix { .. }) => "builds.elixir.timeout",
         Some(
             EnvironmentPlan::PythonUv { .. }
             | EnvironmentPlan::RRenv { .. }
@@ -5249,6 +5250,8 @@ mod tests {
             "kind": "rust_cargo", "lockfile": "Cargo.lock", "bin": "app", "profile": "release"
         });
         assert_eq!(key(rust), "builds.rust.timeout");
+        let elixir = serde_json::json!({ "kind": "elixir_mix", "lockfile": "mix.lock" });
+        assert_eq!(key(elixir), "builds.elixir.timeout");
         for (kind, lockfile) in [("python_uv", "uv.lock"), ("r_renv", "renv.lock")] {
             let plan = serde_json::json!({ "kind": kind, "lockfile": lockfile });
             assert_eq!(key(plan), "builds.timeout");
