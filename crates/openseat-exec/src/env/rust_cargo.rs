@@ -334,6 +334,7 @@ impl EnvBuilder {
             cargo: &self.settings.cargo_repository,
             registries: &self.settings.cargo_registries,
             allowed_hosts: &self.settings.allowed_hosts,
+            ports: &self.settings.proxy_ports,
         };
         let hosts = lock.check(&repos, vendor.is_some())?;
         if vendor.is_none() && !self.secrets_kept {
@@ -1075,6 +1076,7 @@ pub(super) async fn build(
         cargo: &settings.cargo_repository,
         registries: &settings.cargo_registries,
         allowed_hosts: &settings.allowed_hosts,
+        ports: &settings.proxy_ports,
     };
     let hosts = lock.check(&repos, rust.vendor.is_some())?;
     let git_sources = lock.git_sources();
@@ -2691,6 +2693,70 @@ mod tests {
         assert!(!vendored.contains("credential-provider"), "{vendored}");
     }
 
+    /// A build reaches port 443 only, so an address with another port could
+    /// not be fetched from. It is said before the build; a vendored project
+    /// fetches nothing and is planned.
+    #[test]
+    fn a_registry_on_another_port_is_refused_at_plan_unless_vendored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        std::fs::create_dir_all(root.join("vendor")).unwrap();
+        let index = "sparse+https://cargo.example.test:8443/index/";
+        let moved = VENDOR_LOCK.replace("sparse+https://cargo.example.test/index/", index);
+        assert_ne!(moved, VENDOR_LOCK);
+        std::fs::write(root.join("Cargo.lock"), &moved).unwrap();
+        let mirror = "sparse+https://mirror.example.test:8443/";
+        let make = |cargo: &str, index: &str, ports: &[u16]| {
+            let mut b = builder(tmp.path(), &[("1.97.0", "1.97.0")], "2.39");
+            b.settings.cargo_repository = cargo.into();
+            b.settings.cargo_registries = corp();
+            b.settings.cargo_registries[0].index = index.into();
+            b.settings.proxy_ports = ports.to_vec();
+            b.settings.allowed_hosts = vec![
+                "mirror.example.test".into(),
+                "cargo.example.test".into(),
+                "git.example.test".into(),
+            ];
+            b
+        };
+        // Each address is named, all at once.
+        let e = make(mirror, index, &[443])
+            .plan(&plan(), &root, space())
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::RestoreRepositoryDenied, "{e}");
+        for part in [
+            format!("`repositories.cargo` is `{mirror}`"),
+            format!("`repositories.cargo_registries[0].index` is `{index}`"),
+            "a build reaches port 443 only".to_owned(),
+            "reverse proxy".to_owned(),
+            "`[runtime] vendor`".to_owned(),
+        ] {
+            assert!(e.message.contains(&part), "{part}: {e}");
+        }
+        make(mirror, index, &[8443])
+            .plan(&plan(), &root, space())
+            .unwrap();
+        let vendored = with(|p| set_vendor(p, "vendor"));
+        make(mirror, index, &[443])
+            .plan(&vendored, &root, space())
+            .unwrap();
+
+        // Only what the lockfile uses counts, and 443 may be written.
+        let mirror = "sparse+https://mirror.example.test:443/";
+        let e = make(mirror, index, &[443])
+            .plan(&plan(), &root, space())
+            .unwrap_err();
+        assert!(!e.message.contains("`repositories.cargo`"), "{e}");
+        let unused: String = moved
+            .split_inclusive("\n\n")
+            .filter(|package| !package.contains(index))
+            .collect();
+        std::fs::write(root.join("Cargo.lock"), unused).unwrap();
+        make(mirror, index, &[443])
+            .plan(&plan(), &root, space())
+            .unwrap();
+    }
+
     #[test]
     fn a_process_backend_refuses_a_registry_with_a_token() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2821,6 +2887,7 @@ mod tests {
                 cargo: openseat_types::config::DEFAULT_CARGO_REPOSITORY,
                 registries: &[],
                 allowed_hosts: &["h.example.test".to_owned()],
+                ports: &[443],
             };
             let e = lock.check(&repos, true).unwrap_err();
             assert_eq!(e.code, ErrorCode::RestoreUnsupportedSource, "{raw:?}");
@@ -2876,12 +2943,14 @@ mod tests {
             cargo: mirror,
             registries: &[],
             allowed_hosts: &["mirror.example.test".to_owned()],
+            ports: &[443],
         };
         assert_eq!(lock.check(&repos, false).unwrap(), ["mirror.example.test"]);
         let default = CargoRepositories {
             cargo: openseat_types::config::DEFAULT_CARGO_REPOSITORY,
             registries: &[],
             allowed_hosts: &["mirror.example.test".to_owned()],
+            ports: &[443],
         };
         assert_eq!(
             lock.check(&default, false).unwrap_err().code,

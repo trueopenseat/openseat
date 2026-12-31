@@ -117,7 +117,11 @@ impl EnvBuilder {
         let lockfile = super::lockfile_in_bundle(bundle_dir, MIX_LOCKFILE)?;
         let text = super::read_lockfile(&lockfile)?;
         let lock = mix_lock::read(&text)?;
-        let hosts = lock.check(&self.settings.hex_repository, &self.settings.allowed_hosts)?;
+        let hosts = lock.check(
+            &self.settings.hex_repository,
+            &self.settings.allowed_hosts,
+            &self.settings.proxy_ports,
+        )?;
 
         let listed = elixir_toolchain::choose(
             elixir.as_deref(),
@@ -878,7 +882,11 @@ pub(super) async fn build(
 
     // The lockfile is read and checked again for what is built.
     let lock = mix_lock::read(&super::read_lockfile(&spec.lockfile)?)?;
-    let hosts = lock.check(&settings.hex_repository, &settings.allowed_hosts)?;
+    let hosts = lock.check(
+        &settings.hex_repository,
+        &settings.allowed_hosts,
+        &settings.proxy_ports,
+    )?;
     let packages = lock.hex.len() + lock.git.len();
 
     let dirs = Scratch::of(build_dir);
@@ -1301,6 +1309,42 @@ mod tests {
                 assert!(e.message.contains(named), "{e}");
             }
         }
+    }
+
+    /// A build reaches port 443 only, so an address with another port could
+    /// not be fetched from. It is said before the build.
+    #[test]
+    fn a_hex_repository_on_another_port_is_refused_at_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        let mut settings = settings(tmp.path());
+        settings.allowed_hosts = vec!["hex.example.test".into(), "git.example".into()];
+        let planned = |settings: &BuildSettings| {
+            builder(tmp.path(), settings.clone()).plan(&plan(), &root, space())
+        };
+        settings.hex_repository = "https://hex.example.test:8443/hex".into();
+        let e = planned(&settings).unwrap_err();
+        assert_eq!(e.code, ErrorCode::RestoreRepositoryDenied, "{e}");
+        for part in [
+            "`repositories.hex` is `https://hex.example.test:8443/hex`",
+            "a build reaches port 443 only",
+            "reverse proxy",
+        ] {
+            assert!(e.message.contains(part), "{part}: {e}");
+        }
+        assert!(!e.message.contains("vendor"), "{e}");
+        // Where the build's proxy serves the port, as in the tests of builds.
+        let mut served = settings.clone();
+        served.proxy_ports = vec![8443];
+        planned(&served).unwrap();
+        settings.hex_repository = "https://hex.example.test:443/hex".into();
+        planned(&settings).unwrap();
+        // Nothing comes from Hex: its address does not matter.
+        settings.hex_repository = "https://hex.example.test:8443/hex".into();
+        let text = lock(true);
+        let only_git: Vec<&str> = text.lines().filter(|l| !l.contains(":hex")).collect();
+        put(&root, "mix.lock", &only_git.join("\n"));
+        planned(&settings).unwrap();
     }
 
     #[test]

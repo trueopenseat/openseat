@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 pub const TINYHEX_SUM: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 pub const ALTDEP_SUM: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 pub const GIT_COMMIT: &str = "3333333333333333333333333333333333333333";
-pub const ALT_INDEX: &str = "sparse+https://cargo.example.test/index/";
+/// On a port no build reaches: a vendored project fetches nothing.
+pub const ALT_INDEX: &str = "sparse+https://cargo.example.test:8443/index/";
 
 fn write(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();

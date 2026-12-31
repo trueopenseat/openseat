@@ -1776,15 +1776,8 @@ impl EnvBuilder {
                      CRAN-like repository and adds its host to `repositories.allowed_hosts`",
                 ));
             }
-            let r_host = lock_hosts::host_of(&self.settings.r_repository).map_err(|why| {
-                Error::new(
-                    ErrorCode::RestoreRepositoryDenied,
-                    format!(
-                        "`repositories.r` is `{}`, which {why}; set it to an https URL",
-                        self.settings.r_repository
-                    ),
-                )
-            })?;
+            let r_host = lock_hosts::r_host(&self.settings.r_repository)
+                .map_err(|why| Error::new(ErrorCode::RestoreRepositoryDenied, why))?;
             if !self
                 .settings
                 .allowed_hosts
@@ -2749,6 +2742,17 @@ pub(crate) fn read_lockfile(path: &Path) -> Result<String> {
     std::fs::read_to_string(path).map_err(|e| missing(format!("cannot be read as text: {e}")))
 }
 
+/// Whether a host the proxy refused was asked for on another port than 443:
+/// the proxy's report then names the port. Such a name cannot stand in
+/// `repositories.allowed_hosts`.
+fn names_a_port(denied: &str) -> bool {
+    denied.contains(':')
+}
+
+/// What to say of such a host.
+const ONLY_PORT_443: &str = "a build reaches port 443 only. Serve it on port 443, for example \
+     behind a reverse proxy, with its host in `repositories.allowed_hosts`";
+
 /// Why a build's command failed, from what the proxy saw and what the tool
 /// printed.
 pub(crate) fn classify_failure(
@@ -2767,14 +2771,15 @@ pub(crate) fn classify_failure(
         "log_tail": last_lines,
     });
     if let Some(host) = proxy.denied.first() {
-        return Error::new(
-            ErrorCode::RestoreRepositoryDenied,
+        let message = if names_a_port(host) {
+            format!("the build tried to reach `{host}`, but {ONLY_PORT_443}")
+        } else {
             format!(
                 "the build tried to reach `{host}`, which is not in \
                  `repositories.allowed_hosts`. Add the host there if packages may come from it"
-            ),
-        )
-        .with_detail(detail);
+            )
+        };
+        return Error::new(ErrorCode::RestoreRepositoryDenied, message).with_detail(detail);
     }
     let lower = tail.to_ascii_lowercase();
     let network_words = [
@@ -4581,6 +4586,43 @@ mod tests {
         assert!(!env.exists());
         assert!(dir.path().join("target").exists());
         remove_tree(&env).unwrap();
+    }
+
+    /// A name with a port cannot stand in `repositories.allowed_hosts`, so
+    /// no message asks for that.
+    #[test]
+    fn a_refused_port_is_not_said_to_belong_in_allowed_hosts() {
+        let report = |denied: &[&str]| ProxyReport {
+            denied: denied.iter().map(|d| (*d).to_owned()).collect(),
+            unreachable: vec![],
+        };
+        let port = report(&["files.example:8443"]);
+        for e in [
+            classify_failure(0, Some(1), "", &port),
+            two_phase::denied(&port).unwrap(),
+        ] {
+            assert_eq!(e.code, ErrorCode::RestoreRepositoryDenied);
+            for part in [
+                "`files.example:8443`",
+                "a build reaches port 443 only",
+                "reverse proxy",
+            ] {
+                assert!(e.message.contains(part), "{part}: {e}");
+            }
+            assert!(!e.message.contains("add it"), "{e}");
+            assert!(!e.message.contains("Add the host"), "{e}");
+            assert_eq!(e.detail.unwrap()["denied_hosts"][0], "files.example:8443");
+        }
+        // Each kind gets its own advice.
+        let both = two_phase::denied(&report(&["files.example:8443", "evil.example"])).unwrap();
+        assert!(
+            both.message.contains(
+                "a connection to `evil.example` during the fetch; add it to `repositories.allowed_hosts`"
+            ),
+            "{both}"
+        );
+        assert!(both.message.contains("`files.example:8443`"), "{both}");
+        assert!(both.message.contains("port 443 only"), "{both}");
     }
 
     #[test]

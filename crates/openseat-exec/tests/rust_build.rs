@@ -325,7 +325,8 @@ async fn rust_vendor_with_a_git_source_and_an_alternative_registry_builds_with_n
     };
     let tmp = tempfile::tempdir().unwrap();
     let bundle = vendor_fixture::make_rust_vendor(&tmp.path().join("bundle"));
-    // No host is allowed, and the registry is listed.
+    // No host is allowed, and the registry is listed, on a port that no
+    // build reaches.
     let b = EnvBuilder::new(
         Layout::new(tmp.path().join("data"), tmp.path().join("run")),
         BuildSettings {

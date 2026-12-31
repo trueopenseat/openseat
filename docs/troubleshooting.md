@@ -1148,6 +1148,14 @@ For Elixir, the hosts are that of `repositories.hex` and that of each Git
 dependency in `mix.lock`. A standard Phoenix project has one from
 `github.com`.
 
+The message can also say that a build reaches port 443 only. Then
+`repositories.r`, `repositories.cargo`, `repositories.hex`, the `index` of a
+private Cargo registry, or an address the build was sent on to, names another
+port. Adding a name with a port to `repositories.allowed_hosts` is not
+possible. The operator serves the repository on port 443, for example behind a
+reverse proxy, and corrects the address. A Rust project can instead vendor its
+packages with `cargo vendor` and set `[runtime] vendor`.
+
 ### `restore.repository_unreachable`
 
 HTTP none. Fault: operator.
