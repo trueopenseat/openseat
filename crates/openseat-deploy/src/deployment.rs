@@ -32,7 +32,7 @@ use openseat_types::id::{
     VersionId,
 };
 use openseat_types::params::ParamDecls;
-use openseat_types::plan::{EnvironmentPlan, PLAN_VERSION, VersionPlan};
+use openseat_types::plan::{ELIXIR_SOCKET_LINES, EnvironmentPlan, PLAN_VERSION, VersionPlan};
 use openseat_types::project::{self, ProjectFile, Visibility};
 use openseat_types::settings::{
     EffectiveSettings, Identity, SettingsFor, SpaceSettings, VariantsAllowed, check_schedule,
@@ -226,6 +226,27 @@ pub(crate) async fn step<T>(
         _ = cancel.wait_for(|cancelled| *cancelled) => Err(cancelled()),
         done = work => done,
         () = clock.sleep(limit) => Err(on_timeout()),
+    }
+}
+
+/// What is said more to the publisher of an instance that was not ready in
+/// time. The Hub cannot set where an Elixir application listens, because each
+/// project names its endpoint itself (EL-12).
+fn readiness_hint(environment: Option<&EnvironmentPlan>) -> String {
+    match environment {
+        Some(EnvironmentPlan::ElixirMix { .. }) => format!(
+            ". An Elixir application must listen on the socket that `OPENSEAT_SOCKET` names. \
+             If the project does not have them yet, add these lines at the end of \
+             `config/runtime.exs` (or of `config/releases.exs`, if it has only that), with its \
+             own names; without Phoenix, give Bandit or Plug.Cowboy the same `ip` and `port`:\n\n{ELIXIR_SOCKET_LINES}"
+        ),
+        Some(
+            EnvironmentPlan::PythonUv { .. }
+            | EnvironmentPlan::RRenv { .. }
+            | EnvironmentPlan::RustCargo { .. }
+            | EnvironmentPlan::PrebuiltBinary { .. },
+        )
+        | None => String::new(),
     }
 }
 
@@ -2852,6 +2873,11 @@ impl<S: Store + 'static> Deployer<S> {
         }
         run.log.hub("starting one instance of the new version");
 
+        // What is said more of an instance that was not ready in time.
+        let hint = |code| match code {
+            ErrorCode::InstanceReadinessTimeout => readiness_hint(version.plan.environment()),
+            _ => String::new(),
+        };
         let limit = planned.settings.startup_timeout.as_std() + inner.config.timeouts.start_margin;
         if planned.moving.is_some() {
             // The one version whose instances start while the move holds
@@ -2885,8 +2911,9 @@ impl<S: Store + 'static> Deployer<S> {
                         code,
                         format!(
                             "the new version did not start: {} The previous version is \
-                             still active",
-                            failure.message
+                             still active{}",
+                            failure.message,
+                            hint(code)
                         ),
                     )
                     .with_detail(detail));
@@ -2894,8 +2921,11 @@ impl<S: Store + 'static> Deployer<S> {
             },
             () = inner.clock.sleep(limit) => Err(Error::new(
                 ErrorCode::InstanceReadinessTimeout,
-                "the new version did not become ready in time; the previous version is \
-                 still active",
+                format!(
+                    "the new version did not become ready in time; the previous version is \
+                     still active{}",
+                    hint(ErrorCode::InstanceReadinessTimeout)
+                ),
             )),
         };
         if let Err(error) = ended {

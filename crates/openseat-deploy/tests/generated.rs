@@ -10,11 +10,12 @@ use openseat_content::{DefinitionSource, Limits, Registry};
 use openseat_deploy::SettingsOutcome;
 use openseat_dispatch::InstanceState;
 use openseat_exec::env::BuildSettings;
-use openseat_exec::fake::FakeBackend;
-use openseat_store::model::{Change, ChangeState, GeneratedValue, MoveTo, Space};
+use openseat_exec::fake::{Behaviour, FakeBackend};
+use openseat_store::model::{Change, ChangeState, DeploymentState, GeneratedValue, MoveTo, Space};
 use openseat_store::repo::{
     AccessRepo, BackendRepo, DeploymentRepo, GeneratedRepo, IntegrationRepo,
 };
+use openseat_types::api::Phase;
 use openseat_types::api::rebuilds::{RebuildRequest, RebuildState};
 use openseat_types::api::runs::RunState;
 use openseat_types::config::ElixirInterpreter;
@@ -722,4 +723,66 @@ async fn a_deleted_space_takes_its_value_along() {
     let again = deployed(&hub, "hello").await;
     assert_ne!(again.id, id);
     assert!(given(&hub, &again).await.unwrap() != value);
+}
+
+/// The text of a start that was not ready in time, for a space of any type.
+const NOT_READY: &str = "the new version did not start: the instance started with the new spec \
+    did not become ready (instance.readiness_timeout); what ran before still runs. Read its \
+    output, correct the cause and make the change again The previous version is still active";
+
+/// EL-12: the Hub cannot set where the application listens, so a project
+/// without the lines starts and is never ready. (Here for the toolchain of
+/// this file.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_instance_that_never_listens_is_told_the_lines() {
+    let hub = hub().await;
+    let space = deployed(&hub, "hello").await;
+    let capacity = "[capacity]\nstartup_timeout = \"3s\"\n";
+    let own = project_of("hello", capacity);
+    let begin = async |behaviour: Behaviour, mix_exs: &str| {
+        hub.fake.push_behaviour(behaviour);
+        let begun = hub.begin(space.id, &files(&own, mix_exs)).await;
+        hub.until_state(begun.id, DeploymentState::Starting).await;
+        hub.finish_as_time_passes(begun.id).await
+    };
+
+    let ended = begin(Behaviour::NeverReady, "# two\n").await;
+    let error = hub
+        .assert_failed(&ended, ErrorCode::InstanceReadinessTimeout, Phase::Start)
+        .await;
+    let hint = error.message.strip_prefix(NOT_READY).unwrap();
+    assert!(hint.contains("OPENSEAT_SOCKET") && hint.contains("`config/runtime.exs`"));
+    // A runtime.exs beside it would switch these settings off.
+    assert!(hint.contains("`config/releases.exs`, if it has only that"));
+    assert!(hint.contains("If the project does not have them yet, add these lines"));
+    assert!(
+        hint.ends_with(
+            r#"
+if socket = System.get_env("OPENSEAT_SOCKET") do
+  config :hello, HelloWeb.Endpoint,
+    http: [ip: {:local, socket}, port: 0],
+    server: true
+end
+"#
+        ),
+        "{hint}"
+    );
+
+    // One that ended by itself has another fault.
+    let ended = begin(Behaviour::ExitsAtStart { code: 1 }, "# three\n").await;
+    let error = hub
+        .assert_failed(&ended, ErrorCode::InstanceExitedAtStart, Phase::Start)
+        .await;
+    assert!(!error.message.contains("socket"), "{}", error.message);
+
+    // Another type is told what it was told before.
+    let space = hub.space("sales").await;
+    hub.fake.push_behaviour(Behaviour::NeverReady);
+    let project = project("sales", capacity);
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_PY)).await;
+    let ended = hub.finish_as_time_passes(begun.id).await;
+    let error = hub
+        .assert_failed(&ended, ErrorCode::InstanceReadinessTimeout, Phase::Start)
+        .await;
+    assert_eq!(error.message, NOT_READY);
 }
