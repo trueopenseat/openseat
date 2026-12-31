@@ -431,8 +431,8 @@ fn duration(function: &str, name: &str, value: &str) -> Result<Duration, String>
         .map_err(|e| format!("{function}(): `{name}`: {e}"))
 }
 
-/// A Rust environment is built by the Hub alone, and an uploaded program is
-/// not built.
+/// A Rust or an Elixir environment is built by the Hub alone, and an uploaded
+/// program is not built.
 pub(crate) fn no_steps_for_programs(
     environment: &EnvironmentPlan,
     steps: usize,
@@ -444,6 +444,9 @@ pub(crate) fn no_steps_for_programs(
         }
         EnvironmentPlan::PrebuiltBinary { .. } => {
             "prebuilt_binary() takes no build steps; the program is not built here"
+        }
+        EnvironmentPlan::ElixirMix { .. } => {
+            "elixir_mix() takes no build steps; the build is the Hub's"
         }
     };
     if steps == 0 {
@@ -580,11 +583,58 @@ fn rust_environment(object: &Object, listing: &Listing) -> Result<EnvironmentPla
     })
 }
 
+/// What `elixir_mix(...)` made, as a plan.
+fn elixir_environment(object: &Object, listing: &Listing) -> Result<EnvironmentPlan, Error> {
+    use openseat_types::plan::{MIX_LOCKFILE, elixir_version_refused, mix_options_refused};
+    const FUNCTION: &str = "elixir_mix";
+    let script = |message: String| Error::new(ErrorCode::PlanScriptError, message);
+    let given = |name: &str| optional_text(object, FUNCTION, name).map_err(script);
+    let lockfile = given("lockfile")?.unwrap_or(MIX_LOCKFILE);
+    if lockfile != MIX_LOCKFILE {
+        return Err(script(format!(
+            "elixir_mix(): `lockfile` is `{}`; it must be `{MIX_LOCKFILE}`",
+            lockfile.escape_default()
+        )));
+    }
+    let elixir = given("elixir")?;
+    if let Some(why) = elixir.and_then(elixir_version_refused) {
+        return Err(script(format!("elixir_mix(): {why}")));
+    }
+    // The rest is the publisher's text: a line of `.tool-versions`, which
+    // the definition took out of the file, and names from the settings.
+    let tool_versions = given("tool_versions")?;
+    let release = given("release")?;
+    // An empty text is how a project turns the assets off.
+    let assets = given("assets")?.filter(|task| !task.is_empty());
+    if let Some(why) = mix_options_refused(None, tool_versions, release, assets) {
+        return Err(Error::new(ErrorCode::PlanInvalidProjectFile, why));
+    }
+    if listing.get(MIX_LOCKFILE).is_none() {
+        return Err(Error::new(
+            ErrorCode::PlanLockfileMissing,
+            format!(
+                "the bundle has no `{MIX_LOCKFILE}`; run `mix deps.get`, add the lockfile to the \
+                 project and deploy again"
+            ),
+        ));
+    }
+    Ok(EnvironmentPlan::ElixirMix {
+        lockfile: lockfile.to_owned(),
+        elixir: elixir.map(str::to_owned),
+        tool_versions: tool_versions.map(str::to_owned),
+        release: release.map(str::to_owned),
+        assets: assets.map(str::to_owned),
+    })
+}
+
 fn environment(object: &Object, listing: &Listing) -> Result<EnvironmentPlan, Error> {
     let script = |message: String| Error::new(ErrorCode::PlanScriptError, message);
     let kind = object.get(KIND).and_then(Json::as_str).unwrap_or_default();
     if kind == "rust_cargo" {
         return rust_environment(object, listing);
+    }
+    if kind == "elixir_mix" {
+        return elixir_environment(object, listing);
     }
     if kind == "prebuilt_binary" {
         return uploaded_program(object, listing);
@@ -616,9 +666,8 @@ fn environment(object: &Object, listing: &Listing) -> Result<EnvironmentPlan, Er
     let interpreter = if kind == "python_uv" { "python" } else { "r" };
     let version = optional_text(object, kind, interpreter).map_err(script)?;
     if let Some(version) = version {
-        let allowed = |c: char| c.is_ascii_alphanumeric() || ".*,<>=!~ ".contains(c);
         let fits = if kind == "python_uv" {
-            !version.is_empty() && version.len() <= 64 && version.chars().all(allowed)
+            openseat_types::plan::is_version_constraint(version)
         } else {
             SettingType::Version.refuses(version).is_none()
         };
@@ -740,6 +789,7 @@ fn job_plan_from(value: &Json, listing: &Listing) -> Result<JobPlan, Error> {
             "r_renv",
             "rust_cargo",
             "prebuilt_binary",
+            "elixir_mix",
             "no_environment",
         ],
         "environment",
@@ -994,7 +1044,13 @@ fn service_plan_from(slot_unit: SlotUnit, value: &Json, listing: &Listing) -> Re
     let in_plan = |e: String| script(format!("service_plan(): {e}"));
     let environment_object = made_by(
         object.get("environment"),
-        &["python_uv", "r_renv", "rust_cargo", "prebuilt_binary"],
+        &[
+            "python_uv",
+            "r_renv",
+            "rust_cargo",
+            "prebuilt_binary",
+            "elixir_mix",
+        ],
         "environment",
     )
     .map_err(in_plan)?;

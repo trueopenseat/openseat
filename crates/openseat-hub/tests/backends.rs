@@ -67,6 +67,7 @@ impl Environments for Planner {
             taking_up: None,
             rust: None,
             prebuilt: None,
+            elixir: None,
         })
     }
 

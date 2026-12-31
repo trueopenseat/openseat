@@ -764,6 +764,15 @@ than 1, has an unknown key, or has a value of the wrong form. The
 bundle. The message names the key. See
 [project-file.md](./project-file.md).
 
+For an Elixir project it is also given when `.tool-versions` gives something
+for `elixir` that is not a version, and when the name of a release or of the
+task for the assets is not one Mix can have.
+
+A Rust or an Elixir build copies files and directories only, so a link in the
+bundle is refused with this code too. Replace it with the file itself, or name
+it in `.openseatignore`. A deployment from Git does not read
+`.openseatignore`: remove the link from the repository there.
+
 ### `plan.lockfile_missing`
 
 HTTP none. Fault: bundle.
@@ -771,7 +780,8 @@ HTTP none. Fault: bundle.
 The bundle has no lockfile. A Python type needs `uv.lock` or `pylock.toml`
 at the root. Run `uv lock` in a project with a `pyproject.toml`. For a
 project with only a `requirements.txt`, `openseat init` offers to write
-`pylock.toml`. Check that `.gitignore` or `.openseatignore` does not leave
+`pylock.toml`. An Elixir project needs `mix.lock` at the root: run
+`mix deps.get`. Check that `.gitignore` or `.openseatignore` does not leave
 the lockfile out.
 
 ### `plan.missing_package`
@@ -838,6 +848,11 @@ release. Deploy it on a `systemd` or `process` backend. On a backend that
 does build Rust, the same code says that this release does not build Rust
 environments yet, or that a Rust environment is not built in an image.
 
+Elixir content is refused with this code on a `podman` or `kubernetes`
+backend too, when the deployment is planned. On a `systemd` or `process`
+backend the code says that this release does not build Elixir environments
+yet.
+
 "This release does not run an uploaded program here" means that the version
 brings a finished program instead of source, and one of these:
 
@@ -855,7 +870,7 @@ brings a finished program instead of source, and one of these:
 HTTP 409. Fault: operator.
 
 A node of the cluster runs a release that cannot build or start this
-content: Rust, or a program you bring. Finish the rolling upgrade, so that
+content: Rust, Elixir, or a program you bring. Finish the rolling upgrade, so that
 every node runs the new release, and deploy again.
 
 ### `plan.mode_unsupported`
@@ -998,6 +1013,16 @@ holds a user name, a space, a quote or a control character. Use crates.io, a
 registry the operator lists, or `git+https://` with a commit in
 `Cargo.lock`.
 
+For Elixir, this code is given when `mix.lock` is not the plain data Mix
+writes, which the Hub reads without running it: it holds code or the marks of
+a merge conflict, or it is too large. It is also given for a package of a
+private Hex repository, a package without its outer checksum (run
+`mix deps.get` with Hex 2, which adds it), a Git dependency whose address is
+not a plain `https://` one, that names no full commit, or that asks for
+submodules. The message names each entry and what to do. Take the package
+from the public Hex repository or from Git over `https://`, or keep its source
+in the bundle as a `path:` dependency.
+
 ### `restore.lockfile_outdated`
 
 HTTP none. Fault: bundle.
@@ -1016,6 +1041,10 @@ Version 4 needs Rust 1.78 or later: name a newer toolchain in
 generate-lockfile`. A lockfile version newer than 4 is newer than this Hub
 reads: write it again with a Cargo of 1.97 or older.
 
+For Elixir, an entry of `mix.lock` has more parts than the Hub reads, so a
+newer Hex wrote it. Remove the entries the message names and run
+`mix deps.get` with Hex 2.8 or older.
+
 ### `restore.cargo_config_above`
 
 HTTP none. Fault: operator.
@@ -1031,18 +1060,18 @@ Hub's data directory to a place where no directory above it holds one.
 
 HTTP none. Fault: bundle.
 
-A Rust build wrote more than `builds.rust.disk` into its scratch directory
-and its environment together, and it was stopped. The limit is measured every
+A Rust or an Elixir build wrote more than its limit, `builds.rust.disk` or
+`builds.elixir.disk`, into its scratch directory and its environment together,
+and it was stopped. The limit is measured every
 15 seconds, so a build may pass it by a little before it is stopped. A
 directory of the build that could not be read is counted as over the limit.
-Remove large build dependencies, or ask the operator to raise
-`builds.rust.disk`.
+Remove large build dependencies, or ask the operator to raise the limit.
 
 ### `restore.disk_low`
 
 HTTP none. Fault: operator.
 
-The disk a Rust build works on, or the one its environment is made on, had
+The disk a Rust or an Elixir build works on, or the one its environment is made on, had
 less free space than the reserve (1 GiB or 5 % of the disk, whichever is
 smaller). The build was not begun, or it was stopped. The detail `cause` is
 `low_free_space`. The operator frees space on the disk of the data directory
@@ -1081,6 +1110,11 @@ lists what is installed. For Elixir the version comes from the type setting
 `[[interpreters.elixir]]` one. Or the publisher widens the version the project
 accepts.
 
+For Elixir the code is also given when a listed toolchain or a listed asset
+tool cannot be used, because a file of it is missing or it does not start. The
+message names it and says why. The operator corrects `[[interpreters.elixir]]`
+or `[[elixir.tools]]`; `openseat-hub check` examines both.
+
 ### `restore.repository_denied`
 
 HTTP none. Fault: operator.
@@ -1089,6 +1123,10 @@ The lockfile names a package host that is not in
 `repositories.allowed_hosts`, or an R project is deployed and
 `repositories.r` is not set. The operator adds the host, or the publisher
 locks against an allowed repository.
+
+For Elixir, the hosts are that of `repositories.hex` and that of each Git
+dependency in `mix.lock`. A standard Phoenix project has one from
+`github.com`.
 
 ### `restore.repository_unreachable`
 
@@ -1106,8 +1144,9 @@ HTTP none. Fault: operator.
 The build took longer than `builds.timeout`. Deploy again: what was
 downloaded may be cached. If it repeats, the operator raises
 `builds.timeout`, or `builds.cpu` and `builds.memory`. A Rust build has its
-own limit, `builds.rust.timeout`, for the fetch and the compile together; the
-message says which key to raise.
+own limit, `builds.rust.timeout`, for the fetch and the compile together, and
+so has an Elixir build, `builds.elixir.timeout`; the message says which key to
+raise.
 
 ### `restore.build_note_unknown`
 

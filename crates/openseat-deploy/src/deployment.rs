@@ -233,6 +233,7 @@ pub(crate) async fn step<T>(
 fn build_time_key(environment: Option<&EnvironmentPlan>) -> &'static str {
     match environment {
         Some(EnvironmentPlan::RustCargo { .. }) => "builds.rust.timeout",
+        Some(EnvironmentPlan::ElixirMix { .. }) => "builds.elixir.timeout",
         Some(
             EnvironmentPlan::PythonUv { .. }
             | EnvironmentPlan::RRenv { .. }
@@ -2380,6 +2381,7 @@ impl<S: Store + 'static> Deployer<S> {
             EnvKind::RRenv => (EnvironmentKind::RRenv, "r_renv"),
             EnvKind::RustCargo => (EnvironmentKind::RustCargo, "rust_cargo"),
             EnvKind::PrebuiltBinary => (EnvironmentKind::PrebuiltBinary, "prebuilt_binary"),
+            EnvKind::ElixirMix => (EnvironmentKind::ElixirMix, "elixir_mix"),
         };
         log.hub(&format!(
             "environment {} with {} {}",
@@ -4703,18 +4705,24 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// A Rust program is built and started by a release that knows the
-    /// kind, and so is an uploaded one. While a live member runs an earlier
-    /// release, a plan of a `rust_cargo` or a `prebuilt_binary` environment
-    /// is refused with `plan.cluster_mixed`, for a deployment and for a
-    /// rollback to a version that has one.
+    /// kind, and so are an uploaded one and an Elixir release. While a live
+    /// member runs an earlier release, a plan of a `rust_cargo`, a
+    /// `prebuilt_binary` or an `elixir_mix` environment is refused with
+    /// `plan.cluster_mixed`, for a deployment and for a rollback to a version
+    /// that has one.
     pub(crate) async fn check_cluster_knows(&self, plan: &VersionPlan) -> Result<()> {
-        use openseat_types::release::{PREBUILT_KINDS_SERIAL, RUST_KINDS_SERIAL};
+        use openseat_types::release::{
+            ELIXIR_KINDS_SERIAL, PREBUILT_KINDS_SERIAL, RUST_KINDS_SERIAL,
+        };
         let (serial, lacks) = match plan.environment() {
             Some(EnvironmentPlan::RustCargo { .. }) => {
                 (RUST_KINDS_SERIAL, "cannot build or start Rust content")
             }
             Some(EnvironmentPlan::PrebuiltBinary { .. }) => {
                 (PREBUILT_KINDS_SERIAL, "does not know uploaded programs")
+            }
+            Some(EnvironmentPlan::ElixirMix { .. }) => {
+                (ELIXIR_KINDS_SERIAL, "cannot build or start Elixir content")
             }
             Some(EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. }) | None => {
                 return Ok(());
@@ -5243,6 +5251,8 @@ mod tests {
             "kind": "rust_cargo", "lockfile": "Cargo.lock", "bin": "app", "profile": "release"
         });
         assert_eq!(key(rust), "builds.rust.timeout");
+        let elixir = serde_json::json!({ "kind": "elixir_mix", "lockfile": "mix.lock" });
+        assert_eq!(key(elixir), "builds.elixir.timeout");
         for (kind, lockfile) in [("python_uv", "uv.lock"), ("r_renv", "renv.lock")] {
             let plan = serde_json::json!({ "kind": kind, "lockfile": lockfile });
             assert_eq!(key(plan), "builds.timeout");

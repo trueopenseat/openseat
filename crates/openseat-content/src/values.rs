@@ -64,6 +64,7 @@ pub(crate) fn ctx_value<'v>(heap: Heap<'v>, bundle: Value<'v>, input: &PlanInput
         ("r_versions", texts(&input.platform.r_versions)),
         ("tools", texts(&input.platform.tools)),
         ("rust", texts(&input.platform.rust_versions)),
+        ("elixir", texts(&input.platform.elixir_versions)),
     ]));
     // Name to type, such as {"region": "string"}; empty without
     // declarations.

@@ -578,6 +578,18 @@ mod tests {
         assert_eq!(tree.secrets, ["sub/.env"]);
     }
 
+    /// What the Hub advises when a Rust or an Elixir build meets a link.
+    #[test]
+    fn a_link_that_the_ignore_file_names_is_left_out() {
+        let dir = project();
+        let root = dir.path();
+        std::os::unix::fs::symlink("app.py", root.join("alias.py")).unwrap();
+        let has = |tree: &Tree| names(tree).contains(&"alias.py");
+        assert!(has(&walk(root).unwrap()));
+        fs::write(root.join(IGNORE_FILE), "alias.py\n").unwrap();
+        assert!(!has(&walk(root).unwrap()));
+    }
+
     #[test]
     fn the_same_tree_gives_the_same_bytes_whatever_the_file_times() {
         let dir = project();

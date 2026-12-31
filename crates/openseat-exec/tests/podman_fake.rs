@@ -6596,6 +6596,24 @@ async fn a_rust_plan_is_refused_on_podman_at_plan() {
         assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{e}");
         assert!(e.message.contains("an uploaded program"), "{e}");
     }
+    // Elixir too (EL-20).
+    let elixir = openseat_types::plan::EnvironmentPlan::ElixirMix {
+        lockfile: "mix.lock".into(),
+        elixir: None,
+        tool_versions: None,
+        release: None,
+        assets: None,
+    };
+    for e in [
+        backend
+            .plan_on_image(&elixir, &place.bundle, space, &[], "b", &image)
+            .unwrap_err(),
+        backend.refused_on_image(&elixir, &[]).unwrap_err(),
+    ] {
+        assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{e}");
+        assert!(e.message.contains("Elixir content"), "{e}");
+        assert!(e.message.contains("`podman`"), "{e}");
+    }
     assert_eq!(place.fake.bodies().len(), creates, "nothing was made");
 }
 
