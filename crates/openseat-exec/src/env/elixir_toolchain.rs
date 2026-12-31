@@ -42,8 +42,8 @@ pub struct ElixirToolchain {
 /// How long `elixir --version`, and a tool asked for its version, may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long each command of [`compile_sample`] may take.
-const COMPILE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long each command of [`try_out`] may take.
+const TRY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Ask a listed toolchain what it is. Elixir is started once, for
 /// `--version`; Hex and Rebar are read from the names beneath `mix_home`.
@@ -187,27 +187,38 @@ fn hex_version(
     }
 }
 
-/// The digest of the `rebar3` Mix uses: one for each minor version of
-/// Elixir and, in newer versions, each major version of Erlang.
+/// The digest of the `rebar3` this Elixir uses. A `mix_home` that another
+/// Elixir filled may have it in a place where this one does not look.
 fn rebar_digest(
     mix_home: &Path,
     release: &str,
     otp: &str,
     install: impl Fn() -> String,
 ) -> std::result::Result<String, String> {
-    let minor = release.split('.').take(2).collect::<Vec<_>>().join("-");
-    let newer = mix_home.join(format!("elixir/{minor}-otp-{otp}/rebar3"));
-    let older = mix_home.join(format!("elixir/{minor}/rebar3"));
-    match [&newer, &older].into_iter().find(|path| path.is_file()) {
-        None => Err(format!(
-            "there is no Rebar at {}; {}",
-            newer.display(),
+    let path = mix_home.join(rebar_place(release, otp));
+    if !path.is_file() {
+        return Err(format!(
+            "there is no Rebar at {}, where this Elixir looks for it; {}",
+            path.display(),
             install()
-        )),
-        Some(path) => {
-            digest(path).ok_or_else(|| format!("Rebar, {}, cannot be read", path.display()))
-        }
+        ));
     }
+    digest(&path).ok_or_else(|| format!("Rebar, {}, cannot be read", path.display()))
+}
+
+/// Where Mix keeps Rebar in its home: for each minor version of Elixir and,
+/// from 1.18.4 on, each major version of Erlang.
+fn rebar_place(release: &str, otp: &str) -> PathBuf {
+    let minor = release.split('.').take(2).collect::<Vec<_>>().join("-");
+    let numbers = release.split('-').next().and_then(Version::parse);
+    let with_otp = numbers >= Version::parse("1.18.4");
+    Path::new("elixir")
+        .join(if with_otp {
+            format!("{minor}-otp-{otp}")
+        } else {
+            minor
+        })
+        .join("rebar3")
 }
 
 fn digest(path: &Path) -> Option<String> {
@@ -349,44 +360,93 @@ pub fn tool_version(tool: &ElixirTool) -> std::result::Result<String, String> {
         .ok_or_else(|| format!("{} {argument} gives no version", tool.path.display()))
 }
 
+/// What [`try_out`] asks Mix: the Rebar and the Hex it uses, one on a line.
+const QUESTION: &str = "IO.puts([\"rebar=\", Mix.Rebar.local_rebar_path(:rebar3)]); \
+     IO.puts([\"hex=\", if(Code.ensure_loaded?(Hex), do: apply(Hex, :version, []), else: \"none\")])";
+
 const SAMPLE_PROJECT: &str = "defmodule Sample.MixProject do\n  use Mix.Project\n  \
      def project, do: [app: :sample, version: \"0.1.0\"]\nend\n";
-const SAMPLE_MODULE: &str = "defmodule Sample do\n  def hello, do: :world\nend\n";
 
-/// Compiles a small project of the Hub's own in `dir`, an empty directory,
-/// with the first commands of a build and Hex told to stay offline: whether
-/// Elixir, Erlang and Hex work together shows only so.
-pub fn compile_sample(found: &ElixirToolchain, dir: &Path) -> std::result::Result<(), String> {
+/// It reads a header of Erlang's, as common packages do: a distribution has
+/// the headers in a package of their own.
+const SAMPLE_MODULE: &str = "defmodule Sample do\n  require Record\n  \
+     @certificate Record.extract(:OTPCertificate, from_lib: \"public_key/include/public_key.hrl\")\n  \
+     def fields, do: length(@certificate)\nend\n";
+
+/// Whether the parts of a toolchain work together, tried in `dir`, an empty
+/// directory: Mix itself is asked which Hex and Rebar it uses, which must be
+/// those [`probe`] found, and compiles a small project of the Hub's own with
+/// the first commands of a build and Hex told to stay offline.
+pub fn try_out(found: &ElixirToolchain, dir: &Path) -> std::result::Result<(), String> {
     let failed = |e: std::io::Error| format!("cannot write a project to compile: {}", e.kind());
-    std::fs::write(dir.join("mix.exs"), SAMPLE_PROJECT).map_err(failed)?;
-    std::fs::create_dir_all(dir.join("lib")).map_err(failed)?;
-    std::fs::write(dir.join("lib/sample.ex"), SAMPLE_MODULE).map_err(failed)?;
-    let errors = dir.join("errors");
-    for args in [
-        &["-S", "mix", "deps.compile"][..],
-        &["-S", "mix", "compile", "--no-deps-check"],
-    ] {
-        let file = std::fs::File::create(&errors).map_err(failed)?;
-        run_with(&found.elixir, args, COMPILE_TIMEOUT, |command| {
-            command
-                .current_dir(dir)
-                .stderr(Stdio::from(file))
-                .env("PATH", search_path(&[&found.elixir_dir, &found.erlang_dir]))
-                .env("LANG", "C.UTF-8")
-                .env("MIX_ENV", "prod")
-                .env("MIX_HOME", &found.mix_home)
-                .env("HEX_HOME", dir.join("hex"))
-                .env("HEX_OFFLINE", "1")
-                .env("HOME", dir)
-                .env("TMPDIR", dir)
-                .env("ERL_CRASH_DUMP_BYTES", "0");
-        })
-        .map_err(|why| match said(&errors) {
-            Some(words) => format!("{why}: {words}"),
-            None => why,
-        })?;
+    let (empty, project) = (dir.join("empty"), dir.join("project"));
+    std::fs::create_dir(&empty).map_err(failed)?;
+    std::fs::create_dir_all(project.join("lib")).map_err(failed)?;
+    std::fs::write(project.join("mix.exs"), SAMPLE_PROJECT).map_err(failed)?;
+    std::fs::write(project.join("lib/sample.ex"), SAMPLE_MODULE).map_err(failed)?;
+
+    let said = mix(found, dir, &empty, &["run", "--no-mix-exs", "-e", QUESTION])?;
+    let answer = |name: &str| said.lines().find_map(|line| line.strip_prefix(name));
+    let (Some(rebar), Some(hex)) = (answer("rebar="), answer("hex=")) else {
+        return Err("Mix does not say which Hex and Rebar it uses".to_owned());
+    };
+    if digest(Path::new(rebar)).as_deref() != Some(&found.rebar) {
+        return Err(format!(
+            "Mix looks for Rebar at {rebar}, which is not the one of mix_home; fill mix_home \
+             with this Elixir's own `mix local.rebar --force`"
+        ));
     }
+    // The name of Hex's directory may go on after the version.
+    if found.hex != hex && !found.hex.starts_with(&format!("{hex}-")) {
+        return Err(format!(
+            "Mix finds Hex `{hex}`, and mix_home has {}; fill mix_home with this Elixir's own \
+             `mix local.hex --force`",
+            found.hex
+        ));
+    }
+    mix(found, dir, &project, &["deps.compile"])?;
+    mix(found, dir, &project, &["compile", "--no-deps-check"])?;
     Ok(())
+}
+
+/// Runs one Mix command in `at` with the variables of a build; what it
+/// writes besides goes to `dir`.
+fn mix(
+    found: &ElixirToolchain,
+    dir: &Path,
+    at: &Path,
+    command: &[&str],
+) -> std::result::Result<String, String> {
+    let errors = dir.join("errors");
+    let file = std::fs::File::create(&errors)
+        .map_err(|e| format!("{}: {}", errors.display(), e.kind()))?;
+    let args: Vec<&str> = ["-S", "mix"].iter().chain(command).copied().collect();
+    run_with(&found.elixir, &args, TRY_TIMEOUT, |command| {
+        command
+            .current_dir(at)
+            .stderr(Stdio::from(file))
+            .env("PATH", search_path(&[&found.elixir_dir, &found.erlang_dir]))
+            .env("LANG", "C.UTF-8")
+            .env("MIX_ENV", "prod")
+            .env("MIX_HOME", &found.mix_home)
+            .env("HEX_HOME", dir.join("hex"))
+            .env("HEX_OFFLINE", "1")
+            .env("HOME", dir)
+            .env("TMPDIR", dir)
+            .env("ERL_CRASH_DUMP_BYTES", "0");
+    })
+    .map_err(|why| {
+        let Some(words) = said(&errors) else {
+            return why;
+        };
+        let hint = if words.contains(".hrl") {
+            ". Erlang's header files are missing: install them (on Debian and Ubuntu the \
+             packages are elixir, erlang-nox and erlang-dev)"
+        } else {
+            ""
+        };
+        format!("{why}: {words}{hint}")
+    })
 }
 
 /// The first words of a file of errors, on one line.
@@ -395,7 +455,7 @@ fn said(errors: &Path) -> Option<String> {
     let mut text = Vec::new();
     std::fs::File::open(errors)
         .ok()?
-        .take(300)
+        .take(600)
         .read_to_end(&mut text)
         .ok()?;
     let line = String::from_utf8_lossy(&text)
@@ -435,11 +495,7 @@ pub(crate) mod tests {
         let mix = dir.join("mix");
         std::fs::create_dir_all(mix.join("archives/hex-2.8.0/hex-2.8.0/ebin")).unwrap();
         std::fs::create_dir_all(mix.join("archives/phx_new-1.8.19/phx_new-1.8.19/ebin")).unwrap();
-        let short = release.split('.').take(2).collect::<Vec<_>>().join("-");
-        script(
-            &mix.join(format!("elixir/{short}-otp-{otp}/rebar3")),
-            "exit 1",
-        );
+        script(&mix.join(rebar_place(release, otp)), "exit 1");
         ElixirInterpreter {
             version: release.into(),
             path: dir.join("elixir/bin/elixir"),
@@ -719,19 +775,67 @@ pub(crate) mod tests {
         assert!(ask(Esbuild, "absent").is_err());
     }
 
+    /// 1.18.3 and 1.18.4 look for Rebar in two places, and a `mix_home` that
+    /// the one filled does not serve the other (EL-29).
     #[test]
-    fn a_small_project_is_compiled_offline_with_the_commands_of_a_build() {
+    fn rebar_is_found_where_the_listed_elixir_looks_for_it() {
+        for (release, place) in [
+            ("1.14.5", "elixir/1-14/rebar3"),
+            ("1.18.3", "elixir/1-18/rebar3"),
+            ("1.18.4", "elixir/1-18-otp-27/rebar3"),
+            ("1.19.0-rc.0", "elixir/1-19-otp-27/rebar3"),
+        ] {
+            assert_eq!(rebar_place(release, "27"), Path::new(place), "{release}");
+        }
+        let (_tmp, dir) = place();
+        for (release, own, other) in [
+            ("1.18.3", "1-18", "1-18-otp-27"),
+            ("1.18.4", "1-18-otp-27", "1-18"),
+        ] {
+            let at = dir.join(release);
+            let listed = fake_toolchain(&at, release, "27");
+            let rebar = |name: &str| at.join("mix/elixir").join(name).join("rebar3");
+            script(&rebar(own), "echo own");
+            // Beside another's, its own is taken.
+            script(&rebar(other), "echo other");
+            let found = probe(&listed).unwrap();
+            assert_eq!(Some(found.rebar), digest(&rebar(own)));
+            std::fs::remove_file(rebar(own)).unwrap();
+            let why = probe(&listed).unwrap_err();
+            assert!(why.contains(&format!("elixir/{own}/rebar3")), "{why}");
+            assert!(why.contains("mix local.rebar"), "{why}");
+        }
+    }
+
+    /// What Mix answers, as a line of a script.
+    fn answers(rebar: &Path, hex: &str) -> String {
+        format!("echo rebar={}; echo hex={hex}", rebar.display())
+    }
+
+    #[test]
+    fn a_toolchain_is_tried_with_mix_s_own_answer_and_a_small_project() {
         let (_tmp, dir) = place();
         let listed = fake_toolchain(&dir, "1.18.4", "27");
         let found = probe(&listed).unwrap();
-        let work = dir.join("work");
-        std::fs::create_dir(&work).unwrap();
-        script(
-            &listed.path,
+        let rebar = dir.join("mix/elixir/1-18-otp-27/rebar3");
+        let mut tries = 0;
+        let mut attempt = |body: String| {
+            tries += 1;
+            let work = dir.join(format!("work{tries}"));
+            std::fs::create_dir(&work).unwrap();
+            script(&listed.path, &body);
+            (try_out(&found, &work), work)
+        };
+        let does = |answer: &str, compile: &str| {
+            format!("case \"$*\" in *--no-mix-exs*) ls; {answer};; *) {compile};; esac")
+        };
+        let good = answers(&rebar, "2.8.0");
+        let (tried, work) = attempt(does(
+            &good,
             "test -f mix.exs && test -f lib/sample.ex || exit 8\n\
              echo \"$MIX_ENV $HEX_OFFLINE $HOME $PATH $*\" >> ran",
-        );
-        compile_sample(&found, &work).unwrap();
+        ));
+        tried.unwrap();
         let line = |command: &str| {
             format!(
                 "prod 1 {w} {d}/elixir/bin:{d}/erlang/bin:/usr/bin:/bin -S mix {command}\n",
@@ -740,13 +844,39 @@ pub(crate) mod tests {
             )
         };
         assert_eq!(
-            std::fs::read_to_string(work.join("ran")).unwrap(),
+            std::fs::read_to_string(work.join("project/ran")).unwrap(),
             line("deps.compile") + &line("compile --no-deps-check")
         );
+        // Mix uses another Rebar, another Hex or none.
+        let mut refused = |answer: &str, compile: &str, parts: &[&str]| {
+            let why = attempt(does(answer, compile)).0.unwrap_err();
+            for part in parts {
+                assert!(why.contains(part), "`{part}` is not in: {why}");
+            }
+        };
+        let elsewhere = dir.join("mix/elixir/1-18/rebar3");
+        refused(
+            &answers(&elsewhere, "2.8.0"),
+            "true",
+            &["elixir/1-18/rebar3", "mix local.rebar"],
+        );
+        refused(&answers(&rebar, "2.0.0"), "true", &["2.0.0", "2.8.0"]);
+        refused(
+            &answers(&rebar, "none"),
+            "true",
+            &["`none`", "mix local.hex"],
+        );
+        refused("true", "true", &["does not say"]);
         // Its last words are given.
-        script(&listed.path, "echo 'cannot load crypto' >&2; exit 1");
-        let why = compile_sample(&found, &work).unwrap_err();
-        assert!(why.contains("mix deps.compile"), "{why}");
-        assert!(why.contains("cannot load crypto"), "{why}");
+        refused(
+            &good,
+            "echo 'cannot load crypto' >&2; exit 1",
+            &["mix deps.compile", "cannot load crypto"],
+        );
+        refused(
+            &good,
+            "echo 'lib file public_key/include/public_key.hrl could not be found' >&2; exit 1",
+            &["header files", "erlang-dev"],
+        );
     }
 }

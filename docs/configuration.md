@@ -485,8 +485,8 @@ helper is restarted.
 ## `[builds.elixir]`
 
 The limits of an Elixir build, which has two steps: fetching the packages,
-and compiling them with the project. No release of the Hub builds Elixir
-projects yet; the key is read and checked. None of the values is read from
+and compiling them with the project. This release builds no Elixir
+projects yet; the table is read and checked. None of the values is read from
 `[builds]`.
 
 | Key | Type | Default | Meaning |
@@ -600,15 +600,15 @@ and looks for the C linker (`cc`) that a Rust build links with.
 ## `[[interpreters.elixir]]`
 
 One entry for each installed Elixir, with the Erlang, Hex and Rebar it is used
-with. The operator installs all four. Entries are optional, and no release of
-the Hub builds with them yet.
+with. The operator installs all four. Entries are optional, and this release
+builds nothing with them yet.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `version` | text | none, required | `"1.18"` or `"1.18.4"`. A version may be listed once. |
 | `path` | path | none, required | The program `elixir` of an installation, with `mix` beside it. It may be a link to it, such as a distribution's `/usr/bin/elixir`. The shim of a version manager is refused. |
 | `erlang` | path | none, required | The directory with `bin/erl`. |
-| `mix_home` | path | none, required | The `MIX_HOME` with one Hex, and with Rebar for this Elixir and Erlang. |
+| `mix_home` | path | none, required | The `MIX_HOME` with one Hex, and with Rebar, filled by this Elixir itself: where Rebar lies in it differs from one version of Elixir to the next (1.18.3 and 1.18.4, for example). |
 
 Each is a plain absolute path: no `.` or `..` part, no `/` at the end, no `:`
 and no control character.
@@ -630,9 +630,13 @@ mix local.hex --force
 mix local.rebar --force
 ```
 
+From Debian's or Ubuntu's packages, install `elixir`, `erlang-nox` and
+`erlang-dev`; with `elixir` alone common packages do not compile. The entry then
+has `path = "/usr/bin/elixir"` and `erlang = "/usr"`.
+
 `openseat-hub check` runs `elixir --version` and compares the release it
-reports, finds Hex and Rebar in `mix_home`, compiles a small project of its own
-with them, and looks for the C compiler (`cc`) that packages with C code need.
+reports, asks that Elixir which Hex and Rebar it finds in `mix_home`, compiles a
+small project of its own, and looks for the C compiler (`cc`) that packages with C code need.
 
 A project's `.tool-versions` chooses by major and minor version: `1.18.2-otp-27`
 gets the newest listed 1.18. The setting `[runtime] elixir` is matched as a
@@ -644,7 +648,7 @@ listed is taken. If none fits, the deployment fails with
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `migrate_timeout` | duration | `"10m"` | How long the function that changes a project's database may run; at least `"1s"`. No release of the Hub runs one yet. |
+| `migrate_timeout` | duration | `"10m"` | How long the function that changes a project's database may run; at least `"1s"`. This release runs none yet. |
 
 ### `[[elixir.tools]]`
 

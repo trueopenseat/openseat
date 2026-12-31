@@ -663,7 +663,7 @@ async fn check_rust(out: &mut String, list: &[Interpreter], problems: &mut u32) 
 }
 
 /// The Elixir toolchains of `[[interpreters.elixir]]`: what each part is, and
-/// whether they compile a small project of the Hub's own; and the C compiler
+/// whether Mix finds them and compiles a small project of the Hub's own; and the C compiler
 /// that packages with C code need. Prints nothing when none is listed.
 async fn check_elixir(out: &mut String, list: &[ElixirInterpreter], problems: &mut u32) {
     if list.is_empty() {
@@ -674,13 +674,12 @@ async fn check_elixir(out: &mut String, list: &[ElixirInterpreter], problems: &m
         let asked = entry.clone();
         let examined = tokio::task::spawn_blocking(move || {
             let found = elixir_toolchain::probe(&asked)?;
-            let compiled =
-                Scratch::new().and_then(|dir| elixir_toolchain::compile_sample(&found, &dir.0));
-            Ok::<_, String>((found, compiled))
+            let tried = Scratch::new().and_then(|dir| elixir_toolchain::try_out(&found, &dir.0));
+            Ok::<_, String>((found, tried))
         })
         .await
         .unwrap_or_else(|_| Err("the check did not finish".to_owned()));
-        let (found, compiled) = match examined {
+        let (found, tried) = match examined {
             Ok(examined) => examined,
             Err(why) => {
                 *problems += 1;
@@ -710,16 +709,16 @@ async fn check_elixir(out: &mut String, list: &[ElixirInterpreter], problems: &m
                 found.release
             );
         }
-        match compiled {
+        match tried {
             Ok(()) => {
-                let _ = writeln!(out, "  elixir {listed}: compiles a small project offline");
+                let _ = writeln!(
+                    out,
+                    "  elixir {listed}: finds its Hex and Rebar, and compiles a small project offline"
+                );
             }
             Err(why) => {
                 *problems += 1;
-                let _ = writeln!(
-                    out,
-                    "  elixir {listed}: DOES NOT COMPILE a small project: {why}"
-                );
+                let _ = writeln!(out, "  elixir {listed}: DOES NOT WORK: {why}");
             }
         }
     }
@@ -4372,8 +4371,9 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
         // It says its version, and does what a build asks of it.
-        let elixir = "case \"$1\" in --version) printf 'Erlang/OTP 27 [erts-15]\\n\\n\
-                      Elixir 1.18.4 (compiled with Erlang/OTP 27)\\n';; *) test -f mix.exs;; esac";
+        let elixir = "case \"$*\" in --version) printf 'Erlang/OTP 27 [erts-15]\\n\\n\
+                      Elixir 1.18.4 (compiled with Erlang/OTP 27)\\n';; *--no-mix-exs*) echo \"rebar=$MIX_HOME/elixir/1-18-otp-27/rebar3\"; echo hex=2.8.0;; \
+                      *) test -f mix.exs;; esac";
         script("elixir/bin/elixir", elixir);
         script("elixir/bin/mix", "exit 1");
         script("erlang/bin/erl", "exit 1");
@@ -4412,7 +4412,8 @@ mod tests {
             format!("  elixir 1.18.4: Erlang/OTP 27 at {at}/erlang"),
             format!("  elixir 1.18.4: Hex 2.8.0 in {at}/mix"),
             "  elixir 1.18.4: Rebar, sha256 ".to_owned(),
-            "  elixir 1.18.4: compiles a small project offline".to_owned(),
+            "  elixir 1.18.4: finds its Hex and Rebar, and compiles a small project offline"
+                .to_owned(),
             "  C compiler: ".to_owned(),
         ] {
             let count = one.lines().filter(|l| l.starts_with(&line)).count();
@@ -4470,8 +4471,7 @@ mod tests {
         );
         let (text, _) = report(&with).await;
         assert!(
-            text.contains("elixir 1.18.4: DOES NOT COMPILE a small project:")
-                && text.contains("no crypto"),
+            text.contains("elixir 1.18.4: DOES NOT WORK:") && text.contains("no crypto"),
             "{text}"
         );
         assert_eq!(problems(&text), problems(&plain) + 1, "{text}");

@@ -920,7 +920,7 @@ mod tests {
             mkdirs(root, &names)
         };
         with(&["archives", "hex-2.8.0", "hex-2.8.0", "ebin"]);
-        for minor in ["1-17-otp-27", "1-18-otp-27"] {
+        for minor in ["1-17", "1-18-otp-27"] {
             script(&with(&["elixir", minor]), "rebar3", "exit 1");
         }
     }
