@@ -19,7 +19,7 @@ use crate::backend::{BoxFuture, EnvKind, EnvironmentSpec, Interpreter, LogSink};
 use openseat_types::config::ElixirToolName;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::helper_protocol::{
-    BuildPhase, ELIXIR_COMPILE_STEPS, ElixirStart, failed_build_step,
+    BuildPhase, ELIXIR_COMPILE_STEPS, ELIXIR_FETCH_PATH, ElixirStart, failed_build_step,
 };
 use openseat_types::id::{BuildId, SpaceId};
 use openseat_types::plan::{EnvironmentPlan, MIX_LOCKFILE, mix_options_refused};
@@ -454,7 +454,7 @@ fn elixir_env(
         set("NO_PROXY", String::new());
         set("no_proxy", String::new());
         // Neither Elixir nor Erlang is needed, and neither is found.
-        set("PATH", "/usr/bin:/bin".to_owned());
+        set("PATH", ELIXIR_FETCH_PATH.to_owned());
         return env;
     }
     let toolchain = &elixir.toolchain;

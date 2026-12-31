@@ -1154,7 +1154,12 @@ Mix which Hex and Rebar it finds, and compiles a small project of the Hub's
 own, offline, in a new directory `openseat-check-<id>` of the temporary
 directory (`TMPDIR`, else `/tmp`). Each of these commands may take 60 seconds.
 A toolchain that fails is printed as `NOT USABLE` or `DOES NOT WORK` with the
-reason, and is a problem, as is a missing C compiler. For each
+reason, and is a problem, as is a missing C compiler, or a missing
+`/usr/lib/openseat/openseat-mix`, which fetches the packages. Without `git`
+in `/usr/bin` or `/bin` it prints a warning: projects with Git dependencies,
+as Phoenix generates them, do not build. On a `systemd` backend it asks the
+running helper whether it can build Elixir; one of an earlier release is a
+problem, and `openseat-helper` must be restarted after an update. For each
 `[[elixir.tools]]` entry it runs the program and compares the version it
 reports. The directory is removed at the end; `check` stopped with Ctrl-C can
 leave it behind, and it may then be deleted.

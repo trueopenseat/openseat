@@ -1813,8 +1813,22 @@ So `watch-disk`, which runs each command, is the reaper of all its
 descendants for an Elixir build. When the command has ended it kills
 whatever is left and waits until it has no child, and only then ends itself.
 In the same trial the process was gone. If the children cannot be listed the
-command fails. A program that starts others faster than they are killed keeps
-the watch waiting until the build's time is over.
+command fails.
+
+What was left can write until it is ended, and a program that starts others
+faster than they are killed can put that off. So the watch goes on measuring
+meanwhile, every 15 seconds, and once more when nothing is left. Over the
+limit of `[builds.elixir] disk`, or with too little free space, it ends with
+the status that says so, as while a command runs, and no later command starts.
+Before that it kills for one more second what it still finds. The end of the
+unit does the rest: systemd ends every process of the control group
+(`KillMode=control-group`), those that ignore `SIGTERM` after two seconds.
+That was tried with systemd 255 and the unit's properties, with a process in a
+session of its own that ignores `SIGTERM`, under a watch that kills nothing:
+the process was gone and the next command had not run.
+
+The limit stays a soft one: between two measures, and in the seconds of the
+stop, a build can write more than it may.
 
 While the command runs, the watch also takes the end of every process that
 lost its parent. As zombies they would count against the unit's process limit.
@@ -1858,7 +1872,9 @@ project tries, in three commands of the compile, listeners of the host on TCP
 and on Unix sockets, the helper's socket, the place of the build's proxy, an
 address outside, and files of the Hub, of another space and of another build.
 The test reaches each itself (but the address outside and the ended proxy),
-the project reaches none, and it does reach a listener of its own.
+the project reaches none, and it does reach a listener of its own. Another
+project leaves a process that has written more than the limit, in a command
+that ends well: the build ends with `restore.disk_limit`.
 
 The status of the compile unit names the command that failed. The project's
 code can end the unit with another command's status, for example by leaving the

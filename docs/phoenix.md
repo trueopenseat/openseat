@@ -144,7 +144,10 @@ systemctl restart openseat-helper openseat-hub
 ```
 
 `check` runs Elixir, compiles a small project with it, runs the asset tools and
-looks for a C compiler.
+looks for a C compiler and for `git`, without which a project as Phoenix
+generates it does not build. It also asks the running helper whether it can
+build Elixir. After an update of the package that is `TOO OLD` until
+`openseat-helper` is restarted, so run `check` again after the restart.
 
 ## The project
 

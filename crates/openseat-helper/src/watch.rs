@@ -11,8 +11,8 @@
 //! behind, is not reached by this: on `systemd` the unit's stop ends every
 //! process of the unit's control group. But systemd leaves alone what one
 //! command of a unit left when it starts the next, so for an Elixir build
-//! the watch ends all of that before it ends itself: see
-//! [`end_what_is_left`]. The measure is a soft limit: the
+//! the watch ends all of that before it ends itself, and measures meanwhile
+//! as before: see [`end_what_is_left`]. The measure is a soft limit: the
 //! size is taken every 15 seconds, so a build may pass the limit a little
 //! before it is stopped. A directory the build's user cannot read counts as
 //! over the limit, because what it holds cannot be measured. The free-space
@@ -328,20 +328,26 @@ impl Kind {
 /// so whatever loses its parent becomes its child, a process of another
 /// group or session too, and none can leave: a unit can make no namespace.
 /// A program that goes on starting others faster than they are ended keeps
-/// this waiting, until the build's time is over; the next command does not
-/// start then.
+/// this waiting; `stop` is asked in every round, and the status it gives
+/// ends the wait. The watch gives one when the build is over a limit
+/// ([`Meter::look_when_due`]); without one, the build's time ends it. The
+/// next command does not start in either case.
 ///
 /// `reap` takes the end of one child if there is one, and `children` lists
 /// them: [`reap_any`] and [`children`], but in a test.
 fn end_what_is_left(
     mut reap: impl FnMut() -> rustix::io::Result<bool>,
     mut children: impl FnMut() -> std::io::Result<Vec<i32>>,
-) -> Result<(), String> {
+    mut stop: impl FnMut() -> Option<u8>,
+) -> Result<Option<u8>, String> {
     use rustix::io::Errno;
     use rustix::process::{Pid, Signal, kill_process};
     loop {
+        if let Some(status) = stop() {
+            return Ok(Some(status));
+        }
         match reap() {
-            Err(Errno::CHILD) => return Ok(()),
+            Err(Errno::CHILD) => return Ok(None),
             Ok(true) | Err(Errno::INTR) => continue,
             Ok(false) => {}
             Err(e) => return Err(format!("cannot wait for them: {e}")),
@@ -354,6 +360,17 @@ fn end_what_is_left(
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// Ends what it can of the processes of an Elixir build that is stopped at a
+/// limit, for a second at most. The unit's stop ends whatever is there
+/// still, but asks with SIGTERM first and waits for the unit's stop time:
+/// what does not listen would write on meanwhile.
+fn end_at_the_limit() {
+    let until = Instant::now() + Duration::from_secs(1);
+    let _ = end_what_is_left(reap_any, children, || {
+        (Instant::now() >= until).then_some(0)
+    });
 }
 
 fn reap_any() -> rustix::io::Result<bool> {
@@ -409,6 +426,70 @@ fn children() -> std::io::Result<Vec<i32>> {
     Ok(found)
 }
 
+/// The measure of a build: its size every `interval`, and the free space.
+struct Meter<'a> {
+    kind: Kind,
+    dirs: &'a [PathBuf],
+    limit: u64,
+    reserve: u64,
+    interval: Duration,
+    next: Instant,
+    peak: u64,
+}
+
+impl Meter<'_> {
+    fn measure(&mut self) -> u64 {
+        let size = self
+            .dirs
+            .iter()
+            .fold(0u64, |sum, dir| sum.saturating_add(measure_tree(dir)));
+        self.peak = self.peak.max(size);
+        size
+    }
+
+    /// Measures. The status to end with, once it has said why, when the build
+    /// is to be stopped: [`DISK_LOW_STATUS`] or [`DISK_LIMIT_STATUS`].
+    fn look(&mut self) -> Option<u8> {
+        let size = self.measure();
+        if low_on_space(self.dirs, self.reserve) {
+            eprintln!(
+                "openseat: the disk has less than {} MiB free; the build is stopped",
+                self.reserve >> 20
+            );
+            return Some(DISK_LOW_STATUS);
+        }
+        if size <= self.limit {
+            return None;
+        }
+        if size == u64::MAX {
+            eprintln!(
+                "openseat: a directory of the build cannot be read, so its size is \
+                 not known; the build is stopped"
+            );
+        } else {
+            eprintln!(
+                "openseat: the build wrote more than {} GiB ({}); it is stopped",
+                gib(self.limit),
+                self.kind.disk_key()
+            );
+        }
+        Some(DISK_LIMIT_STATUS)
+    }
+
+    /// [`Self::look`], but only when an interval has passed since the last.
+    fn look_when_due(&mut self) -> Option<u8> {
+        if Instant::now() < self.next {
+            return None;
+        }
+        self.next = Instant::now() + self.interval;
+        self.look()
+    }
+
+    fn say_peak(&self) {
+        eprintln!("openseat: peak scratch {}", self.peak);
+    }
+}
+
 /// Runs `argv`, measuring `dirs` together every `interval`. Returns the
 /// status to end with: the command's own (a signal is `128 + n`), `126`
 /// when it could not be run, [`DISK_LIMIT_STATUS`] when it was stopped for
@@ -416,6 +497,11 @@ fn children() -> std::io::Result<Vec<i32>> {
 /// stopped because a disk of the directories had less than `reserve` bytes
 /// free. The failure of a numbered command of an Elixir build is
 /// [`BUILD_STEP_STATUS_BASE`] and its number.
+///
+/// For an Elixir build the two statuses of the disk also cover what the
+/// command left behind: it is measured while it is ended, and once more
+/// after that. The unit fails with them, and systemd then ends every process
+/// that is still in its control group (`KillMode=control-group`).
 pub fn watch_disk(
     kind: Kind,
     dirs: &[PathBuf],
@@ -424,10 +510,6 @@ pub fn watch_disk(
     interval: Duration,
     argv: &[OsString],
 ) -> u8 {
-    let measure = || {
-        dirs.iter()
-            .fold(0u64, |sum, dir| sum.saturating_add(measure_tree(dir)))
-    };
     let Some((program, arguments)) = argv.split_first() else {
         eprintln!("openseat-helper: `watch-disk` needs a command");
         return 2;
@@ -456,8 +538,15 @@ pub fn watch_disk(
     let group = i32::try_from(child.id())
         .ok()
         .and_then(rustix::process::Pid::from_raw);
-    let mut peak = 0u64;
-    let mut next = Instant::now() + interval;
+    let mut meter = Meter {
+        kind,
+        dirs,
+        limit,
+        reserve,
+        interval,
+        next: Instant::now() + interval,
+        peak: 0,
+    };
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -488,57 +577,46 @@ pub fn watch_disk(
         if ends_the_rest {
             reap_adopted(child.id());
         }
-        if Instant::now() >= next {
-            next = Instant::now() + interval;
-            let size = measure();
-            peak = peak.max(size);
-            let full = low_on_space(dirs, reserve);
-            if size > limit || full {
-                if full {
-                    eprintln!(
-                        "openseat: the disk has less than {} MiB free; the build is stopped",
-                        reserve >> 20
-                    );
-                } else if size == u64::MAX {
-                    eprintln!(
-                        "openseat: a directory of the build cannot be read, so its size is \
-                         not known; the build is stopped"
-                    );
-                } else {
-                    eprintln!(
-                        "openseat: the build wrote more than {} GiB ({}); it is stopped",
-                        gib(limit),
-                        kind.disk_key()
-                    );
-                }
-                if let Some(pid) = group {
-                    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                eprintln!("openseat: peak scratch {peak}");
-                return if full {
-                    DISK_LOW_STATUS
-                } else {
-                    DISK_LIMIT_STATUS
-                };
+        if let Some(stopped) = meter.look_when_due() {
+            if let Some(pid) = group {
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
             }
+            let _ = child.kill();
+            let _ = child.wait();
+            if ends_the_rest {
+                end_at_the_limit();
+            }
+            meter.say_peak();
+            return stopped;
         }
         std::thread::sleep(Duration::from_millis(10).min(interval));
     };
-    let left = if ends_the_rest {
-        end_what_is_left(reap_any, children)
+    let mut left = Ok(());
+    if ends_the_rest {
+        let ended = end_what_is_left(reap_any, children, || meter.look_when_due());
+        let stopped = match ended {
+            Ok(Some(stopped)) => Some(stopped),
+            Ok(None) => meter.look(),
+            Err(why) => {
+                left = Err(why);
+                meter.look()
+            }
+        };
+        if let Some(stopped) = stopped {
+            end_at_the_limit();
+            meter.say_peak();
+            return stopped;
+        }
     } else {
-        Ok(())
-    };
-    peak = peak.max(measure());
+        meter.measure();
+    }
     if kind == Kind::Rust {
         // For the Hub's log, which cannot read the build user's directories.
         let (crates, bytes) = fetched_crates(dirs);
         // Always: a Hub that finds no such line knows the helper is older.
         eprintln!("openseat: fetched {crates} crates, {bytes} bytes");
     }
-    eprintln!("openseat: peak scratch {peak}");
+    meter.say_peak();
     final_status(kind, status, left)
 }
 
@@ -563,22 +641,66 @@ mod tests {
     #[test]
     fn a_command_whose_children_cannot_be_listed_has_failed() {
         let denied = || Err(std::io::ErrorKind::PermissionDenied.into());
-        let left = end_what_is_left(|| Ok(false), denied);
+        let left = end_what_is_left(|| Ok(false), denied, || None).map(|_| ());
         let why = left.clone().unwrap_err();
         assert!(why.starts_with("cannot list them: "), "{why}");
         // A command that ended well has failed then, and is named.
         assert_eq!(final_status(Kind::Elixir(4), 0, left.clone()), 94);
         assert_eq!(final_status(Kind::ElixirFetch, 0, left), 1);
 
-        let left = end_what_is_left(|| Err(rustix::io::Errno::INVAL), denied);
+        let left = end_what_is_left(|| Err(rustix::io::Errno::INVAL), denied, || None);
         assert!(left.unwrap_err().starts_with("cannot wait for them: "));
 
         // With no child left nothing is listed.
         let mut ends = [Ok(true), Err(rustix::io::Errno::INTR)].into_iter();
         let reap = || ends.next().unwrap_or(Err(rustix::io::Errno::CHILD));
-        let left = end_what_is_left(reap, denied);
-        assert_eq!(left, Ok(()));
-        assert_eq!(final_status(Kind::Elixir(4), 0, left), 0);
+        let left = end_what_is_left(reap, denied, || None);
+        assert_eq!(left, Ok(None));
+        assert_eq!(final_status(Kind::Elixir(4), 0, left.map(|_| ())), 0);
+    }
+
+    /// As above, no child is made here. Something ends in every round, and
+    /// there is always more.
+    #[test]
+    fn the_wait_for_what_is_left_ends_when_the_build_is_over_a_limit() {
+        let mut rounds = 0;
+        let stop = || {
+            rounds += 1;
+            (rounds == 100).then_some(DISK_LIMIT_STATUS)
+        };
+        let left = end_what_is_left(|| Ok(true), || Ok(Vec::new()), stop);
+        assert_eq!(left, Ok(Some(DISK_LIMIT_STATUS)));
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("big"), vec![1u8; 100_000]).unwrap();
+        let dirs = paths(&[dir.path()]);
+        let look = |limit, reserve, wait| {
+            let mut meter = Meter {
+                kind: Kind::Elixir(1),
+                dirs: &dirs,
+                limit,
+                reserve,
+                interval: STEP,
+                next: Instant::now() + wait,
+                peak: 0,
+            };
+            let since = Instant::now();
+            let stop = || {
+                let given = meter.look_when_due();
+                // A build within its limits goes on.
+                given.or_else(|| (since.elapsed() > STEP * 10).then_some(0))
+            };
+            let left = end_what_is_left(|| Ok(true), || Ok(Vec::new()), stop);
+            (left.unwrap(), meter.peak >= 100_000)
+        };
+        assert_eq!(look(50_000, 0, STEP), (Some(DISK_LIMIT_STATUS), true));
+        // The free space goes first, as while a command runs.
+        for limit in [50_000, u64::MAX] {
+            assert_eq!(look(limit, u64::MAX, STEP), (Some(DISK_LOW_STATUS), true));
+        }
+        assert_eq!(look(1 << 30, 0, STEP), (Some(0), true));
+        // Not before it is due.
+        assert_eq!(look(50_000, u64::MAX, STEP * 1000), (Some(0), false));
     }
 
     #[test]

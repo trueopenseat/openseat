@@ -24,9 +24,9 @@ use openseat_helper::volumes::{
 };
 use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::{
-    BuildPhase, ElixirStart, HelperErrorCode, MAX_FRAME, Operation, Outcome, PROTOCOL_VERSION,
-    Procedure, Reply, Request, Response, RustPhase, RustStart, UnitInfo, UnitState, encode_frame,
-    read_frame,
+    BuildPhase, DISK_LIMIT_STATUS, ElixirStart, HelperErrorCode, MAX_FRAME, Operation, Outcome,
+    PROTOCOL_VERSION, Procedure, Reply, Request, Response, RustPhase, RustStart, UnitInfo,
+    UnitState, encode_frame, read_frame,
 };
 use openseat_types::id::{BuildId, BundleId, InstanceId, SpaceId, VolumeId};
 use openseat_types::paths::Prefix;
@@ -12414,6 +12414,90 @@ fn nothing_a_command_of_an_elixir_build_started_outlives_it() {
     for pid in pids.lines() {
         assert!(!Path::new("/proc").join(pid).exists(), "{pid} still runs");
     }
+}
+
+/// What a command left is measured once more when all of it has ended: the
+/// next command does not start on a build that is over its limit.
+#[test]
+fn what_a_command_of_an_elixir_build_left_counts_against_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    chown(dir.path(), HUB);
+    let script = "setsid sh -c 'head -c 4000000 /dev/zero > \"$0/big\"; touch \"$0/done\"; \
+                  sleep 60' \"$0\" > /dev/null 2>&1 & \
+                  while [ ! -e \"$0/done\" ]; do sleep 0.02; done";
+    let output = watch_elixir("elixir-1", 1 << 20, dir.path(), script);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(i32::from(DISK_LIMIT_STATUS)),
+        "{said}"
+    );
+    assert!(
+        said.contains("(builds.elixir.disk); it is stopped"),
+        "{said}"
+    );
+    assert!(said.contains("openseat: peak scratch "), "{said}");
+    // Within the limit it is the command's own status.
+    let output = watch_elixir("elixir-1", 1 << 30, dir.path(), script);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// While the watch ends what a command left it goes on measuring, and does
+/// not wait for the end of it, which programs that start others can put off.
+///
+/// Here each of 300 processes is the child of the one before, so the watch
+/// needs as many rounds of a millisecond and more. The last one writes past
+/// the limit once the command has ended, and takes that away again before
+/// its turn comes: a measure after the rounds alone would not see it. The
+/// interval of the installed program is too long for this, so the watch runs
+/// in this test's own program, started once more: it takes the end of every
+/// child of its process.
+#[test]
+fn what_a_command_left_is_measured_while_it_is_ended() {
+    const PLACE: &str = "OPENSEAT_TEST_WATCHED";
+    let name = "what_a_command_left_is_measured_while_it_is_ended";
+    if let Some(dir) = std::env::var_os(PLACE).map(PathBuf::from) {
+        let script = "setsid sh \"$0/chain\" \"$0\" 300 > /dev/null 2>&1 & \
+                      while [ ! -e \"$0/ready\" ]; do sleep 0.01; done";
+        std::process::exit(i32::from(openseat_helper::watch::watch_disk(
+            openseat_helper::watch::Kind::Elixir(1),
+            std::slice::from_ref(&dir),
+            4 << 20,
+            0,
+            Duration::from_millis(10),
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                script.into(),
+                dir.clone().into_os_string(),
+            ],
+        )));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("chain"),
+        "if [ \"$2\" -gt 0 ]; then sh \"$0\" \"$1\" $(($2 - 1)); exit; fi\n\
+         touch \"$1/ready\"; sleep 0.05\n\
+         head -c 8000000 /dev/zero > \"$1/big\"; sleep 0.15; : > \"$1/big\"\n\
+         touch \"$1/emptied\"; sleep 60\n",
+    )
+    .unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(PLACE, dir.path())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(i32::from(DISK_LIMIT_STATUS)),
+        "emptied before the end: {}: {said}",
+        dir.path().join("emptied").exists()
+    );
+    assert!(
+        said.contains("(builds.elixir.disk); it is stopped"),
+        "{said}"
+    );
 }
 
 #[test]

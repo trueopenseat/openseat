@@ -485,9 +485,9 @@ The project changes its tables by itself: its `application.ex` runs the
 migrations whenever a release starts. If you set `migrate`, take the child
 `{Ecto.Migrator, …}` and the function `skip_migrations?` out of that file, as
 [the guide](./phoenix.md#migrations) shows, or both run them. At its very first start the log may hold
-one `[error]` line of `Exqlite.Connection` that ends with `database is locked`:
-the application's own connections met on the new file, and the one that failed
-connects again.
+an `[error]` line or two of `Exqlite.Connection` that end with
+`database is locked`: the application's own connections met on the new file, and
+those that failed connect again.
 
 **HTTPS.** What Phoenix generates in `config/prod.exs` (`force_ssl`) sends a
 visitor of plain HTTP to `https`. The Hub tells the application how the visitor

@@ -289,6 +289,10 @@ pub fn elixir_part_missing(dir: &Path, part: &str) -> String {
     )
 }
 
+/// The `PATH` of the phase of an Elixir build that fetches the packages, on
+/// every backend. `git` is looked for there; Elixir and Erlang are not in it.
+pub const ELIXIR_FETCH_PATH: &str = "/usr/bin:/bin";
+
 /// The checks of an [`ElixirStart`] that need no look at the disk; `avoid`
 /// as for [`check_rust_start`]. Whether the operator listed the toolchain
 /// is not among them: the entries of the configuration may be links, so the

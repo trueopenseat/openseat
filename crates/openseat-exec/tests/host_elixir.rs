@@ -515,6 +515,20 @@ async fn a_build_is_stopped_at_its_limits_and_when_it_is_cancelled() {
         limit >> 24
     );
     let large = server.small("large", "", &format!("{writes}{waits}"));
+    // Here the command ends well, but a process of it in a session of its own
+    // has written as much and goes on: the next command must not start.
+    let left = server.small(
+        "left",
+        "",
+        "System.cmd(\"sh\", [\"-c\", \"setsid sh writer > /dev/null 2>&1 &\"])\n\
+         wait = fn again -> File.exists?(\"written\") || (Process.sleep(10); again.(again)) end\n\
+         wait.(wait)\n",
+    );
+    let writer = format!(
+        "trap '' TERM HUP\nhead -c {} /dev/zero > large\ntouch written\nsleep 600\n",
+        limit + (16 << 20)
+    );
+    put(&left, "writer", &writer);
     let plan = plan(None, None);
 
     // Cancelled once the project's own code runs.
@@ -546,9 +560,11 @@ async fn a_build_is_stopped_at_its_limits_and_when_it_is_cancelled() {
     assert!(running.await.unwrap_err().is_cancelled());
     server.nothing_is_left(build, Some(&key)).await;
 
-    let e = server.failed(&plan, &large).await;
-    assert_eq!(e.code, ErrorCode::RestoreDiskLimit, "{e}");
-    assert!(e.message.contains("builds.elixir.disk"), "{e}");
+    for bundle in [&large, &left] {
+        let e = server.failed(&plan, bundle).await;
+        assert_eq!(e.code, ErrorCode::RestoreDiskLimit, "{e}");
+        assert!(e.message.contains("builds.elixir.disk"), "{e}");
+    }
 
     server.settings.elixir_limits = ElixirLimits {
         timeout: Duration::from_secs(30),

@@ -564,7 +564,7 @@ pub struct BuildJob {
     /// phase, the toolchain and the selection. `None` for every other kind.
     pub rust: Option<openseat_types::helper_protocol::RustStart>,
     /// What a phase of an Elixir build needs besides, for a runner whose own
-    /// helper starts it. No helper is sent it yet.
+    /// helper starts it. `None` for every other kind.
     pub elixir: Option<openseat_types::helper_protocol::ElixirStart>,
 }
 

@@ -11,10 +11,12 @@ use openseat_exec::env::{elf, elixir_toolchain, toolchain};
 use openseat_types::config::{
     BackendConfig, ElixirInterpreter, ElixirTool, HubConfig, Interpreter, Protection,
 };
+use openseat_types::error::ErrorCode;
 use openseat_types::helper_protocol::{
-    BuildPhase, ElixirStart, ProbeCheck, ProbeOutcome, check_elixir_start,
+    BuildPhase, ELIXIR_FETCH_PATH, ElixirStart, ProbeCheck, ProbeOutcome, check_elixir_start,
 };
 use openseat_types::paths::Layout;
+use openseat_types::plan::{EnvironmentPlan, MIX_LOCKFILE};
 use std::fmt::Write;
 use std::path::Path;
 
@@ -669,7 +671,8 @@ async fn check_rust(out: &mut String, list: &[Interpreter], problems: &mut u32) 
 /// the C compiler that packages with C code need. Prints nothing when none is
 /// listed.
 ///
-/// `avoid` are the Hub's own directories, where the helper takes no toolchain.
+/// `avoid` are the Hub's own directories, where the helper takes no toolchain:
+/// neither at the configured names nor at the real places of those.
 async fn check_elixir(
     out: &mut String,
     list: &[ElixirInterpreter],
@@ -679,6 +682,15 @@ async fn check_elixir(
     if list.is_empty() {
         return;
     }
+    let real: Vec<_> = avoid
+        .iter()
+        .filter_map(|dir| std::fs::canonicalize(dir).ok())
+        .collect();
+    let avoid: Vec<&Path> = avoid
+        .iter()
+        .copied()
+        .chain(real.iter().map(|dir| dir.as_path()))
+        .collect();
     for entry in list {
         let listed = &entry.version;
         let asked = entry.clone();
@@ -699,7 +711,7 @@ async fn check_elixir(
                 release: None,
                 assets: None,
             };
-            check_elixir_start(&start, &found.elixir, avoid)?;
+            check_elixir_start(&start, &found.elixir, &avoid)?;
             Ok((found, tried))
         });
         let (found, tried) = match examined {
@@ -755,6 +767,80 @@ async fn check_elixir(
                 out,
                 "  C compiler: NOT FOUND: Elixir packages with C code are compiled with cc; \
                  install the distribution's C compiler"
+            );
+        }
+    }
+}
+
+/// The programs that an Elixir build runs beside the toolchain: `mix`, the
+/// Hub's own `openseat-mix`, and the `git` that it finds in `path`, the `PATH`
+/// of the fetch.
+fn check_elixir_programs(out: &mut String, mix: &Path, path: &str, problems: &mut u32) {
+    let runs = |program: &Path| {
+        program.is_file() && rustix::fs::access(program, rustix::fs::Access::EXEC_OK).is_ok()
+    };
+    if runs(mix) {
+        let _ = writeln!(out, "  openseat-mix: {}", mix.display());
+    } else {
+        *problems += 1;
+        let _ = writeln!(
+            out,
+            "  openseat-mix: NOT FOUND: {} is not there or cannot be run, and it fetches the \
+             packages of every Elixir build; install the package of the Hub again",
+            mix.display()
+        );
+    }
+    let git = std::env::split_paths(path)
+        .map(|dir| dir.join("git"))
+        .find(|git| runs(git));
+    match git {
+        Some(git) => {
+            let _ = writeln!(out, "  git: {}", git.display());
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "  warning: `git` is not in {path}: Elixir projects with Git dependencies, as \
+                 Phoenix generates them, do not build; install the distribution's git"
+            );
+        }
+    }
+}
+
+/// Whether the helper that runs now can build Elixir, asked as a deployment
+/// asks it. `backend` is one that the helper serves, and that has its answer to
+/// the probe: what is wrong with one that does not answer is said there.
+async fn check_elixir_helper(
+    out: &mut String,
+    backend: &dyn openseat_exec::set::KindBackend,
+    problems: &mut u32,
+) {
+    let plan = EnvironmentPlan::ElixirMix {
+        lockfile: MIX_LOCKFILE.to_owned(),
+        elixir: None,
+        tool_versions: None,
+        release: None,
+        assets: None,
+    };
+    match backend.able_to_build(&plan).await {
+        Ok(()) => {
+            let _ = writeln!(out, "  openseat-helper: builds Elixir");
+        }
+        Err(e) if e.code == ErrorCode::PlanToolUnavailable => {
+            *problems += 1;
+            let _ = writeln!(
+                out,
+                "  openseat-helper: TOO OLD: the one that runs is of an earlier release and \
+                 cannot build Elixir; update its package if need be, and restart \
+                 openseat-helper (`systemctl restart openseat-helper`)"
+            );
+        }
+        Err(e) => {
+            *problems += 1;
+            let _ = writeln!(
+                out,
+                "  openseat-helper: PROBLEM: whether it can build Elixir is not known: {}",
+                e.message
             );
         }
     }
@@ -3052,6 +3138,24 @@ async fn report_and_identity(
         &mut problems,
     )
     .await;
+    if !config.interpreters.elixir.is_empty() {
+        check_elixir_programs(
+            &mut out,
+            Path::new(openseat_exec::env::MIX_PROGRAM),
+            ELIXIR_FETCH_PATH,
+            &mut problems,
+        );
+        // One helper serves every backend of the kind.
+        let answered = made
+            .iter()
+            .zip(&established)
+            .find(|((entry, _), (.., probed))| {
+                openseat_exec::kinds::served_by_helper(entry.kind) && matches!(probed, Some(Ok(_)))
+            });
+        if let Some(((_, backend), _)) = answered {
+            check_elixir_helper(&mut out, backend.as_ref(), &mut problems).await;
+        }
+    }
     check_repository_ports(&mut out, config, &mut problems);
     let _ = writeln!(out, "tools:");
     match tool_version(&config.tools.uv).await {
@@ -4463,6 +4567,11 @@ mod tests {
                 .unwrap_or(0)
         };
 
+        // `openseat-mix` is where the package puts it, or it is not: one
+        // problem more of each report that lists an Elixir.
+        let mix = Path::new(openseat_exec::env::MIX_PROGRAM);
+        let usual = problems(&plain) + u32::from(!mix.is_file());
+
         let mut with = base.clone();
         with.interpreters.elixir.push(ElixirInterpreter {
             version: "1.18.4".into(),
@@ -4480,12 +4589,14 @@ mod tests {
             "  elixir 1.18.4: finds its Hex and Rebar, and compiles a small project offline"
                 .to_owned(),
             "  C compiler: ".to_owned(),
+            "  openseat-mix: ".to_owned(),
+            "  git: ".to_owned(),
         ] {
             let count = one.lines().filter(|l| l.starts_with(&line)).count();
             assert_eq!(count, 1, "`{line}` in {one}");
         }
         assert!(!one.contains("NOT USABLE"), "{one}");
-        assert_eq!(problems(&one), problems(&plain), "{one}");
+        assert_eq!(problems(&one), usual, "{one}");
 
         // `1.1` is not a prefix of `1.18.4` in the sense of a version.
         for listed in ["1.17", "1.1"] {
@@ -4498,7 +4609,7 @@ mod tests {
                 )),
                 "{text}"
             );
-            assert_eq!(problems(&text), problems(&plain) + 1, "{text}");
+            assert_eq!(problems(&text), usual + 1, "{text}");
         }
         let mut short = with.clone();
         short.interpreters.elixir[0].version = "1.18".into();
@@ -4541,7 +4652,7 @@ mod tests {
             )),
             "{text}"
         );
-        assert_eq!(problems(&text), problems(&plain) + 1, "{text}");
+        assert_eq!(problems(&text), usual + 1, "{text}");
         std::fs::remove_file(root.join("mix/archives")).unwrap();
         std::fs::rename(root.join("archives"), root.join("mix/archives")).unwrap();
         let mut inside = with.clone();
@@ -4554,6 +4665,24 @@ mod tests {
             "{text}"
         );
 
+        // The same where the configuration names the place by a link.
+        std::fs::create_dir(root.join("erlang/state")).unwrap();
+        std::os::unix::fs::symlink(root.join("erlang/state"), root.join("state")).unwrap();
+        for key in ["data_dir", "keys_dir"] {
+            let mut inside = with.clone();
+            *(match key {
+                "data_dir" => &mut inside.server.data_dir,
+                _ => &mut inside.server.keys_dir,
+            }) = root.join("state");
+            let (text, _) = report(&inside).await;
+            assert!(
+                text.contains(
+                    "elixir 1.18.4: NOT USABLE: `erlang_dir` holds or lies inside the Hub's own"
+                ),
+                "{key}: {text}"
+            );
+        }
+
         // A project that does not compile, with what Elixir said.
         script(
             "elixir/bin/elixir",
@@ -4564,7 +4693,7 @@ mod tests {
             text.contains("elixir 1.18.4: DOES NOT WORK:") && text.contains("no crypto"),
             "{text}"
         );
-        assert_eq!(problems(&text), problems(&plain) + 1, "{text}");
+        assert_eq!(problems(&text), usual + 1, "{text}");
 
         // No Hex.
         std::fs::remove_dir_all(&hex).unwrap();
@@ -4574,7 +4703,149 @@ mod tests {
             text.contains("mix local.hex") && text.contains(&format!("MIX_HOME={at}/mix")),
             "{text}"
         );
-        assert_eq!(problems(&text), problems(&plain) + 1, "{text}");
+        assert_eq!(problems(&text), usual + 1, "{text}");
+    }
+
+    #[test]
+    fn check_reports_the_programs_that_an_elixir_build_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = |name: &str, mode: u32| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        let mix = program("openseat-mix", 0o755);
+        let git = program("b/git", 0o755);
+        // A file of the name that cannot be run is not the program.
+        program("a/git", 0o644);
+        let at = dir.path().display();
+        let both = format!("{at}/a:{at}/b");
+        let said = |mix: &Path, path: &str| {
+            let (mut out, mut problems) = (String::new(), 0);
+            check_elixir_programs(&mut out, mix, path, &mut problems);
+            (out, problems)
+        };
+        let good = format!(
+            "  openseat-mix: {}\n  git: {}\n",
+            mix.display(),
+            git.display()
+        );
+        assert_eq!(said(&mix, &both), (good, 0));
+
+        // Without git the projects without Git dependencies still build.
+        let (text, problems) = said(&mix, &format!("{at}/a"));
+        assert_eq!(problems, 0, "{text}");
+        assert!(
+            text.contains(&format!("  warning: `git` is not in {at}/a"))
+                && text.contains("Git dependencies, as Phoenix generates them, do not build"),
+            "{text}"
+        );
+
+        let not_executable = program("c/openseat-mix", 0o644);
+        for mix in [dir.path().join("absent"), not_executable, dir.path().into()] {
+            let (text, problems) = said(&mix, &both);
+            assert_eq!(problems, 1, "{text}");
+            assert!(
+                text.contains(&format!("  openseat-mix: NOT FOUND: {} ", mix.display())),
+                "{text}"
+            );
+        }
+    }
+
+    /// The helper that runs, asked as a build asks it.
+    #[tokio::test]
+    async fn check_reports_a_running_helper_that_cannot_build_elixir() {
+        use openseat_types::helper_protocol::{
+            ELIXIR_PROTOCOL_VERSION, HelperErrorCode, Outcome, Reply,
+        };
+        let refused = |code| Outcome::Error {
+            code,
+            message: "said by the test".into(),
+        };
+        let units = Outcome::Ok {
+            reply: Reply::Units { units: Vec::new() },
+        };
+        for (elixir, answer, line, more) in [
+            (
+                true,
+                Some(units.clone()),
+                "openseat-helper: builds Elixir",
+                0,
+            ),
+            (
+                true,
+                Some(refused(HelperErrorCode::UnsupportedVersion)),
+                "openseat-helper: TOO OLD: ",
+                1,
+            ),
+            (
+                true,
+                Some(refused(HelperErrorCode::Failed)),
+                "openseat-helper: PROBLEM: ",
+                1,
+            ),
+            (true, None, "openseat-helper: PROBLEM: ", 1),
+            (false, None, "", 0),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let checks = probe_answer(ProbeOutcome::Refused);
+            let (mut config, made) =
+                backend_with_probe_answer_and(dir.path(), checks, move |request| {
+                    // It is asked for a deadline too, in another version.
+                    let this = request.version == ELIXIR_PROTOCOL_VERSION;
+                    answer.clone().filter(|_| this)
+                });
+            if elixir {
+                config.interpreters.elixir.push(ElixirInterpreter {
+                    version: "1.18.4".into(),
+                    path: "/nonexistent/elixir".into(),
+                    erlang: "/nonexistent/erlang".into(),
+                    mix_home: "/nonexistent/mix".into(),
+                });
+            }
+            let (text, _) = report_with(&config, &made).await;
+            let lines: Vec<&str> = text
+                .lines()
+                .filter(|l| l.starts_with("  openseat-helper: "))
+                .collect();
+            assert_eq!(lines.len(), usize::from(elixir), "{text}");
+            assert!(lines.iter().all(|l| l.contains(line)), "{text}");
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|l| !l.contains("builds Elixir"))
+                    .count(),
+                more,
+                "{text}"
+            );
+            if line.contains("TOO OLD") {
+                assert!(text.contains("restart openseat-helper"), "{text}");
+            }
+        }
+
+        // One that does not answer at all is reported as before, once.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut config, _) = backend_with_probe_answer(dir.path(), Vec::new());
+        config.interpreters.elixir.push(ElixirInterpreter {
+            version: "1.18.4".into(),
+            path: "/nonexistent/elixir".into(),
+            erlang: "/nonexistent/erlang".into(),
+            mix_home: "/nonexistent/mix".into(),
+        });
+        let silent = openseat_exec::systemd::SystemdBackend::new(
+            config::layout(&config),
+            openseat_exec::systemd::helper_client::HelperClient::new(dir.path().join("none")),
+            config::build_settings(&config),
+        );
+        let entry = config.default_backend().clone();
+        let made: Vec<startup::Made> = vec![(entry, Arc::new(silent) as Arc<dyn KindBackend>)];
+        let (text, ok) = report_with(&config, &made).await;
+        assert!(!ok);
+        assert!(text.contains("  NOT PROBED: "), "{text}");
+        assert!(!text.contains("  openseat-helper: "), "{text}");
     }
 
     #[test]
@@ -5292,6 +5563,20 @@ mod tests {
         dir: &Path,
         checks: Vec<ProbeCheck>,
     ) -> (HubConfig, Vec<startup::Made>) {
+        backend_with_probe_answer_and(dir, checks, |_| None)
+    }
+
+    /// As [`backend_with_probe_answer`], with the answer to each request
+    /// after the probe. `None`: the helper hangs up.
+    fn backend_with_probe_answer_and(
+        dir: &Path,
+        checks: Vec<ProbeCheck>,
+        then: impl Fn(
+            &openseat_types::helper_protocol::Request,
+        ) -> Option<openseat_types::helper_protocol::Outcome>
+        + Send
+        + 'static,
+    ) -> (HubConfig, Vec<startup::Made>) {
         use openseat_types::helper_protocol::{
             Outcome, Reply, Request, Response, read_frame, write_frame,
         };
@@ -5309,6 +5594,18 @@ mod tests {
                 },
             };
             write_frame(&mut connection, &response).unwrap();
+            for connection in listener.incoming() {
+                let mut connection = connection.unwrap();
+                let request: Request = read_frame(&mut connection).unwrap();
+                if let Some(outcome) = then(&request) {
+                    let response = Response {
+                        version: request.version,
+                        id: request.id,
+                        outcome,
+                    };
+                    write_frame(&mut connection, &response).unwrap();
+                }
+            }
         });
         let config = HubConfig::parse(&format!(
             "[server]\nhub_host = \"hub.example.com\"\nlisten = \"127.0.0.1:8080\"\n\

@@ -18,7 +18,7 @@ use crate::unit::{
     checked_program, families, path_text, prop, watched,
 };
 use crate::watch::Kind;
-use openseat_types::helper_protocol::{BuildPhase, ElixirStart};
+use openseat_types::helper_protocol::{BuildPhase, ELIXIR_FETCH_PATH, ElixirStart};
 use std::path::PathBuf;
 
 /// What an Elixir build unit needs besides the common parts: the checked
@@ -147,7 +147,7 @@ pub(crate) fn environment(p: &BuildParams<'_>, unit: &ElixirUnit<'_>) -> Vec<Str
             "HEX_OFFLINE=1".to_owned(),
         ]);
     } else {
-        env.push("PATH=/usr/bin:/bin".to_owned());
+        env.push(format!("PATH={ELIXIR_FETCH_PATH}"));
     }
     env
 }
