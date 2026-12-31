@@ -231,7 +231,8 @@ allowed_hosts = ["pypi.org", "files.pythonhosted.org"]
 # r = "https://cran.example.com"
 # The platform part of a binary repository path.
 r_platform = "noble"
-# The Hex repository of Elixir builds. Its host must be in allowed_hosts.
+# The Hex repository of Elixir builds. Its host must be in allowed_hosts. A
+# build reaches port 443 only, so an address with another port is of no use.
 #   hex = "https://repo.hex.pm"
 
 # Installed interpreters. At least one in total.

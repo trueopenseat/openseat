@@ -71,6 +71,22 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   [docs/troubleshooting.md](./docs/troubleshooting.md#plantool_unavailable)
   says.
 
+### Package repositories on another port than 443
+
+- A build reaches port 443 only, but `repositories.cargo`, `repositories.hex`
+  and the `index` of a `[[repositories.cargo_registries]]` entry may name
+  another port. A project that would fetch from such an address is now refused
+  before its build, with a message that names the key and says what to do:
+  serve the repository on port 443, for example behind a reverse proxy, or
+  vendor the packages of a Rust project. Such a build failed before too, later.
+  The Hub still starts with such an address, and a vendored Rust project
+  still builds.
+- `openseat-hub check` names each such key as a problem, once a Rust or an
+  Elixir toolchain is listed.
+- Fixed: when a build was refused a connection to another port, the message
+  asked the operator to add `<host>:<port>` to `repositories.allowed_hosts`,
+  which takes no port. It now says what helps.
+
 ### Published outputs on an installed Hub
 
 - Fixed: the installed package could not publish an output. Its two services

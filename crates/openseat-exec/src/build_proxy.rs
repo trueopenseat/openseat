@@ -419,22 +419,27 @@ async fn serve(mut stream: Box<dyn Stream>, shared: Arc<Shared>) {
             return;
         }
     };
-    if !shared.allowed_hosts.contains(&host) || !shared.allowed_ports.contains(&port) {
-        shared.note(&format!(
-            "refused a connection to {host}:{port}: not in `repositories.allowed_hosts`"
-        ));
+    let port_allowed = shared.allowed_ports.contains(&port);
+    if !shared.allowed_hosts.contains(&host) || !port_allowed {
+        let (why, answer) = if port_allowed {
+            (
+                "not in `repositories.allowed_hosts`",
+                "this host is not in the server's allowed package hosts\n",
+            )
+        } else {
+            (
+                "a build reaches port 443 only",
+                "a build reaches port 443 only\n",
+            )
+        };
+        shared.note(&format!("refused a connection to {host}:{port}: {why}"));
         let name = if port == 443 {
             host.clone()
         } else {
             format!("{host}:{port}")
         };
         shared.record(&name, true);
-        refuse(
-            &mut stream,
-            "403 Forbidden",
-            "this host is not in the server's allowed package hosts\n",
-        )
-        .await;
+        refuse(&mut stream, "403 Forbidden", answer).await;
         return;
     }
     let connecting = TcpStream::connect((host.as_str(), port));
@@ -629,8 +634,37 @@ mod tests {
         let head = format!("CONNECT localhost:{target} HTTP/1.1\r\n\r\n");
         let (_client, answer) = request(&proxy, &head).await;
         assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+        assert!(
+            log(dir.path()).contains(&format!(
+                "refused a connection to localhost:{target}: a build reaches port 443 only"
+            )),
+            "{}",
+            log(dir.path())
+        );
         assert_eq!(proxy.report().denied, [format!("localhost:{target}")]);
         assert!(proxy.url().starts_with("http://127.0.0.1:"));
+    }
+
+    /// The same on the socket the backends with a sandbox use.
+    #[tokio::test]
+    async fn an_allowed_host_on_another_port_is_refused_on_a_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = shouting_server().await;
+        let socket = dir.path().join("p/b/proxy.sock");
+        let proxy = BuildProxy::start_unix(
+            vec!["localhost".into()],
+            dir.path().join("build.log"),
+            socket.clone(),
+        )
+        .await
+        .unwrap();
+        let mut client = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        let head = format!("CONNECT localhost:{target} HTTP/1.1\r\n\r\n");
+        client.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+        assert_eq!(proxy.report().denied, [format!("localhost:{target}")]);
     }
 
     #[tokio::test]

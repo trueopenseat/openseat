@@ -3471,6 +3471,33 @@ fn is_http_url(url: &str) -> bool {
     })
 }
 
+/// The host and the port of what follows `https://` in a URL, as
+/// [`cargo_registry_host`] and [`https_url_host`] read them; the port is 443
+/// when none is written. The host's name is not looked at.
+fn host_and_port(rest: &str) -> Option<(&str, u32)> {
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    let Some((host, port)) = authority.split_once(':') else {
+        return Some((authority, 443));
+    };
+    if port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((host, port.parse().ok()?))
+}
+
+/// The port of the address of a package repository: an `https://` URL, also
+/// with `sparse+` or `registry+` before it. `None` when it cannot be read.
+pub fn repository_port(url: &str) -> Option<u32> {
+    let url = url
+        .strip_prefix("sparse+")
+        .or_else(|| url.strip_prefix("registry+"))
+        .unwrap_or(url);
+    host_and_port(url.strip_prefix("https://")?).map(|(_, port)| port)
+}
+
 /// The host of a Cargo registry URL: `sparse+https://host[:port]/...` or
 /// `registry+https://host[:port]/...`. The authority is read strictly: it
 /// ends at the first `/`, `?` or `#`, holds no `@` (so no credentials end up
@@ -3490,19 +3517,7 @@ pub fn cargo_registry_host(url: &str) -> Option<&str> {
     if sparse && !rest.ends_with('/') {
         return None;
     }
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.contains('@') {
-        return None;
-    }
-    let (host, port) = match authority.split_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (authority, None),
-    };
-    if let Some(port) = port
-        && (port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return None;
-    }
+    let (host, _) = host_and_port(rest)?;
     is_host_name(host).then_some(host)
 }
 
@@ -3518,19 +3533,7 @@ pub fn https_url_host(url: &str) -> Option<String> {
         return None;
     }
     let rest = url.strip_prefix("https://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.contains('@') {
-        return None;
-    }
-    let (host, port) = match authority.split_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (authority, None),
-    };
-    if let Some(port) = port
-        && (port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return None;
-    }
+    let (host, _) = host_and_port(rest)?;
     let host = host.to_ascii_lowercase();
     is_host_name(&host).then_some(host)
 }
@@ -8394,6 +8397,17 @@ path = "/usr/bin/python3.12"
             Some("crates.example.test")
         );
         assert_eq!(cargo_registry_host("sparse+https://a@b.test/"), None);
+        for (url, port) in [
+            ("sparse+https://crates.example.test:8443/index/", Some(8443)),
+            ("registry+https://crates.example.test/a:1", Some(443)),
+            ("https://hex.example.test:443", Some(443)),
+            ("https://hex.example.test:99999/", Some(99999)),
+            ("https://a@hex.example.test:8443/", None),
+            ("https://[::1]:8443/", None),
+            ("http://hex.example.test:8443/", None),
+        ] {
+            assert_eq!(repository_port(url), port, "{url}");
+        }
     }
 
     #[test]

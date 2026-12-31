@@ -881,10 +881,8 @@ pub fn r_repository_problem(config: &HubConfig) -> Option<String> {
                 .to_owned(),
         );
     };
-    match openseat_exec::env::lock_hosts::host_of(url) {
-        Err(why) => Some(format!(
-            "`repositories.r` is `{url}`, which {why}; set it to an https URL"
-        )),
+    match openseat_exec::env::lock_hosts::r_host(url) {
+        Err(why) => Some(why),
         Ok(host) => {
             let allowed = config.repositories.allowed_hosts.iter();
             (!allowed.map(|h| h.to_ascii_lowercase()).any(|h| h == host)).then(|| {
@@ -893,6 +891,35 @@ pub fn r_repository_problem(config: &HubConfig) -> Option<String> {
                      `repositories.allowed_hosts`; add it there"
                 )
             })
+        }
+    }
+}
+
+/// The repositories of Rust and Elixir packages that no build can fetch
+/// from, since a build reaches port 443 only. Such an address is not refused
+/// when the configuration is read: a vendored Rust project needs none.
+fn check_repository_ports(out: &mut String, config: &HubConfig, problems: &mut u32) {
+    let repositories = &config.repositories;
+    let mut listed = Vec::new();
+    if !config.interpreters.rust.is_empty() {
+        let vendored = "; a project with vendored packages still builds";
+        listed.push((
+            "repositories.cargo".to_owned(),
+            &repositories.cargo,
+            vendored,
+        ));
+        for (n, registry) in repositories.cargo_registries.iter().enumerate() {
+            let key = format!("repositories.cargo_registries[{n}].index");
+            listed.push((key, &registry.index, vendored));
+        }
+    }
+    if !config.interpreters.elixir.is_empty() {
+        listed.push(("repositories.hex".to_owned(), &repositories.hex, ""));
+    }
+    for (key, url, but) in listed {
+        if let Some(why) = openseat_exec::env::lock_hosts::port_problem(&[(&key, url)], &[443]) {
+            *problems += 1;
+            let _ = writeln!(out, "  PROBLEM: {why}{but}");
         }
     }
 }
@@ -3025,6 +3052,7 @@ async fn report_and_identity(
         &mut problems,
     )
     .await;
+    check_repository_ports(&mut out, config, &mut problems);
     let _ = writeln!(out, "tools:");
     match tool_version(&config.tools.uv).await {
         Some(version) => {
@@ -5185,6 +5213,76 @@ mod tests {
         assert!(
             text.contains("repository: https://cran.example/cran/latest (platform `noble`)"),
             "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repository_on_a_port_no_build_reaches_is_a_problem_that_names_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = process_config(dir.path(), "/nonexistent/python3");
+        let port = "a build reaches port 443 only";
+        config.repositories.hex = "https://hex.example:8443".into();
+        config.repositories.cargo = "sparse+https://cargo.example:8443/".into();
+        for (name, port) in [("one", ":443"), ("two", ":8443")] {
+            config.repositories.cargo_registries.push(
+                openseat_types::config::CargoRegistryConfig {
+                    name: name.into(),
+                    index: format!("sparse+https://{name}.example{port}/"),
+                    token_file: None,
+                },
+            );
+        }
+        // Without a toolchain, nothing is said about its packages.
+        let (text, _) = report(&config).await;
+        assert!(!text.contains(port), "{text}");
+
+        config.interpreters.rust.push(Interpreter {
+            version: "1.97.0".into(),
+            path: "/nonexistent/bin/cargo".into(),
+        });
+        config.interpreters.elixir.push(ElixirInterpreter {
+            version: "1.18.4".into(),
+            path: "/nonexistent/elixir".into(),
+            erlang: "/nonexistent/erlang".into(),
+            mix_home: "/nonexistent/mix".into(),
+        });
+        let (text, ok) = report(&config).await;
+        assert!(!ok);
+        let said: Vec<&str> = text.lines().filter(|l| l.contains(port)).collect();
+        assert_eq!(said.len(), 3, "{text}");
+        for (line, start, vendored) in [
+            (
+                said[0],
+                "`repositories.cargo` is `sparse+https://cargo.example:8443/`",
+                true,
+            ),
+            (
+                said[1],
+                "`repositories.cargo_registries[1].index` is `sparse+https://two.example:8443/`",
+                true,
+            ),
+            (
+                said[2],
+                "`repositories.hex` is `https://hex.example:8443`",
+                false,
+            ),
+        ] {
+            assert!(line.starts_with(&format!("  PROBLEM: {start}")), "{line}");
+            assert!(line.contains("reverse proxy"), "{line}");
+            assert_eq!(
+                line.contains("vendored packages still builds"),
+                vendored,
+                "{line}"
+            );
+        }
+
+        // `repositories.r` says the same.
+        config.repositories.r = Some("https://cran.example:8443/cran".into());
+        let problem = r_repository_problem(&config).unwrap();
+        assert!(problem.contains(port), "{problem}");
+        assert!(
+            problem.starts_with("`repositories.r` is `https://cran.example:8443/cran`"),
+            "{problem}"
         );
     }
 
