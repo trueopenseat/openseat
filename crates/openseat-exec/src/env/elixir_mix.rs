@@ -687,7 +687,7 @@ fn unit_failure(code: Option<i32>, tail: &str) -> Error {
     Error::new(
         ErrorCode::RestorePackageBuildFailed,
         format!(
-            "the compile of the Elixir build ended before its commands were done, {how}. The end of the build log:\n{}",
+            "the compile of the Elixir build ended before its commands were done, {how}. If the log shows no error of the project, the operator looks at the log of `openseat-helper`. The end of the build log:\n{}",
             last_lines(tail)
         ),
     )
@@ -1938,6 +1938,7 @@ mod tests {
         let (built, _) = on_units(&plan(), &output, failed(5, None)).await;
         let e = built.unwrap_err();
         assert!(e.message.contains("by a signal"), "{e}");
+        assert!(e.message.contains("the log of `openseat-helper`"), "{e}");
         assert!(e.message.contains("the last words"), "{e}");
         assert!(!e.message.contains("gcc"), "{e}");
     }

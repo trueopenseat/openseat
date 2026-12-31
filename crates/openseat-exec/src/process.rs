@@ -1151,7 +1151,14 @@ impl ProcessBackend {
     }
 }
 
-crate::backend::environments_of_backend!(ProcessBackend);
+crate::backend::environments_of_backend!(ProcessBackend, {
+    fn able_to_build(
+        &self,
+        _: &openseat_types::plan::EnvironmentPlan,
+    ) -> crate::backend::BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+});
 
 /// Makes the runtime directory of an instance, and the directory that
 /// holds it. Creating the directory is also the check that the id is

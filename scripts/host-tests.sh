@@ -618,6 +618,8 @@ TOML
   for name in SSL_CERT_FILE UV_NATIVE_TLS UV_SYSTEM_CERTS; do
     if [ -n "${!name:-}" ]; then pass+=("--setenv=$name=${!name}"); fi
   done
+  # OPENSEAT_TEST_HELPER_MARKER: a variable of the second helper's own, which
+  # no build may see.
   # The certificates that the builds of the second helper trust. The tests of
   # Elixir builds add the authority of their package repository to the file.
   ca_file=$state/ca.pem
@@ -625,13 +627,18 @@ TOML
   for file in "${SSL_CERT_FILE:-}" /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt; do
     if [ -n "$file" ] && [ -r "$file" ]; then ca_from=$file; break; fi
   done
-  [ -n "$ca_from" ] || die "there is no file of trusted certificates; name one with SSL_CERT_FILE"
-  install -o $hubuser -g $hubuser -m 0644 "$ca_from" "$ca_file"
+  ca_env=()
+  if [ -n "$ca_from" ]; then
+    install -o $hubuser -g $hubuser -m 0644 "$ca_from" "$ca_file"
+    ca_env=("--setenv=SSL_CERT_FILE=$ca_file")
+  elif [ -n "${OPENSEAT_TEST_ELIXIR:-}" ]; then
+    die "there is no file of trusted certificates; name one with SSL_CERT_FILE"
+  fi
   systemd-run --quiet --unit=openseat-test-helper --collect "${pass[@]}" \
     -p StandardOutput="append:$state/helper.log" -p StandardError="append:$state/helper.log" \
     "$helper" --config "$state/hub.toml" --hub-user "$hubuser" --socket /run/openseat-ns-t-helper/helper.sock
   systemd-run --quiet --unit=openseat-test-hostile-helper --collect "${pass[@]}" \
-    --setenv=SSL_CERT_FILE="$ca_file" \
+    "${ca_env[@]}" --setenv=OPENSEAT_TEST_HELPER_MARKER=set \
     -p StandardOutput="append:$state/hostile-helper.log" -p StandardError="append:$state/hostile-helper.log" \
     "$helper" --config "$state/hostile-build.toml" --hub-user "$hubuser" --socket /run/openseat-ns-hostile-helper/helper.sock
   for socket in /run/openseat-ns-t-helper/helper.sock /run/openseat-ns-hostile-helper/helper.sock; do

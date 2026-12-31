@@ -57,6 +57,14 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 - An operator's own content type named `elixir` is no longer loaded, because
   the name is now that of a built-in type. Give it another name.
 
+### Refusals at plan
+
+- Fixed: content that a `podman` or `kubernetes` backend does not build, such
+  as Rust, Elixir, or a content type with build steps, was refused only after
+  the deployment's plan had succeeded. It is now refused in the plan, as
+  [docs/troubleshooting.md](./docs/troubleshooting.md#plantool_unavailable)
+  says.
+
 ### Published outputs on an installed Hub
 
 - Fixed: the installed package could not publish an output. Its two services

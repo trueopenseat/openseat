@@ -245,6 +245,10 @@ impl Environments for FakeRemoteBackend {
         self.inner
             .plan_on_image(plan, bundle_dir, space, steps, bundle, image)
     }
+    fn refused_on_image(&self, plan: &EnvironmentPlan, steps: &[PlanStep]) -> Result<()> {
+        self.inner.refused_on_image(plan, steps)
+    }
+
     fn able_to_build(&self, plan: &EnvironmentPlan) -> BoxFuture<'_, Result<()>> {
         self.inner.able_to_build(plan)
     }

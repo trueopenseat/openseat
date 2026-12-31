@@ -32,6 +32,12 @@ defmodule Hostile do
       _ -> say("find the proxy", "done")
     end
 
+    # Set for the helper that starts the build, where there is one.
+    case System.get_env("OPENSEAT_TEST_HELPER_MARKER") do
+      nil -> say("read a variable of the helper", "refused")
+      _ -> say("read a variable of the helper", "done")
+    end
+
     # Set for the test program, which stands for the Hub.
     case System.get_env("OPENSEAT_TEST_ELIXIR") do
       nil -> say("read a variable of the Hub", "refused")

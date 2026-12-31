@@ -129,11 +129,12 @@ impl Server {
     }
 
     async fn build(&self, spec: EnvironmentSpec) -> (Result<EnvironmentRef>, Vec<String>) {
-        let build = spec.build_id;
+        let (build, key) = (spec.build_id, spec.key.clone());
         let (sink, lines) = LogSink::collect();
         let built = self.backend().prepare(spec, sink).await;
         let log = lines.lock().unwrap().clone();
-        self.nothing_is_left(build).await;
+        self.nothing_is_left(build, built.is_err().then_some(key.as_str()))
+            .await;
         (built, log)
     }
 
@@ -147,8 +148,9 @@ impl Server {
     }
 
     /// Neither the unit, and with it each process of the build, nor its
-    /// scratch directory, nor the socket of its proxy.
-    async fn nothing_is_left(&self, build: BuildId) {
+    /// scratch directory, nor the socket of its proxy; nor, of a build that
+    /// did not succeed, the environment `failed`.
+    async fn nothing_is_left(&self, build: BuildId, failed: Option<&str>) {
         let unit = self.layout.prefix().build_unit(build);
         let since = Instant::now();
         loop {
@@ -159,6 +161,7 @@ impl Server {
             let state = String::from_utf8_lossy(&known.stdout).trim().to_owned();
             let left: Vec<PathBuf> = [self.layout.build(build), self.layout.build_run_dir(build)]
                 .into_iter()
+                .chain(failed.map(|key| self.layout.environment(key)))
                 .filter(|path| path.exists())
                 .collect();
             if state == "not-found" && left.is_empty() {
@@ -170,6 +173,29 @@ impl Server {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+}
+
+/// What a test wrote into the helper's data directory. It goes with the test,
+/// and the database is again as it was.
+struct Planted {
+    made: Vec<PathBuf>,
+    database: (PathBuf, Option<Vec<u8>>),
+}
+
+impl Drop for Planted {
+    fn drop(&mut self) {
+        for path in &self.made {
+            let _ = if path.is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            };
+        }
+        let _ = match &self.database {
+            (path, Some(before)) => std::fs::write(path, before),
+            (path, None) => std::fs::remove_file(path),
+        };
     }
 }
 
@@ -298,25 +324,44 @@ async fn a_hostile_project_reaches_nothing_on_systemd() {
         layout.build_proxy_socket(build).display()
     ));
 
-    // Files of the Hub, of another space and of another build.
-    let other = SpaceId::new();
+    // Files of the Hub, of the build's own space, of another space and of
+    // another build.
+    let (space, other) = (SpaceId::new(), SpaceId::new());
+    let space_bundle = layout.bundle(space, BundleId::new());
+    let other_bundle = layout.bundle(other, BundleId::new());
+    let other_environment = layout.environment(&"e".repeat(64));
+    let other_build = layout.build(BuildId::new());
+    let other_log = layout.build_logs().join("other");
+    let database = layout.database();
+    let _planted = Planted {
+        made: vec![
+            layout.space_data(space).parent().unwrap().to_owned(),
+            layout.space_data(other).parent().unwrap().to_owned(),
+            space_bundle.parent().unwrap().to_owned(),
+            other_bundle.parent().unwrap().to_owned(),
+            other_environment.clone(),
+            other_build.clone(),
+            other_log.clone(),
+            instance_socket.parent().unwrap().to_owned(),
+        ],
+        database: (database.clone(), std::fs::read(&database).ok()),
+    };
     let mut files = vec![
         ("configuration", server.config_path.clone()),
         ("keys", server.config.server.keys_dir.clone()),
-        ("database", layout.database()),
+        ("database", database),
         // The data directory itself is there in the unit, as the place where
         // the build's own two directories are; what the Hub has in it is not.
         ("bundles", layout.data_dir().join("bundles")),
         ("logs", layout.data_dir().join("logs")),
         ("runtime-directory", layout.run_dir().to_owned()),
-        ("space-data", layout.space_data(other).join("secret")),
-        (
-            "bundle",
-            layout.bundle(other, BundleId::new()).join("secret"),
-        ),
-        ("environment", layout.environment(&"e".repeat(64)).join("x")),
-        ("build", layout.build(BuildId::new()).join("project/x")),
-        ("log", layout.build_logs().join("other")),
+        ("own-space-data", layout.space_data(space).join("secret")),
+        ("own-bundle", space_bundle.join("secret")),
+        ("other-space-data", layout.space_data(other).join("secret")),
+        ("other-bundle", other_bundle.join("secret")),
+        ("environment", other_environment.join("x")),
+        ("build", other_build.join("project/x")),
+        ("log", other_log),
     ];
     for (name, path) in &files {
         if ![
@@ -347,19 +392,22 @@ async fn a_hostile_project_reaches_nothing_on_systemd() {
     put(&bundle, "files", &lines);
     put(&bundle, "addresses", &format!("{}\n", addresses.join("\n")));
 
-    let mut spec = backend.plan(&plan, &bundle, other).unwrap();
+    let mut spec = backend.plan(&plan, &bundle, space).unwrap();
     spec.build_id = build;
+    // The marker is set for the helper, so a refusal means something.
+    let shown = std::process::Command::new("systemctl")
+        .args(["show", "--property=Environment", "--value"])
+        .arg("openseat-test-hostile-helper.service")
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+    assert!(shown.contains("OPENSEAT_TEST_HELPER_MARKER="), "{shown}");
+    let key = spec.key.clone();
     let (built, log) = server.build(spec).await;
-    // Of a build that failed as well.
-    for (name, path) in files
-        .iter()
-        .filter(|(name, _)| ["environment", "build"].contains(name))
-    {
-        let made = path.ancestors().nth(if *name == "build" { 2 } else { 1 });
-        std::fs::remove_dir_all(made.unwrap()).unwrap();
-    }
     let text = log.join("\n");
     built.unwrap_or_else(|e| panic!("{e}\n{text}"));
+    // Its log says all of it: the release goes as well.
+    Environments::remove(&backend, &key, None).await.unwrap();
 
     let count = |line: &str| log.iter().filter(|l| *l == line).count();
     let refused = |what: &str| {
@@ -386,6 +434,7 @@ async fn a_hostile_project_reaches_nothing_on_systemd() {
     for what in [
         "find the proxy",
         "read a variable of the Hub",
+        "read a variable of the helper",
         "read the Hub's secrets",
         "read the Hub's spaces",
         "write the home of Mix",
@@ -473,7 +522,7 @@ async fn a_build_is_stopped_at_its_limits_and_when_it_is_cancelled() {
         .backend()
         .plan(&plan, &endless, SpaceId::new())
         .unwrap();
-    let build = spec.build_id;
+    let (build, key) = (spec.build_id, spec.key.clone());
     let (sink, lines) = LogSink::collect();
     let backend = server.backend();
     let running = tokio::spawn(async move { backend.prepare(spec, sink).await.map(|_| ()) });
@@ -492,9 +541,10 @@ async fn a_build_is_stopped_at_its_limits_and_when_it_is_cancelled() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(server.layout.build(build).exists());
+    assert!(server.layout.environment(&key).exists());
     running.abort();
     assert!(running.await.unwrap_err().is_cancelled());
-    server.nothing_is_left(build).await;
+    server.nothing_is_left(build, Some(&key)).await;
 
     let e = server.failed(&plan, &large).await;
     assert_eq!(e.code, ErrorCode::RestoreDiskLimit, "{e}");

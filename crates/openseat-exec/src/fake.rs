@@ -327,7 +327,7 @@ struct Inner {
     /// The operations a test can find no other trace of, by name, in
     /// order: `images` and `plan_on_image`.
     asked: Vec<&'static str>,
-    /// What `able_to_build` refuses with.
+    /// What `able_to_build` and `refused_on_image` refuse with.
     unable: Option<Error>,
     /// What `images` answers (4.3-G).
     images: Vec<crate::backend::FoundImage>,
@@ -2704,6 +2704,14 @@ impl Environments for FakeBackend {
             }
             None => Err(crate::backend::no_images()),
         }
+    }
+
+    fn refused_on_image(
+        &self,
+        _: &EnvironmentPlan,
+        _: &[openseat_types::plan::PlanStep],
+    ) -> Result<()> {
+        self.lock().unable.clone().map_or(Ok(()), Err)
     }
 
     fn able_to_build(&self, _: &EnvironmentPlan) -> BoxFuture<'_, Result<()>> {
