@@ -1129,6 +1129,58 @@ fn init_says_when_runtime_exs_is_left_out() {
     assert!(out.contains(SHOP_LINES), "{out}");
 }
 
+#[test]
+fn init_says_when_releases_exs_is_left_out() {
+    const LEFT_OUT: &str = "config/releases.exs is left out by an ignore rule, and the \
+                            application would start without its settings: remove the rule from \
+                            .gitignore or .openseatignore.";
+    let home = Home::new();
+    let config = ("config/config.exs", SHOP_CONFIG);
+    let releases = ("config/releases.exs", SHOP_RUNTIME);
+    let rule = (".gitignore", "/config/*s.exs\n");
+    let dir = mix_project(&home, "shop", &["phoenix"], &[config, releases, rule]);
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    assert!(out.contains(LEFT_OUT), "{out}");
+    assert!(!out.contains("make one"), "{out}");
+    assert!(!out.contains("runtime.exs"), "{out}");
+    // The file is read for it: it has the address already.
+    assert!(out.contains(SHOP_LINES), "{out}");
+
+    // Mix reads `runtime.exs` alone when it is there, so that one is named.
+    fs::write(dir.join("config/runtime.exs"), SHOP_RUNTIME).unwrap();
+    fs::write(dir.join(".gitignore"), "/config/*e*.exs\n").unwrap();
+    let out = init_elixir(&home, &dir, &[]).stdout;
+    assert!(
+        out.contains("config/runtime.exs is left out by an ignore rule"),
+        "{out}"
+    );
+    assert!(!out.contains("releases.exs"), "{out}");
+}
+
+/// The lines of a Plug project go into its code, and it needs its settings all
+/// the same.
+#[test]
+fn init_says_it_to_a_plug_project_too() {
+    let settings = "import Config\n";
+    for name in ["config/runtime.exs", "config/releases.exs"] {
+        let home = Home::new();
+        let dir = mix_project(&home, "shop", &["bandit"], &[(name, settings)]);
+        let out = init_elixir(&home, &dir, &[]).stdout;
+        assert!(!out.contains("ignore rule"), "{name}: {out}");
+        fs::write(dir.join(".gitignore"), format!("/{name}\n")).unwrap();
+        let out = init_elixir(&home, &dir, &[]).stdout;
+        assert!(
+            out.contains(&format!(
+                "{name} is left out by an ignore rule, and the application would start without \
+                 its settings: remove the rule from .gitignore or .openseatignore.\n"
+            )),
+            "{name}: {out}"
+        );
+        assert!(out.contains("children = [{Bandit, "), "{name}: {out}");
+        assert!(!out.contains("add them at its end"), "{name}: {out}");
+    }
+}
+
 /// Files that are not read: nothing of them is taken, and nothing fails.
 #[test]
 fn init_takes_nothing_from_a_settings_file_it_cannot_read() {

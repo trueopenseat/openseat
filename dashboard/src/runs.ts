@@ -224,6 +224,10 @@ async function runTab(mine: number, body: HTMLElement, space: SpaceRow, name: st
   // The message as it was drawn last: drawn again, it stays open.
   let why: { message: string; line: string; whole: Kid } | null = null;
   const draw = (run: RunRow): void => {
+    // The keyboard stays in the message, where it was scrolled to. Read
+    // here: the new rows take the message out of the page.
+    const held = document.activeElement;
+    const top = held?.scrollTop ?? 0;
     const rows: Kid[] = [
       h("dt", null, "State"),
       h("dd", null, stateMark(run.state)),
@@ -297,6 +301,10 @@ async function runTab(mine: number, body: HTMLElement, space: SpaceRow, name: st
           ? h("p", null, "It is a step of a deployment and ends with it. ", link(route("spaces", name, "deployments"), "See the deployments"), ".")
           : null,
     );
+    if (held instanceof HTMLElement && facts.contains(held)) {
+      held.focus({ preventScroll: true });
+      held.scrollTop = top;
+    }
   };
   const read = async (): Promise<void> => {
     try {

@@ -2985,7 +2985,29 @@ fn a_deployments_end_is_shown_once_and_nothing_writes_over_it() {
     );
     assert_eq!(seen["no_result"]["state"], "failed", "{seen:#}");
     assert!(!offers("no_result"), "{seen:#}");
-    assert!(text("no_end").contains("The log has ended."), "{seen:#}");
+    // Nothing follows it now, so no end is promised.
+    for key in ["no_end", "no_end_asked"] {
+        assert!(
+            text(key).contains(
+                "The log has ended. This page follows the deployment no more: load it again to \
+                 see how it went on."
+            ),
+            "{key}: {seen:#}"
+        );
+        assert!(!text(key).contains("then ends"), "{key}: {seen:#}");
+    }
+    assert!(text("no_end_asked").contains("Cancel asked."), "{seen:#}");
+    // Only what is taken away above moves the page.
+    let scroll = &seen["scroll"];
+    let at = |key: &str| scroll[key].as_i64().unwrap();
+    assert_eq!(scroll["active"], "Ended: cancelled. It was cancelled.");
+    assert!(at("before") > 300, "{scroll}");
+    assert!(at("before") - at("after") < 60, "{scroll}");
+    assert_eq!(
+        seen["run_focus"],
+        json!({"held": true, "at": 40}),
+        "{seen:#}"
+    );
     complaints_are(&seen, vec![refused("503 (Service Unavailable)"); 5]);
 }
 
