@@ -5,3 +5,5 @@
 /site/static/accent.css
 /site/static/giallo*.css
 /crates/openseat-hub/tests/browser/node_modules
+# Written by Erlang when a program of a test ends badly. It holds its memory.
+erl_crash.dump
