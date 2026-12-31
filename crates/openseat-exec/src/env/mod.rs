@@ -10,6 +10,7 @@
 
 pub mod cargo_lock;
 pub mod elf;
+pub mod elixir_mix;
 pub mod elixir_toolchain;
 pub mod interpreters;
 pub mod lock_hosts;
@@ -161,6 +162,9 @@ pub struct KeyInput<'a> {
     /// what it was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rust: Option<RustKey<'a>>,
+    /// What only an Elixir environment's key covers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elixir: Option<ElixirKey<'a>>,
 }
 
 /// The parts of a Rust environment's key besides the common ones.
@@ -175,6 +179,29 @@ pub struct RustKey<'a> {
     /// The vendor directory, or empty.
     pub vendor: &'a str,
     pub registries: &'a [String],
+}
+
+/// The parts of an Elixir environment's key besides the common ones. The
+/// version of Elixir itself is [`KeyInput::tool_version`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ElixirKey<'a> {
+    /// The platform's C library: `glibc 2.39`, or `none`.
+    pub libc: &'a str,
+    /// The digest of the sources a build copies.
+    pub source: &'a str,
+    /// The version of Erlang/OTP, and the directory it is in: the release
+    /// contains a copy of it.
+    pub otp: &'a str,
+    pub erlang_path: &'a str,
+    pub hex: &'a str,
+    /// The SHA-256 of Rebar.
+    pub rebar: &'a str,
+    /// The name, the version and the SHA-256 of each asset tool.
+    pub tools: &'a [[&'a str; 3]],
+    /// The release to build, or empty.
+    pub release: &'a str,
+    /// The task that builds the assets, or empty.
+    pub assets: &'a str,
 }
 
 /// The environment key: SHA-256, as lower-case hexadecimal, over the parts
@@ -199,6 +226,9 @@ pub fn environment_key(input: &KeyInput<'_>) -> String {
     part("platform.arch", &input.platform.arch);
     if let Some(rust) = &input.rust {
         part("platform.libc", rust.libc);
+    }
+    if let Some(elixir) = &input.elixir {
+        part("platform.libc", elixir.libc);
     }
     if let Some(image) = input.image {
         part("platform.image", image);
@@ -227,6 +257,21 @@ pub fn environment_key(input: &KeyInput<'_>) -> String {
         for registry in rust.registries {
             part("registry", registry);
         }
+    }
+    if let Some(elixir) = &input.elixir {
+        part("source", elixir.source);
+        part("erlang.version", elixir.otp);
+        part("erlang.path", elixir.erlang_path);
+        part("hex", elixir.hex);
+        part("rebar", elixir.rebar);
+        part("tools", &elixir.tools.len().to_string());
+        for [name, version, sha256] in elixir.tools {
+            part("tool.name", name);
+            part("tool.version", version);
+            part("tool.sha256", sha256);
+        }
+        part("release", elixir.release);
+        part("assets", elixir.assets);
     }
     hex(&hasher.finalize())
 }
@@ -288,7 +333,8 @@ pub struct EnvRecord {
 pub fn kind_uses_libc(kind: EnvKind) -> bool {
     match kind {
         EnvKind::PythonUvLock | EnvKind::PythonPylock | EnvKind::RRenv => false,
-        EnvKind::RustCargo | EnvKind::PrebuiltBinary => true,
+        // A release holds the host's own build of Erlang.
+        EnvKind::RustCargo | EnvKind::PrebuiltBinary | EnvKind::ElixirMix => true,
     }
 }
 
@@ -578,8 +624,8 @@ pub fn disk_is_low(dir: &Path) -> bool {
 /// space, the bundle and every step, and the environment is private to
 /// the space (core specification, section 7). Without steps the spec is
 /// returned as it is, with the key every release has computed.
-/// A Rust environment is the Hub's own build, and an uploaded program is
-/// not built at all: neither takes steps.
+/// A Rust or an Elixir environment is the Hub's own build, and an uploaded
+/// program is not built at all: none of them takes steps.
 pub fn refuse_steps_for_programs(plan: &EnvironmentPlan, steps: &[PlanStep]) -> Result<()> {
     let why = match plan {
         EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. } => return Ok(()),
@@ -588,6 +634,9 @@ pub fn refuse_steps_for_programs(plan: &EnvironmentPlan, steps: &[PlanStep]) -> 
         }
         EnvironmentPlan::PrebuiltBinary { .. } => {
             "prebuilt_binary() takes no build steps; the program is not built here"
+        }
+        EnvironmentPlan::ElixirMix { .. } => {
+            "elixir_mix() takes no build steps; the build is the Hub's"
         }
     };
     if steps.is_empty() {
@@ -606,13 +655,15 @@ pub fn uploaded_program_refused() -> Error {
     )
 }
 
-/// Refuses, on a backend of a `kind` that neither builds Rust nor runs an
-/// uploaded program, a plan whose environment is one program (RS-32).
+/// Refuses, on a backend of a `kind` that neither builds Rust or Elixir nor
+/// runs an uploaded program, a plan whose environment is one program (RS-32,
+/// EL-20).
 pub(crate) fn refuse_programs(plan: &EnvironmentPlan, kind: &str) -> Result<()> {
     match plan {
         EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. } => Ok(()),
         EnvironmentPlan::RustCargo { .. } => Err(rust_cargo::rust_refused(kind)),
         EnvironmentPlan::PrebuiltBinary { .. } => Err(uploaded_program_refused()),
+        EnvironmentPlan::ElixirMix { .. } => Err(elixir_mix::elixir_refused(kind)),
     }
 }
 
@@ -1646,6 +1697,16 @@ impl EnvBuilder {
                 }
                 return self.plan_prebuilt(plan, bundle_dir, space_id);
             }
+            // An Elixir one is as a Rust one is.
+            EnvironmentPlan::ElixirMix { .. } => {
+                if image.is_some() {
+                    return Err(Error::new(
+                        ErrorCode::PlanToolUnavailable,
+                        "an Elixir environment is not built in an image in this release. Deploy it on a `systemd` or `process` backend",
+                    ));
+                }
+                return self.plan_elixir(plan, bundle_dir, space_id);
+            }
         };
         let kind = Path::new(lockfile_name)
             .file_name()
@@ -1747,6 +1808,7 @@ impl EnvBuilder {
             private_space_id,
             image,
             rust: None,
+            elixir: None,
         });
         Ok(EnvironmentSpec {
             steps: Vec::new(),
@@ -1763,6 +1825,7 @@ impl EnvBuilder {
             image: image.map(str::to_owned),
             rust: None,
             prebuilt: None,
+            elixir: None,
         })
     }
 
@@ -1989,6 +2052,7 @@ impl EnvBuilder {
         let turn = match spec.kind {
             EnvKind::PrebuiltBinary => None,
             EnvKind::RustCargo => Some(TurnKind::Rust),
+            EnvKind::ElixirMix => Some(TurnKind::Elixir),
             EnvKind::PythonUvLock | EnvKind::PythonPylock | EnvKind::RRenv => {
                 Some(TurnKind::Common)
             }
@@ -2302,6 +2366,9 @@ impl EnvBuilder {
             )
             .await;
         }
+        if spec.kind == EnvKind::ElixirMix {
+            return Err(elixir_mix::not_built_yet());
+        }
         // It has no lockfile, and no build unit is started for it.
         if spec.kind == EnvKind::PrebuiltBinary {
             return prebuilt::copy_prebuilt(self, spec, env_dir, log_path, sink, lease).await;
@@ -2363,6 +2430,7 @@ impl EnvBuilder {
             EnvKind::RRenv => r_renv::job(&inputs)?,
             EnvKind::RustCargo => return Err(rust_cargo::not_built_yet()),
             EnvKind::PrebuiltBinary => return Err(uploaded_program_refused()),
+            EnvKind::ElixirMix => return Err(elixir_mix::not_built_yet()),
         };
         job.extra = extra_steps(spec, env_dir)?;
         job.bundle = spec.bundle.clone().filter(|_| !job.extra.is_empty());
@@ -3554,6 +3622,7 @@ mod tests {
                 private_space_id: self.space,
                 image: self.image.as_deref(),
                 rust: None,
+                elixir: None,
             })
         }
     }
@@ -3587,6 +3656,7 @@ mod tests {
             taking_up: None,
             rust: None,
             prebuilt: None,
+            elixir: None,
         }
     }
 
@@ -4151,7 +4221,11 @@ mod tests {
             assert!(!kind_uses_libc(kind));
         }
         // The environment of one program is: the program runs with it.
-        for kind in [EnvKind::RustCargo, EnvKind::PrebuiltBinary] {
+        for kind in [
+            EnvKind::RustCargo,
+            EnvKind::PrebuiltBinary,
+            EnvKind::ElixirMix,
+        ] {
             let mut program = with.clone();
             program.kind = kind;
             assert!(kind_uses_libc(kind));
@@ -4166,6 +4240,75 @@ mod tests {
                 ..now(Some(glibc("2.39")))
             }
         ));
+    }
+
+    /// G-6: the keys as the release before `elixir_mix` made them. A change
+    /// to one means that every environment of the kind is built again.
+    #[test]
+    fn the_keys_of_the_other_kinds_are_what_they_were() {
+        let python = Parts::new();
+        assert_eq!(
+            python.key(),
+            "d0bcf799d6098272c891f65b0a0a4519d0e1bab87c6401f03f193aaa27b374a9"
+        );
+        let mut r = Parts::new();
+        r.kind = EnvKind::RRenv;
+        r.version = "4.4.1".into();
+        r.path = "/opt/R/4.4.1/bin/Rscript".into();
+        r.repositories = vec!["https://packagemanager.example/cran".into()];
+        r.tool = "renv 1.1.5".into();
+        assert_eq!(
+            r.key(),
+            "b8f8b0bac685dd26040d009684baa5e3cfdf19f9358444eace4759adfd49f1ff"
+        );
+        let registries = ["crates-io https://index.crates.io".to_owned()];
+        let program = |kind, version, path, tool, rust| {
+            environment_key(&KeyInput {
+                kind,
+                procedure_version: 1,
+                lockfile_sha256: &"aa".repeat(32),
+                interpreter_version: version,
+                interpreter_path: path,
+                platform: &platform(),
+                backend: "systemd",
+                cache: &CacheScope::none(),
+                repositories: &registries,
+                tool_version: tool,
+                private_space_id: Some("0193a5b0-0000-7000-8000-000000000001".parse().unwrap()),
+                image: None,
+                rust: Some(rust),
+                elixir: None,
+            })
+        };
+        let source = "bb".repeat(32);
+        let rust = RustKey {
+            libc: "glibc 2.39",
+            source: &source,
+            selection: "package=\nbin=app\nfeatures=\ndefault_features=true\nprofile=release\n",
+            vendor: "",
+            registries: &registries,
+        };
+        assert_eq!(
+            program(
+                EnvKind::RustCargo,
+                "1.97.0",
+                "/opt/rust/1.97.0/bin/cargo",
+                "rustc 1.97.0",
+                rust
+            ),
+            "0260409ceccfea663118a8398e211bcc96a3166ebafaaa2766d683df5598282e"
+        );
+        let uploaded = RustKey {
+            libc: "glibc 2.39",
+            source: "",
+            selection: "hello",
+            vendor: "",
+            registries: &[],
+        };
+        assert_eq!(
+            program(EnvKind::PrebuiltBinary, "", "", "copy", uploaded),
+            "cfddb027521dbc8b013bf249828e4af7d928f5860f22c373e5bf232ed56c6b91"
+        );
     }
 
     #[test]
@@ -4683,6 +4826,7 @@ mod tests {
             private_space_id: plain.private_space_id,
             image,
             rust: None,
+            elixir: None,
         };
         assert_eq!(plain.key, environment_key(&input(None)));
         assert_eq!(inside.key, environment_key(&input(Some(&id))));

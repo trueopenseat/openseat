@@ -1,7 +1,7 @@
 //! A version whose plan is of an environment kind this release does not
 //! know is listed, never run and reported once (C13, RS-36). The kinds
-//! `rust_cargo` and `prebuilt_binary` are known; a version whose uploaded
-//! program no Hub checked is refused at every start.
+//! `rust_cargo`, `prebuilt_binary` and `elixir_mix` are known; a version whose
+//! uploaded program no Hub checked is refused at every start.
 
 mod common;
 
@@ -19,6 +19,7 @@ const RUST_ENVIRONMENT: &str =
     r#"{"kind":"rust_cargo","lockfile":"Cargo.lock","bin":"hello","profile":"release"}"#;
 const FUTURE_ENVIRONMENT: &str = r#"{"kind":"container_image","image":"example"}"#;
 const WASM_ENVIRONMENT: &str = r#"{"kind":"wasm_module","path":"dist/worker"}"#;
+const ELIXIR_ENVIRONMENT: &str = r#"{"kind":"elixir_mix","lockfile":"mix.lock"}"#;
 const BINARY_ENVIRONMENT: &str = r#"{"kind":"prebuilt_binary","path":"dist/worker"}"#;
 
 /// Writes `environment` into the stored plan of the version, as the next
@@ -50,8 +51,8 @@ async fn a_version_with_a_plan_of_an_unknown_kind_is_listed_never_run_and_report
     let version = hub.active_version(space.id).await;
     let ready = hub.instances(space.id, InstanceState::Ready);
     assert_eq!(ready.len(), 1, "{ready:?}");
-    // `rust_cargo` and `prebuilt_binary` are understood.
-    for known in [RUST_ENVIRONMENT, BINARY_ENVIRONMENT] {
+    // `rust_cargo`, `prebuilt_binary` and `elixir_mix` are understood.
+    for known in [RUST_ENVIRONMENT, BINARY_ENVIRONMENT, ELIXIR_ENVIRONMENT] {
         write_environment(&hub, &version, known).await;
         let all = hub.store.list_versions(space.id).await.unwrap();
         let listed = all.iter().find(|v| v.id == version.id).unwrap();

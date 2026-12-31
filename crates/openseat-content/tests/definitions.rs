@@ -1471,6 +1471,202 @@ fn rust_cargo_makes_a_rust_plan_and_is_an_unstable_part() {
     );
 }
 
+fn mix_bundle() -> MemoryBundle {
+    MemoryBundle::new()
+        .with_file("mix.exs", "defmodule Hello.MixProject do\nend\n")
+        .with_file("mix.lock", "%{\n}\n")
+}
+
+#[test]
+fn elixir_mix_makes_an_elixir_plan_and_is_an_unstable_part() {
+    use openseat_types::plan::EnvironmentPlan;
+    let planned = |call: &str| {
+        let registry = probe_plan(&plan_with("environment", call));
+        let result = plan(&registry, "probe", &mix_bundle(), &[]);
+        (registry, result)
+    };
+    let (registry, result) = planned("elixir_mix()");
+    let bare = EnvironmentPlan::ElixirMix {
+        lockfile: "mix.lock".into(),
+        elixir: None,
+        tool_versions: None,
+        release: None,
+        assets: None,
+    };
+    assert_eq!(result.unwrap().environment, bare);
+    assert_eq!(registry.get("probe").unwrap().unstable, ["elixir_mix(...)"]);
+    // `""` turns the assets off, as None does.
+    let (_, result) = planned("elixir_mix(lockfile = \"mix.lock\", release = None, assets = \"\")");
+    assert_eq!(result.unwrap().environment, bare);
+    // Every part given.
+    let (_, result) = planned(
+        "elixir_mix(elixir = \">=1.17, <2\", tool_versions = \"1.18.2-otp-27\", \
+         release = \"hello\", assets = \"assets.deploy\")",
+    );
+    assert_eq!(
+        result.unwrap().environment,
+        EnvironmentPlan::ElixirMix {
+            lockfile: "mix.lock".into(),
+            elixir: Some(">=1.17, <2".into()),
+            tool_versions: Some("1.18.2-otp-27".into()),
+            release: Some("hello".into()),
+            assets: Some("assets.deploy".into()),
+        }
+    );
+    // What the plan refuses.
+    let long = format!("elixir_mix(elixir = \"{}\")", "1".repeat(65));
+    for bad in [
+        "elixir_mix(lockfile = \"apps/a/mix.lock\")",
+        "elixir_mix(release = \"--eval\")",
+        "elixir_mix(release = \"a b\")",
+        "elixir_mix(release = \"\")",
+        "elixir_mix(release = \"a.b\")",
+        "elixir_mix(assets = \"A\")",
+        "elixir_mix(assets = \"a\\nb\")",
+        "elixir_mix(elixir = \"\")",
+        "elixir_mix(elixir = \"1.18`\")",
+        "elixir_mix(elixir = 1)",
+        "elixir_mix(tool_versions = 1)",
+        "elixir_mix(assets = [\"a\"])",
+        "elixir_mix(\"mix.lock\")",
+        "elixir_mix(otp = \"27\")",
+        long.as_str(),
+    ] {
+        let (_, result) = planned(bad);
+        assert_eq!(
+            result.unwrap_err().code,
+            ErrorCode::PlanScriptError,
+            "{bad}"
+        );
+    }
+    // The value of `.tool-versions` is the publisher's text, and so is the
+    // fault: one word, and not the file.
+    let long = "1".repeat(65);
+    for bad in ["", "1.18.2 1.17.0", "elixir 1.18\\n", "1.18`", &long] {
+        let (_, result) = planned(&format!("elixir_mix(tool_versions = \"{bad}\")"));
+        let error = result.unwrap_err();
+        assert_eq!(error.code, ErrorCode::PlanInvalidProjectFile, "{bad}");
+        assert!(error.message.contains("`.tool-versions`"), "{error}");
+    }
+    // No lockfile in the bundle.
+    let registry = probe_plan(&plan_with("environment", "elixir_mix()"));
+    let bare = MemoryBundle::new().with_file("mix.exs", "");
+    assert_eq!(
+        plan(&registry, "probe", &bare, &[]).unwrap_err().code,
+        ErrorCode::PlanLockfileMissing
+    );
+    // Build steps beside it.
+    let with_steps = "service_plan(\n        environment = elixir_mix(),\n        \
+        launch = launch(command = [\"x\"], listen = unix_socket()),\n        \
+        readiness = http_get(path = \"/\", expect_status = [200], interval = \"1s\"),\n        \
+        routing = routing(websocket = False),\n        \
+        build = [step(command = [\"/usr/bin/true\"])],\n    )";
+    let registry = probe_plan(&format!("    return {with_steps}"));
+    let error = plan(&registry, "probe", &mix_bundle(), &[]).unwrap_err();
+    assert_eq!(error.code, ErrorCode::PlanScriptError);
+    assert!(
+        error.message.contains("takes no build steps"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn ctx_platform_elixir_lists_the_toolchains_and_is_an_unstable_part() {
+    use common::{platform, runtime, space};
+    let launch = "launch(command = [\"x\"], listen = unix_socket(), \
+                  env = {\"toolchains\": str(ctx.platform.elixir)})";
+    let registry = probe_plan(&plan_with("launch", launch));
+    for (versions, said) in [
+        (
+            vec!["1.17.3".to_owned(), "1.18.4".to_owned()],
+            r#"["1.17.3", "1.18.4"]"#,
+        ),
+        (Vec::new(), "[]"),
+    ] {
+        let seen = Platform {
+            elixir_versions: versions,
+            ..platform()
+        };
+        let planned = registry
+            .plan("probe", &small_bundle(), &runtime(&[]), &space(), &seen)
+            .unwrap()
+            .into_service();
+        assert_eq!(planned.launch.env["toolchains"], said);
+    }
+    assert_eq!(
+        registry.get("probe").unwrap().unstable,
+        ["ctx.platform.elixir"]
+    );
+}
+
+/// The function that `docs/content-type-authoring.md` gives for the
+/// `elixir` line of `.tool-versions`, as the document writes it.
+fn documented_tool_versions() -> String {
+    let document = include_str!("../../../docs/content-type-authoring.md");
+    let start = document.find("def _tool_versions(bundle):").unwrap();
+    let length = document[start..].find("```").unwrap();
+    document[start..start + length].to_owned()
+}
+
+#[test]
+fn the_documented_function_reads_the_elixir_line_of_tool_versions() {
+    use openseat_types::plan::EnvironmentPlan;
+    let registry = probe(&format!(
+        "{}\ndef detect(bundle):\n    return None\n\ndef plan(ctx):\n{}\n",
+        documented_tool_versions(),
+        plan_with(
+            "environment",
+            "elixir_mix(tool_versions = _tool_versions(ctx.bundle))"
+        ),
+    ));
+    let huge = "#".repeat((1 << 20) + 1);
+    let large = format!("# {}\nelixir 1.18.2\n", "x".repeat(70_000));
+    for (file, expected) in [
+        (None, Ok(None)),
+        (
+            Some("erlang 27.2\nelixir 1.18.2-otp-27\n"),
+            Ok(Some("1.18.2-otp-27")),
+        ),
+        (
+            Some("elixir\t 1.17.3   1.18.2 system # both"),
+            Ok(Some("1.17.3")),
+        ),
+        (
+            Some("# elixir 1.16.0\r\n  elixir 1.18.2#x\r\n"),
+            Ok(Some("1.18.2")),
+        ),
+        // The first line that names it counts.
+        (Some("elixir 1.18.2\nelixir 1.17.0\n"), Ok(Some("1.18.2"))),
+        (Some("elixir-ls 0.2\nerlang 27.2\n"), Ok(None)),
+        (Some("elixir # none\n"), Ok(None)),
+        (Some(""), Ok(None)),
+        (Some("elixir ref:v1.18.2\n"), Ok(Some("ref:v1.18.2"))),
+        (Some("elixir 1.18`\n"), Err(())),
+        (Some(large.as_str()), Err(())),
+        // Larger than the Hub gives a definition as text.
+        (Some(huge.as_str()), Err(())),
+    ] {
+        let mut bundle = mix_bundle();
+        if let Some(file) = file {
+            bundle = bundle.with_file(".tool-versions", file);
+        }
+        let shown = file.map(|f| f.chars().take(40).collect::<String>());
+        match (plan(&registry, "probe", &bundle, &[]), expected) {
+            (Ok(plan), Ok(expected)) => {
+                let EnvironmentPlan::ElixirMix { tool_versions, .. } = plan.environment else {
+                    panic!("not an Elixir environment")
+                };
+                assert_eq!(tool_versions.as_deref(), expected, "{shown:?}");
+            }
+            (Err(error), Err(())) => {
+                assert_eq!(error.code, ErrorCode::PlanInvalidProjectFile, "{shown:?}");
+            }
+            (got, expected) => panic!("{shown:?}: {got:?}, not {expected:?}"),
+        }
+    }
+}
+
 #[test]
 fn a_glob_over_a_large_listing_ends_at_the_time_limit() {
     // One call, no loop: the evaluator would not look at the clock, so the

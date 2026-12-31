@@ -598,6 +598,8 @@ pub enum EnvKind {
     RustCargo,
     /// `prebuilt_binary`: a program of the bundle, copied and not built.
     PrebuiltBinary,
+    /// `elixir_mix` from `mix.lock`.
+    ElixirMix,
 }
 
 impl EnvKind {
@@ -608,6 +610,7 @@ impl EnvKind {
             EnvKind::RRenv => "r_renv/renv.lock",
             EnvKind::RustCargo => "rust_cargo/Cargo.lock",
             EnvKind::PrebuiltBinary => "prebuilt_binary",
+            EnvKind::ElixirMix => "elixir_mix/mix.lock",
         }
     }
 }
@@ -665,6 +668,10 @@ pub struct EnvironmentSpec {
     /// The uploaded program: the file of `bundle` to copy and what was found
     /// when it was checked. `Some` exactly for `EnvKind::PrebuiltBinary`.
     pub prebuilt: Option<crate::env::prebuilt::PrebuiltSpec>,
+    /// What an Elixir build needs besides the lockfile: the toolchain, the
+    /// asset tools and the digest of the sources. `Some` exactly for
+    /// `EnvKind::ElixirMix`.
+    pub elixir: Option<crate::env::elixir_mix::ElixirSpec>,
 }
 
 /// How a line of a kind's own report counts in `openseat-hub check`.
