@@ -605,7 +605,7 @@ builds nothing with them yet.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `version` | text | none, required | `"1.18"` or `"1.18.4"`. A version may be listed once. |
+| `version` | text | none, required | `"1.18"` or `"1.18.4"`. A version may be listed once; `"1.18"` and `"1.18.0"` count as the same. |
 | `path` | path | none, required | The program `elixir` of an installation, with `mix` beside it. It may be a link to it, such as a distribution's `/usr/bin/elixir`. The shim of a version manager is refused. |
 | `erlang` | path | none, required | The directory with `bin/erl`. |
 | `mix_home` | path | none, required | The `MIX_HOME` with one Hex, and with Rebar, filled by this Elixir itself: where Rebar lies in it differs from one version of Elixir to the next (1.18.3 and 1.18.4, for example). |
@@ -635,8 +635,9 @@ From Debian's or Ubuntu's packages, install `elixir`, `erlang-nox` and
 has `path = "/usr/bin/elixir"` and `erlang = "/usr"`.
 
 `openseat-hub check` runs `elixir --version` and compares the release it
-reports, asks that Elixir which Hex and Rebar it finds in `mix_home`, compiles a
-small project of its own, and looks for the C compiler (`cc`) that packages with C code need.
+reports, asks that Elixir which Hex and Rebar it finds in `mix_home`, compiles
+a small project of its own, and looks for the C compiler (`cc`) that packages
+with C code need.
 
 A project's `.tool-versions` chooses by major and minor version: `1.18.2-otp-27`
 gets the newest listed 1.18. The setting `[runtime] elixir` is matched as a

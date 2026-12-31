@@ -8,12 +8,11 @@
 //! a program of a bundle.
 
 use super::interpreters::{Version, match_interpreter};
-use super::toolchain::{run_with, sha256_of};
+use super::toolchain::{run_hearing, run_with, sha256_of};
 use crate::backend::Interpreter;
 use openseat_types::config::{ElixirInterpreter, ElixirTool, ElixirToolName};
 use openseat_types::error::{Error, ErrorCode, Result};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 /// What a listed toolchain is. Every path is a real one, without links.
@@ -419,14 +418,10 @@ fn mix(
     at: &Path,
     command: &[&str],
 ) -> std::result::Result<String, String> {
-    let errors = dir.join("errors");
-    let file = std::fs::File::create(&errors)
-        .map_err(|e| format!("{}: {}", errors.display(), e.kind()))?;
     let args: Vec<&str> = ["-S", "mix"].iter().chain(command).copied().collect();
-    run_with(&found.elixir, &args, TRY_TIMEOUT, |command| {
+    run_hearing(&found.elixir, &args, TRY_TIMEOUT, |command| {
         command
             .current_dir(at)
-            .stderr(Stdio::from(file))
             .env("PATH", search_path(&[&found.elixir_dir, &found.erlang_dir]))
             .env("LANG", "C.UTF-8")
             .env("MIX_ENV", "prod")
@@ -437,35 +432,32 @@ fn mix(
             .env("TMPDIR", dir)
             .env("ERL_CRASH_DUMP_BYTES", "0");
     })
-    .map_err(|why| {
-        let Some(words) = said(&errors) else {
+    .map_err(|failed| {
+        let (why, words) = (failed.why, one_line(&failed.errors));
+        if words.is_empty() {
             return why;
-        };
+        }
         let hint = if words.contains(".hrl") {
             ". Erlang's header files are missing: install them (on Debian and Ubuntu the \
              packages are elixir, erlang-nox and erlang-dev)"
         } else {
             ""
         };
-        format!("{why}: {words}{hint}")
+        let shown = &words[..words.floor_char_boundary(ERRORS_SHOWN)];
+        format!("{why}: {shown}{hint}")
     })
 }
 
-/// The first words of a file of errors, on one line.
-fn said(errors: &Path) -> Option<String> {
-    use std::io::Read;
-    let mut text = Vec::new();
-    std::fs::File::open(errors)
-        .ok()?
-        .take(600)
-        .read_to_end(&mut text)
-        .ok()?;
-    let line = String::from_utf8_lossy(&text)
+/// How much of what Mix wrote to its standard error is shown, in bytes.
+const ERRORS_SHOWN: usize = 600;
+
+/// What a program wrote, on one line.
+fn one_line(text: &[u8]) -> String {
+    String::from_utf8_lossy(text)
         .split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
-        .join(" ");
-    (!line.is_empty()).then_some(line)
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -775,6 +767,36 @@ pub(crate) mod tests {
         assert!(ask(Tailwind, "other").unwrap_err().contains("version"));
         assert!(ask(Esbuild, "other").unwrap_err().contains("version"));
         assert!(ask(Esbuild, "absent").is_err());
+    }
+
+    #[test]
+    fn errors_without_end_are_stopped_and_long_ones_are_read_whole() {
+        let (_tmp, dir) = place();
+        let listed = fake_toolchain(&dir, "1.18.4", "27");
+        let found = probe(&listed).unwrap();
+        let try_in = |name: &str, body: &str| {
+            script(&listed.path, body);
+            let at = dir.join(name);
+            std::fs::create_dir(&at).unwrap();
+            let said = try_out(&found, &at).unwrap_err();
+            (said, at)
+        };
+        let started = std::time::Instant::now();
+        let (e, at) = try_in("endless", "yes broken >&2");
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(e.contains("says too much: broken broken"), "{e}");
+        assert!(e.len() < 1000, "{}", e.len());
+        // Nothing of it is written to the directory.
+        let files = std::fs::read_dir(&at).unwrap().count();
+        assert_eq!(files, 2, "`empty` and `project` alone");
+        // The cause may stand far behind the first words.
+        let (e, _) = try_in(
+            "late",
+            "i=0; while [ $i -lt 200 ]; do echo a line of warnings; i=$((i+1)); done >&2\n\
+             echo 'cannot find public_key.hrl' >&2; exit 1",
+        );
+        assert!(e.contains("failed") && e.contains("erlang-dev"), "{e}");
+        assert!(!e.contains("public_key.hrl") && e.len() < 1000, "{e}");
     }
 
     /// 1.18.3 and 1.18.4 look for Rebar in two places, and a `mix_home` that
