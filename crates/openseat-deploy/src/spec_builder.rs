@@ -16,8 +16,8 @@ use openseat_types::plan::{
 };
 use openseat_types::settings::{EffectiveSettings, SpaceSettings, resolve};
 use openseat_types::spec::{
-    InstanceMetadata, InstanceSpec, Limits, NamesOnly as Names, RunSpec, SpecHashInput, VolumeMount, VolumeMountsError,
-    check_targets_beside, check_volume_mounts, spec_hash,
+    InstanceMetadata, InstanceSpec, Limits, NamesOnly as Names, RunSpec, SpecHashInput,
+    VolumeMount, VolumeMountsError, check_targets_beside, check_volume_mounts, spec_hash,
 };
 use std::collections::BTreeMap;
 use std::fmt;

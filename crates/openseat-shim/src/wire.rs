@@ -862,7 +862,10 @@ mod tests {
         };
         let text = format!("{frame:?}");
         assert!(text.contains("DB_URL"), "{text}");
-        assert!(!text.contains("opened-") && !text.contains(&bytes), "{text}");
+        assert!(
+            !text.contains("opened-") && !text.contains(&bytes),
+            "{text}"
+        );
     }
 
     fn all() -> Vec<Frame> {

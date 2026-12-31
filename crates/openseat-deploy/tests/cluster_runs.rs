@@ -1159,8 +1159,7 @@ async fn migration_in(hubs: [&Hub; 2], space: &Space, state: RunState) -> Run {
             // The row says `running` before the backend is asked for the unit.
             runs.first().is_some_and(|run| {
                 run.state == state
-                    && (state != RunState::Running
-                        || hubs[0].fake.running_runs().contains(&run.id))
+                    && (state != RunState::Running || hubs[0].fake.running_runs().contains(&run.id))
             })
         })
         .await;

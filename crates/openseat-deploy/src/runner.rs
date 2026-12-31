@@ -5438,7 +5438,8 @@ impl<S: Store + 'static> Deployer<S> {
                     .await;
                 locked(&inner.jobs.versions).remove(&run.id);
                 if stored_early {
-                    self.remove_early(space.id, version.id, Some(deployment)).await;
+                    self.remove_early(space.id, version.id, Some(deployment))
+                        .await;
                 }
                 return Err(error.into());
             }
