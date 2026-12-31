@@ -1095,7 +1095,7 @@ function canceller(mine: number, id: string, ended: (row: DeploymentRow) => void
       mount(
         said,
         CANCELLABLE.includes(row.state)
-          ? "Cancel asked. The step that goes on is stopped, and the deployment then ends as cancelled."
+          ? "Cancel asked. The Hub stops the step that goes on."
           : tooLateWords(row.state),
       );
     } catch (e) {
@@ -1119,7 +1119,7 @@ function canceller(mine: number, id: string, ended: (row: DeploymentRow) => void
     mount(place);
     mount(said, words);
     if (held) {
-      focusNode(said);
+      focusNode(said, true);
     }
   };
   return {
@@ -1138,7 +1138,7 @@ function canceller(mine: number, id: string, ended: (row: DeploymentRow) => void
         const held = place.contains(document.activeElement);
         show();
         if (held) {
-          focusNode(said);
+          focusNode(said, true);
         } else if (step === "offer") {
           mount(said);
         }
@@ -1176,7 +1176,7 @@ async function deploymentTab(mine: number, body: HTMLElement, space: SpaceRow, n
     mount(state, stateMark(row.state));
     showEnd(row.state, row.error);
     if (held) {
-      focusNode(result);
+      focusNode(result, true);
     }
   };
   const cancel = canceller(mine, id, end);
@@ -1211,7 +1211,7 @@ async function deploymentTab(mine: number, body: HTMLElement, space: SpaceRow, n
     if (last !== null && isOver(last)) {
       end(last);
     } else {
-      mount(result, ...otherwise);
+      mount(result, ...otherwise, " This page follows the deployment no more: load it again to see how it went on.");
     }
   };
   try {

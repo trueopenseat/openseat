@@ -47,8 +47,8 @@ pub struct Advice {
 enum Settings {
     /// This file of the bundle.
     Sent(&'static str),
-    /// `config/runtime.exs` is there, and an ignore rule leaves it out.
-    LeftOut,
+    /// This file is there, and an ignore rule leaves it out.
+    LeftOut(&'static str),
     Missing,
 }
 
@@ -56,10 +56,11 @@ impl Settings {
     /// As Mix chooses: `config/releases.exs`, the older name, counts only
     /// while there is no `config/runtime.exs`.
     fn of(dir: &Path, tree: &Tree) -> Settings {
-        if let Some(sent) = [RUNTIME, RELEASES].into_iter().find(|name| tree.has(name)) {
+        let files = [RUNTIME, RELEASES];
+        if let Some(sent) = files.into_iter().find(|name| tree.has(name)) {
             Settings::Sent(sent)
-        } else if dir.join(RUNTIME).is_file() {
-            Settings::LeftOut
+        } else if let Some(name) = files.into_iter().find(|name| dir.join(name).is_file()) {
+            Settings::LeftOut(name)
         } else {
             Settings::Missing
         }
@@ -68,9 +69,20 @@ impl Settings {
     fn text(&self, dir: &Path, tree: &Tree) -> Option<String> {
         match self {
             Settings::Sent(name) => code(tree, name),
-            Settings::LeftOut => text_of(&dir.join(RUNTIME)),
+            Settings::LeftOut(name) => text_of(&dir.join(name)),
             Settings::Missing => None,
         }
+    }
+
+    /// What to say of a file that is left out: a sentence.
+    fn left_out(&self) -> Option<String> {
+        let Settings::LeftOut(name) = self else {
+            return None;
+        };
+        Some(format!(
+            "{name} is left out by an ignore rule, and the application would start without its settings: \
+             remove the rule from .gitignore or {IGNORE_FILE}."
+        ))
     }
 }
 
@@ -91,7 +103,7 @@ pub fn advice(dir: &Path, tree: &Tree) -> Option<Advice> {
     // Without a lockfile that can be read, Phoenix is the usual case.
     let lock = code(tree, MIX_LOCKFILE);
     let mut advice = match lock {
-        Some(lock) if !has_entry(&lock, "phoenix") => for_plug(&lock),
+        Some(lock) if !has_entry(&lock, "phoenix") => for_plug(&lock, &settings),
         _ => for_phoenix(tree, &settings, text.as_deref()),
     };
     if in_a_module {
@@ -116,8 +128,8 @@ pub fn database_advice(dir: &Path, tree: &Tree) -> Option<Advice> {
         return None;
     }
     let file = match settings {
-        Settings::Sent(name) => name,
-        Settings::LeftOut | Settings::Missing => RUNTIME,
+        Settings::Sent(name) | Settings::LeftOut(name) => name,
+        Settings::Missing => RUNTIME,
     };
     Some(Advice {
         before: format!(
@@ -158,14 +170,12 @@ fn for_phoenix(tree: &Tree, settings: &Settings, text: Option<&str>) -> Advice {
             "LiveView needs the line with `url`: without it, it refuses the visitors' WebSocket.\n",
         );
     }
-    let place = match settings {
-        Settings::Sent(name) => format!("Add these lines at the end of {name}:"),
-        Settings::LeftOut => format!(
-            "{RUNTIME} is left out by an ignore rule, and the application would start without its settings: \
-             remove the rule from .gitignore or {IGNORE_FILE}. If the file does not have these lines yet, \
-             add them at its end:"
-        ),
-        Settings::Missing => format!(
+    let place = match (settings.left_out(), settings) {
+        (Some(left_out), _) => {
+            format!("{left_out} If the file does not have these lines yet, add them at its end:")
+        }
+        (None, Settings::Sent(name)) => format!("Add these lines at the end of {name}:"),
+        (None, _) => format!(
             "There is no {RUNTIME}: make one that begins with `import Config`, and add these lines:"
         ),
     };
@@ -177,7 +187,7 @@ fn for_phoenix(tree: &Tree, settings: &Settings, text: Option<&str>) -> Advice {
     }
 }
 
-fn for_plug(lock: &str) -> Advice {
+fn for_plug(lock: &str, settings: &Settings) -> Advice {
     let mut lines = "\
 listen =
   case System.get_env(\"OPENSEAT_SOCKET\") do
@@ -194,13 +204,18 @@ listen =
             "children = [{Bandit, [plug: Hello.Router] ++ listen}]\n"
         },
     );
+    let mut after =
+        "`Hello.Router` and the port 4000 are examples: write the project's own plug and port.\n"
+            .to_owned();
+    if let Some(left_out) = settings.left_out() {
+        after.push_str(&format!("{left_out}\n"));
+    }
     Advice {
         before: "The application has to listen on the socket the Hub names. The project does not use Phoenix, \
                  so change the code that starts its web server, usually `start/2` of its application, like this:"
             .to_owned(),
         lines,
-        after: "`Hello.Router` and the port 4000 are examples: write the project's own plug and port.\n"
-            .to_owned(),
+        after,
     }
 }
 

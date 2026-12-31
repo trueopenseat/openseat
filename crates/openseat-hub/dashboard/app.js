@@ -131,9 +131,9 @@ function focusHeading() {
         focusNode(heading);
     }
 }
-function focusNode(el) {
+function focusNode(el, stay = false) {
     el.setAttribute("tabindex", "-1");
-    el.focus();
+    el.focus({ preventScroll: stay });
 }
 const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 const SVG_SHAPES = ["circle", "path", "rect"];
@@ -1551,7 +1551,7 @@ function canceller(mine, id, ended) {
                 return;
             }
             mount(said, CANCELLABLE.includes(row.state)
-                ? "Cancel asked. The step that goes on is stopped, and the deployment then ends as cancelled."
+                ? "Cancel asked. The Hub stops the step that goes on."
                 : tooLateWords(row.state));
         }
         catch (e) {
@@ -1573,7 +1573,7 @@ function canceller(mine, id, ended) {
         mount(place);
         mount(said, words);
         if (held) {
-            focusNode(said);
+            focusNode(said, true);
         }
     };
     return {
@@ -1594,7 +1594,7 @@ function canceller(mine, id, ended) {
                 const held = place.contains(document.activeElement);
                 show();
                 if (held) {
-                    focusNode(said);
+                    focusNode(said, true);
                 }
                 else if (step === "offer") {
                     mount(said);
@@ -1630,7 +1630,7 @@ async function deploymentTab(mine, body, space, name, id) {
         mount(state, stateMark(row.state));
         showEnd(row.state, row.error);
         if (held) {
-            focusNode(result);
+            focusNode(result, true);
         }
     };
     const cancel = canceller(mine, id, end);
@@ -1663,7 +1663,7 @@ async function deploymentTab(mine, body, space, name, id) {
             end(last);
         }
         else {
-            mount(result, ...otherwise);
+            mount(result, ...otherwise, " This page follows the deployment no more: load it again to see how it went on.");
         }
     };
     try {
@@ -2099,6 +2099,8 @@ async function runTab(mine, body, space, name, id) {
     const showEnd = endView(result);
     let why = null;
     const draw = (run) => {
+        const held = document.activeElement;
+        const top = held?.scrollTop ?? 0;
         const rows = [
             h("dt", null, "State"),
             h("dd", null, stateMark(run.state)),
@@ -2151,6 +2153,10 @@ async function runTab(mine, body, space, name, id) {
             : (run.trigger === "migrate" || run.trigger === "deploy") && (run.state === "queued" || run.state === "running")
                 ? h("p", null, "It is a step of a deployment and ends with it. ", link(route("spaces", name, "deployments"), "See the deployments"), ".")
                 : null);
+        if (held instanceof HTMLElement && facts.contains(held)) {
+            held.focus({ preventScroll: true });
+            held.scrollTop = top;
+        }
     };
     const read = async () => {
         try {
