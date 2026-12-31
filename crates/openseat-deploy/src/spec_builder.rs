@@ -1524,7 +1524,8 @@ mod tests {
         let cargo = "[package]\nname = \"web\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\naxum = \"0.8\"\n";
         let lock = "version = 4\n[[package]]\nname = \"web\"\nversion = \"0.1.0\"\n";
         let (fastapi, shiny, streamlit) = (python("fastapi"), python("shiny"), python("streamlit"));
-        let types: [(&str, &[(&str, &str)], &str); 6] = [
+        type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+        let types: [Case<'_>; 6] = [
             (
                 "fastapi",
                 &[("main.py", "app = None\n"), ("uv.lock", &fastapi)],
