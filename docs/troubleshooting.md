@@ -1578,6 +1578,21 @@ that the server runs and can be reached from the Hub's host, and reads the
 log line for the server's own message. A Hub that cannot reach the server
 at start refuses to start with this code.
 
+A deployment, a change, a start or a run can end with this code and a message
+of its own when a sealed value does not open, for example because the database
+was copied without its keys:
+
+*   For a **secret**, the message names it. The operator puts the key file it
+    names back into `keys_dir`, or the secret is set again.
+*   For **the value the Hub made** for `SECRET_KEY_BASE`, the operator puts the
+    key file back, or the publisher sets a secret of that name, such as the
+    output of `openssl rand -base64 48`, and deploys again if there was no
+    version yet. The secret is used in place of the Hub's value, and visitors
+    sign in again. The Hub makes no new value by itself, since that would end
+    every session without a word. A Hub with an
+    [unprotected backend](#safeguardsbackend_unprotected) refuses secrets;
+    there a plain variable of that name in `[launch] env` does the same.
+
 While the database is away, spaces that are already serving keep serving
 to known viewers for up to `access.max_stale`. A write that was answered
 with this code may or may not have taken effect: the server can commit it
@@ -2933,8 +2948,8 @@ again while `distinct_identity` or `fs_isolation` is undecided, whatever
 `require` says.
 
 **Values the Hub made.** The Hub can hold values that it made for a space
-itself, such as the `SECRET_KEY_BASE` of a Phoenix application (this release
-makes none yet). They are sealed like secrets, but these rules do not count
+itself, such as the [`SECRET_KEY_BASE`](./content-types.md#elixir) of a
+Phoenix application. They are sealed like secrets, but these rules do not count
 them: such a value does not stop the start, does not hold a space back from a
 move, and is not in the counts that `check` and `admin status` show. Nobody
 entrusted the Hub with one, and it opens nothing outside its own
@@ -2979,6 +2994,11 @@ and replace them: new values for the secrets, a new client secret at
 each provider, and each user connecting again. None of these warnings names
 the values the Hub made; treat those of every space as read too. `openseat-hub
 rotate-keys` does not replace them: it seals the same values under a new key.
+To replace the `SECRET_KEY_BASE` of an application, its publisher sets a secret
+of that name, once the space is on a backend that is not unprotected: before
+that the Hub refuses every secret, and content could read the new value too.
+The instances are replaced, the secret is used from then on, and visitors sign
+in again. Do not remove that secret later: the Hub's old value would come back.
 
 To watch for it: the gauge `openseat.backend.unprotected` counts, for
 each backend (attribute `backend`), the protections it lacks; it is 6

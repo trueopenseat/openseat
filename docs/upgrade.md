@@ -1120,8 +1120,8 @@ first.
 Migration 42 adds the table `space_generated_values`: values that the Hub
 makes for a space itself, such as the `SECRET_KEY_BASE` of a Phoenix
 application, sealed with the keys in `keys_dir`. It changes no row of another
-table. No release makes such a value yet, so the table stays empty. `db copy`
-and a backup carry it, `rotate-keys` seals its values again, and a value goes
+table. The first deployment of a space of the type `elixir` makes its value;
+without such a space the table stays empty. `db copy` and a backup carry it, `rotate-keys` seals its values again, and a value goes
 with its space. A build without this migration runs beside this one, but does
 not know the table. It can delete a space that has such a value, and the value
 goes too. Its `rotate-keys` leaves these values under the older key, and its

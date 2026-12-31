@@ -959,12 +959,20 @@ mod tests {
             secrets: env(&[("A", "secret"), ("B", "secret")]),
             plain: env(&[("A", "plain"), ("B", "plain"), ("C", "plain")]),
             plan: env(&[("A", "plan"), ("B", "plan"), ("C", "plan"), ("D", "plan")]),
+            generated: env(&[
+                ("A", "made"),
+                ("B", "made"),
+                ("C", "made"),
+                ("D", "made"),
+                ("E", "made"),
+            ]),
             server_defaults: env(&[
                 ("A", "server"),
                 ("B", "server"),
                 ("C", "server"),
                 ("D", "server"),
                 ("E", "server"),
+                ("F", "server"),
             ]),
         };
         assert_eq!(
@@ -974,7 +982,8 @@ mod tests {
                 ("B", "secret"),
                 ("C", "plain"),
                 ("D", "plan"),
-                ("E", "server"),
+                ("E", "made"),
+                ("F", "server"),
             ])
         );
     }
@@ -1491,6 +1500,25 @@ mod tests {
         let own = env_of(&[("PHX_HOST", "other"), ("RELEASE_DISTRIBUTION", "name")]);
         assert_eq!(own["PHX_HOST"], "other");
         assert_eq!(own["RELEASE_DISTRIBUTION"], "none");
+    }
+
+    /// EL-14: an instance is given the value, and the hash says nothing of
+    /// it, so that it can be made and sealed again without a restart.
+    #[test]
+    fn a_value_the_hub_made_reaches_the_instance_and_not_the_hash() {
+        let space = SpaceId::new();
+        let build_with = |generated: Env| {
+            let mut made = phoenix();
+            made.space_id = space;
+            made.generated = generated;
+            let spec = build(made, &config(), &layout()).unwrap();
+            let one = spec.template.instance_spec(&InstanceId::new()).unwrap();
+            (spec.spec_hash, one.env.get("SECRET_KEY_BASE").cloned())
+        };
+        let (without, none) = build_with(Env::new());
+        let (with, given) = build_with(env(&[("SECRET_KEY_BASE", "made")]));
+        assert_eq!((none, given.as_deref()), (None, Some("made")));
+        assert_eq!(with, without);
     }
 
     /// EL-24: a release may write its settings there, secrets included.

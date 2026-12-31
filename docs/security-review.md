@@ -101,7 +101,7 @@ content set `allow_unprotected`; `check` warns of it.
 
 The safeguards leave out one kind of sealed value on purpose: those the Hub
 makes for a space itself (`space_generated_values`, such as the
-`SECRET_KEY_BASE` of a Phoenix application; this release makes none yet).
+`SECRET_KEY_BASE` of a Phoenix application).
 They neither stop the start (`Stored::of` and `safeguard_facts`) nor hold a
 space back from a move (`unprotected_refusal` in `moving.rs`), and no warning
 counts them. They are not entrusted to the Hub by anyone and open nothing

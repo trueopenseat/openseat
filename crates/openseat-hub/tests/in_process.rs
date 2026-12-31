@@ -3627,3 +3627,86 @@ async fn a_token_without_the_right_neither_goes_back_to_a_program_nor_rebuilds_i
     let taken = rebuild(&["space.deploy_binary:ingest"]).await;
     assert_ne!(taken["state"], "skipped", "{taken}");
 }
+
+/// EL-14: the list of secrets says which variable the Hub's own value gives,
+/// by name; the value itself is in no answer of the API.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_list_of_secrets_says_what_the_hub_provides_and_no_answer_has_its_value() {
+    use openseat_store::model::SecretChange;
+    use openseat_store::repo::{AccessRepo, SpaceRepo};
+    const NAME: &str = "SECRET_KEY_BASE";
+    let fixture = fixture().await;
+    for name in ["hello", "python"] {
+        make_space(&fixture, name).await;
+    }
+    let list = async |space: &str, query: &str| {
+        let path = format!("/api/v1/spaces/{space}/secrets{query}");
+        let answer = get(&fixture, &fixture.admin, &path).await;
+        assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.json());
+        answer.json()
+    };
+    let nothing = serde_json::json!({"items": [], "next": null});
+    // Before the first version nothing asks for one.
+    assert_eq!(list("hello", "").await, nothing);
+    let elixir = plan_with(serde_json::json!({"kind": "elixir_mix", "lockfile": "mix.lock"}));
+    let python = openseat_types::plan::VersionPlan::placeholder();
+    versions(&fixture, "hello", "admin", vec![(elixir.clone(), None)]).await;
+    versions(&fixture, "python", "admin", vec![(python, None)]).await;
+    // The answer of any other space is what it was.
+    assert_eq!(list("python", "").await, nothing);
+    assert_eq!(
+        list("hello", "").await,
+        serde_json::json!({"items": [], "next": null, "provided_by_hub": [NAME]})
+    );
+
+    let store = &fixture.app.store;
+    let space = store.space_by_name("hello").await.unwrap().unwrap();
+    let none = std::collections::BTreeMap::new();
+    let made = fixture
+        .app
+        .deployer
+        .generated_env(&space, elixir.environment().unwrap(), &[&none])
+        .await
+        .unwrap();
+    let value = made[NAME].as_str();
+    for route in ROUTES.iter().filter(|r| r.method == Method::Get) {
+        let path = route.path.replace("{name}", "hello");
+        let answer = get(&fixture, &fixture.admin, &concrete(&path)).await;
+        let said = String::from_utf8_lossy(&answer.body);
+        assert!(!said.contains(value), "{} says the value", route.path);
+    }
+
+    // On every page, also where a secret of another name is; not while a
+    // secret of the name is there, whichever page it is on, nor a variable.
+    let secret = async |name: &str, there: bool| {
+        let name = name.to_owned();
+        let change = if there {
+            SecretChange::Set {
+                name,
+                key_id: "1".into(),
+                ciphertext: vec![1],
+            }
+        } else {
+            SecretChange::Delete { name }
+        };
+        store.change_secret(space.id, &change, 1).await.unwrap();
+    };
+    secret("A", true).await;
+    secret("B", true).await;
+    for page in ["?limit=1", "?limit=1&after=A"] {
+        assert_eq!(list("hello", page).await["provided_by_hub"][0], NAME);
+    }
+    secret(NAME, true).await;
+    for page in ["?limit=1", ""] {
+        assert!(list("hello", page).await.get("provided_by_hub").is_none());
+    }
+    secret(NAME, false).await;
+    let mut row = store.space(space.id).await.unwrap().unwrap();
+    row.settings.launch.env.insert(NAME.into(), "plain".into());
+    store.update_space(&row).await.unwrap();
+    assert!(list("hello", "").await.get("provided_by_hub").is_none());
+    let mut row = store.space(space.id).await.unwrap().unwrap();
+    row.settings.launch.env.clear();
+    store.update_space(&row).await.unwrap();
+    assert_eq!(list("hello", "").await["provided_by_hub"][0], NAME);
+}
