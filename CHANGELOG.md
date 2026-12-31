@@ -462,6 +462,17 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Fixes
 
+- A first deployment that failed no longer says that "the previous version is
+  still active": it says that no version of the space is active yet. The lines
+  that an Elixir project needs for its socket now stand at the end of the
+  message, also when the migration succeeded, so they can be copied.
+- Who cancels the run of a deployment's migration cancels the deployment
+  (`deploy.cancelled`). It ended as `deploy.migration_failed`, a fault of the
+  bundle.
+- The housekeeping keeps `runs_kept` migrations of a service too, so a smaller
+  number counts before the next migration. The record of a migration is kept
+  while only it shows that a stored version has migrated: on several nodes,
+  such a version could be refused for a rollback and removed.
 - A Rust build gets the time that `builds.rust.timeout` says, an hour by
   default. The restore step of a deployment ended after `builds.timeout` and
   five minutes, 35 minutes by default, and with it any longer Rust build. The
@@ -520,6 +531,19 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   attachment's `state`, a Podman run's state) read as one sentence again,
   and a test keeps it so. A build pod on Kubernetes no longer gets the Hub's
   own `SSL_CERT_FILE`, a path on the Hub's machine.
+- With several nodes, a deployment that is cancelled at another node than the
+  one that drives it ends as `cancelled` (`deploy.cancelled`) and is stopped
+  there, with its build or its migration. It ended as `failed` with
+  `deploy.interrupted`, and the other node went on until its next step. When
+  the node that drove it no longer answers, it still ends as interrupted.
+- A node that was declared gone and comes back no longer removes a version
+  that a newer deployment of the space has counted. The newer deployment could
+  fail with "the version's number changed while it was started".
+- A migration that a returning node could neither stop nor record is stopped
+  again until it ends. Its run stayed `running` until the Hub was restarted,
+  and held the space's next migrations.
+- The debug output of the types that hold the environment of an instance or a
+  run shows the names of the variables and no value.
 
 ### Changes
 

@@ -445,6 +445,8 @@ impl RunRepo for SqliteStore {
              WHERE space_id = ?1 AND {RUN_OVER}
                 AND id NOT IN (SELECT id FROM runs WHERE space_id = ?1 ORDER BY id DESC LIMIT ?2)
                 AND id NOT IN (SELECT run_id FROM outputs WHERE space_id = ?1)
+                AND NOT (trigger = 'migrate' AND state = 'succeeded' AND version_id IN
+                    (SELECT id FROM versions WHERE space_id = ?1 AND definition_version = ''))
              ORDER BY id"
         );
         let ids: Vec<String> = sqlx::query_scalar(&sql)

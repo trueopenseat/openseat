@@ -829,6 +829,7 @@ pub fn config() -> DeployConfig {
     DeployConfig {
         node_id: "node-1".into(),
         one_member: true,
+        node_timeout: Duration::from_secs(30),
         bundle_limits: BundleLimits {
             archive_bytes: 4 << 20,
             expanded_bytes: 16 << 20,

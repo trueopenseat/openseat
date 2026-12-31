@@ -70,10 +70,19 @@ pub enum Stream {
 }
 
 /// One entry of the environment the agent hands over.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EnvEntry {
     pub name: String,
     pub value: Vec<u8>,
+}
+
+/// The name alone: the value may be a secret.
+impl std::fmt::Debug for EnvEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvEntry")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A signal a launcher could not send, with the error's name.
@@ -838,6 +847,26 @@ pub fn b64_decode(text: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// The environment that is handed over prints its names and no value, as
+    /// text or as bytes.
+    #[test]
+    fn an_environment_prints_no_value() {
+        let value = b"opened-secret".to_vec();
+        let bytes = format!("{value:?}");
+        let frame = Frame::Env {
+            entries: vec![EnvEntry {
+                name: "DB_URL".to_owned(),
+                value,
+            }],
+        };
+        let text = format!("{frame:?}");
+        assert!(text.contains("DB_URL"), "{text}");
+        assert!(
+            !text.contains("opened-") && !text.contains(&bytes),
+            "{text}"
+        );
+    }
 
     fn all() -> Vec<Frame> {
         vec![

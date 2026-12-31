@@ -592,8 +592,8 @@ impl<S: Store + 'static> Deployer<S> {
         if source.tried_commit.as_deref() != Some(commit) {
             return Ok(());
         }
-        // A migration that only waited for too long ran nothing, and what it
-        // waited for passes.
+        // It only waited for too long, for another change of the space or a
+        // place for its migration, and what it waited for passes.
         let waited = error.code == ErrorCode::DeployInProgress;
         let give_up = (matches!(error.fault, Fault::Bundle | Fault::Caller) && !waited)
             || crate::migration::was_lost(error)

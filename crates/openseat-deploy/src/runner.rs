@@ -2345,13 +2345,19 @@ impl<S: Store + 'static> Deployer<S> {
     async fn carry_now(&self, run: Run, report: &mut ResumeReport) {
         if run.trigger.is_a_step() {
             let id = run.id;
-            if let Err(e) = self.abandon_runs(vec![run], report).await {
+            if let Err(e) = self.abandon_runs(vec![run.clone()], report).await {
                 tracing::warn!(
                     run = %id,
                     "the run of a deployment that ended with its member could not be ended \
-                     now: {}",
+                     now; it is watched, and stopped again: {}",
                     e.message
                 );
+                // Cancelled and watched: the task that carries it stops its
+                // unit at each look, and records its end.
+                self.watch_again(&run).await;
+                if let Err(e) = self.cancel_run(id, None).await {
+                    tracing::warn!(run = %id, "the run was not cancelled: {}", e.message);
+                }
             }
             return;
         }
@@ -5415,7 +5421,7 @@ impl<S: Store + 'static> Deployer<S> {
         if let Err(error) = queued {
             self.run_done(run.id);
             if stored_early {
-                self.remove_early(version.id).await;
+                self.remove_early(space.id, version.id, deployment).await;
             }
             locked(&inner.jobs.versions).remove(&run.id);
             return Err(error);
@@ -5432,7 +5438,8 @@ impl<S: Store + 'static> Deployer<S> {
                     .await;
                 locked(&inner.jobs.versions).remove(&run.id);
                 if stored_early {
-                    self.remove_early(version.id).await;
+                    self.remove_early(space.id, version.id, Some(deployment))
+                        .await;
                 }
                 return Err(error.into());
             }
@@ -5552,7 +5559,7 @@ impl<S: Store + 'static> Deployer<S> {
         if stored_early
             && (cancelled || ended.state != RunState::Succeeded || trigger == RunTrigger::Migrate)
         {
-            self.remove_early(version.id).await;
+            self.remove_early(space.id, version.id, deployment).await;
         }
         if cancelled {
             return Err(crate::deployment::cancelled());
@@ -5589,10 +5596,35 @@ impl<S: Store + 'static> Deployer<S> {
     /// that does not become active. A delete that fails is tried again, and
     /// logged in the end; nobody can roll back to the version of a migration
     /// that did not succeed, and the housekeeping removes it (EL5).
-    pub(crate) async fn remove_early(&self, version: VersionId) {
+    ///
+    /// While another deployment of the space than `of` is not over, the
+    /// version stays: this node was declared gone or its deployment was
+    /// cancelled at another one, and the other deployment, begun since, has
+    /// its number from the versions stored now. Only a deployment that
+    /// succeeds removes the versions beyond those kept
+    /// ([`Deployer::prune_versions`]); after one that fails the housekeeping
+    /// does.
+    pub(crate) async fn remove_early(
+        &self,
+        space: SpaceId,
+        version: VersionId,
+        of: Option<DeploymentId>,
+    ) {
+        let store = &self.inner.store;
         for attempt in 1..=CAS_ATTEMPTS {
-            let error = match self.inner.store.delete_version(version, self.now()).await {
-                Ok(()) => return,
+            let error = match store.list_unfinished_deployments().await {
+                Ok(unfinished) => {
+                    if unfinished
+                        .iter()
+                        .any(|other| other.space_id == space && Some(other.id) != of)
+                    {
+                        return;
+                    }
+                    match store.delete_version(version, self.now()).await {
+                        Ok(()) => return,
+                        Err(e) => e,
+                    }
+                }
                 Err(e) => e,
             };
             if attempt == CAS_ATTEMPTS || error == StoreError::InUse {
@@ -5607,24 +5639,15 @@ impl<S: Store + 'static> Deployer<S> {
     }
 
     /// Removes the version of a migration that ended without success, when
-    /// the node that deployed it is gone. While a deployment of the space is
-    /// not over the version stays: the deployment that made it removes it,
-    /// and one begun later has its number from the versions stored now. The
-    /// end of that one, or the housekeeping, removes the version then
-    /// ([`Deployer::prune_versions`]).
+    /// the node that deployed it is gone. While any deployment of the space
+    /// is not over the version stays ([`Deployer::remove_early`]); the one
+    /// that made it removes it itself.
     async fn without_its_version(&self, ended: &Run) {
         if ended.trigger != RunTrigger::Migrate || ended.state == RunState::Succeeded {
             return;
         }
-        match self.deploys_now(ended.space_id).await {
-            Ok(true) => {}
-            Ok(false) => self.remove_early(ended.version_id).await,
-            Err(e) => tracing::warn!(
-                run = %ended.id,
-                "the version of a migration that did not succeed was not removed: {}",
-                e.message
-            ),
-        }
+        self.remove_early(ended.space_id, ended.version_id, None)
+            .await;
     }
 
     /// Whether a deployment of the space is not over.

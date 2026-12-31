@@ -736,8 +736,9 @@ was deleted while it ran. Nothing was activated: the previous version is
 still active, and a space that had no active version has none yet. Deploy
 again if you still want it.
 
-Once the deployment had reached its migration, the message says how far that
-had come:
+Who cancels the run of a deployment's migration (`openseat runs cancel`)
+cancels the deployment too. Once the deployment had reached its migration, the
+message says how far that had come:
 
 *   **"cancelled before its migration started"**: the database was not
     changed by it.

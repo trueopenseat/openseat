@@ -9,6 +9,7 @@ use crate::units::{ByteSize, Duration};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// Limits of one instance.
@@ -171,9 +172,28 @@ pub fn check_targets_beside(
     Ok(())
 }
 
+/// An environment, printed by the names of its variables: their values may be
+/// secrets, and what is printed can reach a log.
+pub struct NamesOnly<'a>(pub &'a BTreeMap<String, String>);
+
+impl fmt::Debug for NamesOnly<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
+/// Printed in the place of a text that may hold what a person entered.
+struct NotShown;
+
+impl fmt::Debug for NotShown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("(not shown)")
+    }
+}
+
 /// Everything a backend needs to start one instance. Placeholders are
 /// already replaced.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct InstanceSpec {
     pub instance_id: InstanceId,
     pub space_id: SpaceId,
@@ -199,6 +219,46 @@ pub struct InstanceSpec {
     pub volumes: Vec<VolumeMount>,
 }
 
+impl fmt::Debug for InstanceSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Every field is named, so that a new one is thought of here.
+        let Self {
+            instance_id,
+            space_id,
+            version_id,
+            command,
+            env,
+            workdir,
+            bundle_path,
+            env_path,
+            interpreter_path,
+            space_data_path,
+            limits,
+            network,
+            metadata,
+            image,
+            volumes,
+        } = self;
+        f.debug_struct("InstanceSpec")
+            .field("instance_id", instance_id)
+            .field("space_id", space_id)
+            .field("version_id", version_id)
+            .field("command", command)
+            .field("env", &NamesOnly(env))
+            .field("workdir", workdir)
+            .field("bundle_path", bundle_path)
+            .field("env_path", env_path)
+            .field("interpreter_path", interpreter_path)
+            .field("space_data_path", space_data_path)
+            .field("limits", limits)
+            .field("network", network)
+            .field("metadata", metadata)
+            .field("image", image)
+            .field("volumes", volumes)
+            .finish()
+    }
+}
+
 /// The most a run may write to its log by default, in bytes (the runner's
 /// `runs.log_limit`): a run that writes more is stopped and its log cut.
 /// The kinds that keep a run's log themselves cut it a little above it
@@ -208,7 +268,7 @@ pub const RUN_LOG_LIMIT: u64 = 64 * 1024 * 1024;
 /// Everything a backend needs to start one run of a job. Placeholders are
 /// already replaced. A run has an instance id of its own: its unit, its
 /// runtime directory and its log are named by it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunSpec {
     pub run_id: RunId,
     pub instance_id: InstanceId,
@@ -257,6 +317,60 @@ pub struct RunSpec {
     /// The volumes the run sees (GX-64), as for an instance.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<VolumeMount>,
+}
+
+impl fmt::Debug for RunSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Every field is named, so that a new one is thought of here.
+        let Self {
+            run_id,
+            instance_id,
+            space_id,
+            version_id,
+            command,
+            env,
+            workdir,
+            bundle_path,
+            env_path,
+            interpreter_path,
+            space_data_path,
+            work_path,
+            output_path,
+            tool_paths,
+            limits,
+            network,
+            loopback,
+            timeout,
+            state,
+            params_file,
+            image,
+            volumes,
+        } = self;
+        f.debug_struct("RunSpec")
+            .field("run_id", run_id)
+            .field("instance_id", instance_id)
+            .field("space_id", space_id)
+            .field("version_id", version_id)
+            .field("command", command)
+            .field("env", &NamesOnly(env))
+            .field("workdir", workdir)
+            .field("bundle_path", bundle_path)
+            .field("env_path", env_path)
+            .field("interpreter_path", interpreter_path)
+            .field("space_data_path", space_data_path)
+            .field("work_path", work_path)
+            .field("output_path", output_path)
+            .field("tool_paths", tool_paths)
+            .field("limits", limits)
+            .field("network", network)
+            .field("loopback", loopback)
+            .field("timeout", timeout)
+            .field("state", state)
+            .field("params_file", &params_file.as_ref().map(|_| NotShown))
+            .field("image", image)
+            .field("volumes", volumes)
+            .finish()
+    }
 }
 
 /// How a run's process ended.
@@ -768,6 +882,29 @@ mod tests {
             params_file: Some("{\"n\":1}".into()),
             image: None,
             volumes: Vec::new(),
+        }
+    }
+
+    /// What is started can be printed: the names of its variables are shown,
+    /// and no value is, nor what a person entered for a run.
+    #[test]
+    fn a_spec_prints_the_names_of_its_variables_and_no_value() {
+        let env = BTreeMap::from([("DB_URL".to_owned(), "opened-secret".to_owned())]);
+        let instance = InstanceSpec {
+            env: env.clone(),
+            ..recorded_instance()
+        };
+        let run = RunSpec {
+            env,
+            params_file: Some(r#"{"n":"opened-param"}"#.into()),
+            ..recorded_run()
+        };
+        for text in [
+            format!("{instance:?} {instance:#?}"),
+            format!("{run:?} {run:#?}"),
+        ] {
+            assert!(text.contains("DB_URL"), "{text}");
+            assert!(!text.contains("opened-"), "{text}");
         }
     }
 

@@ -252,15 +252,12 @@ impl<S: Store + 'static> Deployer<S> {
         })
     }
 
-    /// Deletes the versions of a space beyond its `versions_kept` newest.
-    /// The active version is never deleted, however old. Returns how many
-    /// were deleted.
-    /// Outputs and run records of a job-kind space beyond what its
-    /// settings keep.
+    /// Outputs and run records of a space beyond what its settings keep. The
+    /// runs of a service are its migrations.
     async fn prune_job_of(&self, space: &Space, now: Millis) -> Result<u64> {
         let (defaults, unread) = self.defaults_of_active(space).await?;
         // The defaults of a plan this release cannot read are not
-        // guessed: a job space keeps everything until it is read again.
+        // guessed: the space keeps everything until it is read again.
         if unread && space.settings.retention == Default::default() {
             return Ok(0);
         }
@@ -278,6 +275,9 @@ impl<S: Store + 'static> Deployer<S> {
         .await
     }
 
+    /// Deletes the versions of a space beyond its `versions_kept` newest.
+    /// The active version is never deleted, however old. Returns how many
+    /// were deleted.
     pub(crate) async fn prune_versions(&self, space: SpaceId) -> Result<u64> {
         let inner = &self.inner;
         let space = self.space(space).await?;
@@ -1065,9 +1065,11 @@ impl<S: Store + 'static> Deployer<S> {
                     }
                     part!(versions, "versions", self.prune_versions(space.id).await);
                     part!(bundles, "bundles", self.prune_bundles(space.id, now).await);
-                    if space.kind == openseat_store::model::SpaceKind::Job {
-                        part!(outputs, "outputs", self.prune_job_of(&space, now).await);
-                    }
+                    part!(
+                        outputs,
+                        "runs and outputs",
+                        self.prune_job_of(&space, now).await
+                    );
                 }
             }
             Err(e) => report.errors.push(format!("spaces: {e}")),

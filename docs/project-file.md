@@ -196,7 +196,7 @@ them.
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `versions_kept` | integer | `5` | How many versions of the space are kept for `openseat rollback`. At least 1. |
-| `runs_kept` | integer | `50` | For a job: how many run records, with their logs, are kept. From 1 to 1000. |
+| `runs_kept` | integer | `50` | How many run records, with their logs, are kept: the runs of a job, or the migrations of a service. From 1 to 1000. |
 | `outputs_kept` | integer | `5` | For a document: how many published outputs are kept. From 1 to 100. The output that is served and the one before it are always kept. |
 
 ## `[job]`
