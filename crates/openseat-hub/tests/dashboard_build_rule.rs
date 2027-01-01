@@ -890,9 +890,9 @@ fn the_first_screen_fits_the_size_the_design_gives_it() {
     // Design §9: at most 200 KB compressed. The files as they are, without
     // compression, are counted against 274 KiB: 220 KiB (S2B-28, the design
     // lead's decision of 2026-12-22: the reworked Integrations screen, and an
-    // output that is not minified), 38 KiB for the Galaxies screens and 8 KiB
-    // for migrations and the cancelling of a deployment (EL5), and 8 KiB more
-    // by FE-46.
+    // output that is not minified), 38 KiB for the Galaxies screens, 8 KiB for
+    // migrations and the cancelling of a deployment (EL5) and 8 KiB for states
+    // that show their value and the Integrations screens (FE-46).
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dashboard");
     let mut total = 0;
     for name in ["app.js", "app.css", "tokens.css", "index.html"] {
@@ -1139,7 +1139,8 @@ const EMPTY_SENTENCES: &[&str] = &[
     "This space has no variants.",
     "The space has no address.",
     "No rule gives a user or a group a role.",
-    "No integration is attached to the space.",
+    "No integration is connected to the space.",
+    "This Hub has no integration.",
     "The space has no Git source.",
     "The space has no notification. When a run or a deployment of it ends, nobody is told.",
     "No variable is set for the launch command.",
