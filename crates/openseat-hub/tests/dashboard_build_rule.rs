@@ -888,16 +888,17 @@ fn what_the_sources_hold_is_not_refused() {
 #[test]
 fn the_first_screen_fits_the_size_the_design_gives_it() {
     // Design §9: at most 200 KB compressed. The files as they are, without
-    // compression, are counted against 266 KiB: 220 KiB (S2B-28, the design
+    // compression, are counted against 274 KiB: 220 KiB (S2B-28, the design
     // lead's decision of 2026-12-22: the reworked Integrations screen, and an
     // output that is not minified), 38 KiB for the Galaxies screens and 8 KiB
-    // for migrations and the cancelling of a deployment (EL5).
+    // for migrations and the cancelling of a deployment (EL5), and 8 KiB more
+    // by FE-46.
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dashboard");
     let mut total = 0;
     for name in ["app.js", "app.css", "tokens.css", "index.html"] {
         total += std::fs::metadata(dir.join(name)).unwrap().len();
     }
-    assert!(total < 266 * 1024, "{total} bytes");
+    assert!(total < 274 * 1024, "{total} bytes");
 }
 
 /// The theme's record, `dashboard/static/theme.toml`.

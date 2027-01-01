@@ -171,6 +171,8 @@ impl DbRead {
     /// What keeps a Hub with galaxies turned off from starting.
     async fn galaxies_left(&self) -> Result<crate::galaxies_off::Left, String> {
         use crate::galaxies_off::{HELD, Left};
+        #[cfg(feature = "postgres")]
+        use openseat_store::releases::GALAXIES_MIGRATION;
         use openseat_store::sqlite::SqliteStore;
         if let DbRead::Sqlite(path) = self {
             let text = |e: openseat_store::repo::StoreError| e.to_string();
@@ -181,7 +183,20 @@ impl DbRead {
                     .map_err(text)?,
             });
         }
-        Left::of(self.store()?).await
+        let store = self.store()?;
+        // Before the first start, and before the upgrade that brought them,
+        // the database has no table of galaxies, and so none of them.
+        #[cfg(feature = "postgres")]
+        if let openseat_store::HubStore::Postgres(postgres) = store {
+            let version = postgres.schema_version_in_database().await;
+            if version.map_err(|e| e.to_string())? < Some(GALAXIES_MIGRATION) {
+                return Ok(Left {
+                    galaxies: Vec::new(),
+                    held: Vec::new(),
+                });
+            }
+        }
+        Left::of(store).await
     }
 
     /// The volumes that are not being removed.

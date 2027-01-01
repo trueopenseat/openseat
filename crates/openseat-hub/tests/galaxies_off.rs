@@ -18,6 +18,8 @@ use std::path::Path;
 use std::time::Duration;
 
 const OFF: &str = "[galaxies]\nenabled = false\n";
+/// When the deleted volume of the test may be removed: 2100-01-01.
+const HOLD_ENDS: i64 = 4_102_444_800_000;
 const SAID: &str =
     "Galaxies are turned off on this Hub. An operator turns them on with `galaxies.enabled`.";
 
@@ -245,6 +247,7 @@ async fn a_hub_with_a_galaxy_does_not_start_without_galaxies() {
     let passes = async |extra: &str| {
         let (text, _) = check::report(&config(dir.path(), extra)).await;
         assert!(!text.contains("galaxies.enabled"), "{text}");
+        assert!(!text.contains("there is a galaxy"), "{text}");
         text
     };
     // Before the first start there is no database, and no galaxy.
@@ -307,7 +310,7 @@ async fn a_hub_with_a_galaxy_does_not_start_without_galaxies() {
         .await
         .unwrap();
     store
-        .delete_volume(volume.id, volume.revision, 4_102_444_800_000, 2)
+        .delete_volume(volume.id, volume.revision, HOLD_ENDS, 2)
         .await
         .unwrap();
     stopped(store).await;
@@ -318,7 +321,10 @@ async fn a_hub_with_a_galaxy_does_not_start_without_galaxies() {
         (VolumeState::Deleting, VolumeStep::Remove),
         (VolumeState::Removing, VolumeStep::Removed),
     ] {
-        store.step_volume(volume.id, from, step, 3).await.unwrap();
+        store
+            .step_volume(volume.id, from, step, HOLD_ENDS)
+            .await
+            .unwrap();
     }
     let galaxy = store.galaxy_by_name("team-01").await.unwrap().unwrap();
     store
