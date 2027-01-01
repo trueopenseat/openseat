@@ -9,12 +9,14 @@ mod galaxy_world;
 use axum::http::StatusCode;
 use galaxy_world::{Answer, Hub, MINUTE, config};
 use openseat_hub::api::route_table::table;
+use openseat_hub::state::App;
 use openseat_hub::{check, startup};
 use openseat_store::conformance;
 use openseat_store::model::{Principal, QuotaMethod, Volume, VolumeState, VolumeStep};
 use openseat_store::repo::{GalaxyRepo, UserRepo, VolumeRepo};
 use serde_json::{Value, json};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 const OFF: &str = "[galaxies]\nenabled = false\n";
@@ -211,17 +213,20 @@ async fn a_hub_has_galaxies_unless_it_is_told_otherwise() {
     assert_eq!(list.names(), ["analytics"]);
 }
 
-/// Starts the Hub of `dir`, does this with its store and stops it.
-async fn started(dir: &Path, extra: &str) -> Result<openseat_store::HubStore, String> {
-    let app = startup::build(config(dir, extra), None)
-        .await
-        .map_err(|why| why.to_string())?;
-    Ok(app.store.clone())
+/// The Hub of `dir`, or why it does not start. The value keeps it a member.
+async fn started(dir: &Path, extra: &str) -> Result<Arc<App>, String> {
+    let app = startup::build(config(dir, extra), None).await;
+    app.map_err(|why| why.to_string())
 }
 
-async fn stopped(store: openseat_store::HubStore) {
-    let closed = tokio::time::timeout(Duration::from_secs(20), store.close());
-    closed.await.expect("the store closes");
+async fn stopped(app: Arc<App>) {
+    app.events.flush().await;
+    let end = async {
+        app.holding.release(false).await;
+        app.store.close().await;
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(20), end).await;
+    ended.expect("the Hub stops");
 }
 
 /// A Hub that has a galaxy, and one that has a deleted volume, neither starts
@@ -252,7 +257,8 @@ async fn a_hub_with_a_galaxy_does_not_start_without_galaxies() {
     };
     // Before the first start there is no database, and no galaxy.
     assert!(passes(OFF).await.contains("galaxies: turned off\n"));
-    let store = started(dir.path(), "").await.unwrap();
+    let app = started(dir.path(), "").await.unwrap();
+    let store = &app.store;
     let owner = conformance::user("gown");
     store.insert_user(&owner).await.unwrap();
     let mut galaxies = Vec::new();
@@ -263,7 +269,7 @@ async fn a_hub_with_a_galaxy_does_not_start_without_galaxies() {
         store.insert_galaxy(&galaxy, &member, 100).await.unwrap();
         galaxies.push(galaxy);
     }
-    stopped(store).await;
+    stopped(app).await;
     assert!(!passes("").await.contains("galaxies: turned off"));
     refused(&[
         "12 galaxies: `team-01`, ",
@@ -273,7 +279,8 @@ async fn a_hub_with_a_galaxy_does_not_start_without_galaxies() {
     .await;
 
     // One galaxy is left, with nothing but a deleted volume.
-    let store = started(dir.path(), "").await.unwrap();
+    let app = started(dir.path(), "").await.unwrap();
+    let store = &app.store;
     for galaxy in &galaxies[1..] {
         store
             .delete_galaxy(galaxy.id, galaxy.revision)
@@ -313,10 +320,11 @@ async fn a_hub_with_a_galaxy_does_not_start_without_galaxies() {
         .delete_volume(volume.id, volume.revision, HOLD_ENDS, 2)
         .await
         .unwrap();
-    stopped(store).await;
+    stopped(app).await;
     refused(&["the galaxy `team-01`", "one is now: `models`", "2100-01-01"]).await;
 
-    let store = started(dir.path(), "").await.unwrap();
+    let app = started(dir.path(), "").await.unwrap();
+    let store = &app.store;
     for (from, step) in [
         (VolumeState::Deleting, VolumeStep::Remove),
         (VolumeState::Removing, VolumeStep::Removed),
@@ -331,7 +339,7 @@ async fn a_hub_with_a_galaxy_does_not_start_without_galaxies() {
         .delete_galaxy(galaxy.id, galaxy.revision)
         .await
         .unwrap();
-    stopped(store).await;
+    stopped(app).await;
     assert!(passes(OFF).await.contains("galaxies: turned off\n"));
     stopped(started(dir.path(), OFF).await.unwrap()).await;
 }
