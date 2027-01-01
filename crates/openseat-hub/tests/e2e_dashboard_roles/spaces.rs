@@ -73,6 +73,13 @@ fn a_log_reader_sees_no_deploy_and_a_secrets_editor_sees_its_button() {
         1,
     );
     two_versions(&hub, sales);
+    hub.runtime
+        .block_on(async {
+            use openseat_store::conformance::integrations::integration;
+            use openseat_store::repo::IntegrationRepo;
+            hub.app.store.insert_integration(&integration("gh")).await
+        })
+        .unwrap();
     let roles: [(&str, &[&str]); 3] = [
         (
             "log-reader",
@@ -240,7 +247,7 @@ fn a_log_reader_sees_no_deploy_and_a_secrets_editor_sees_its_button() {
             );
         }
     }
-    let attach = "Review attaching it";
+    let attach = "Connect";
     assert!(
         holds(&seen["owner"]["integrations"]["buttons"], attach),
         "{seen:#}"
@@ -255,7 +262,10 @@ fn a_log_reader_sees_no_deploy_and_a_secrets_editor_sees_its_button() {
     assert_eq!(bounded["buttons"], json!([]), "{seen:#}");
     assert_eq!(bounded["forms"], json!([]), "{seen:#}");
     assert!(
-        says(bounded, "does not let you attach or detach an integration."),
+        says(
+            bounded,
+            "does not let you connect or disconnect an integration."
+        ),
         "{seen:#}"
     );
 

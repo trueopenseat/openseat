@@ -72,7 +72,7 @@ async function integrationsTab(mine: number, body: HTMLElement, space: SpaceRow,
             true,
           ),
       own || waysOf(space, "service").length > 0
-        ? h("p", { class: "help" }, "You agree to each change on a page of the Hub, with your password and the name of the space typed.")
+        ? rows.length === 0 ? null : h("p", { class: "help" }, "You agree to each change on a page of the Hub, with your password and the name of the space typed.")
         : h("p", null, space.galaxy || space.owner === signedInName ? notLet("connect or disconnect an integration") : "Only the owner of the space connects or disconnects an integration."),
     );
   } catch (e) {

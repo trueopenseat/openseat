@@ -140,7 +140,7 @@ run([], async (browser, out, step) => {
   await idle(owner.page);
   out.unread_rules = await rules(owner.page);
   out.unread_text = await text(owner.page);
-  out.unread_radios = await owner.page.locator('#tab input[type=radio]').count();
+  out.unread_radios = await owner.page.locator('#tab input[type=radio]:not([name="access-open"])').count();
   step('without the list of roles the rules are shown and the form says why it is missing');
   await owner.context.close();
 });

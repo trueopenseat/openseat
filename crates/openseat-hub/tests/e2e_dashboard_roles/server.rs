@@ -77,7 +77,11 @@ fn who_only_reads_the_status_sees_no_button_on_the_backends_and_the_nodes() {
         } else {
             json!([])
         };
-        assert_eq!(states[..states.len().min(3)], *wanted.as_array().unwrap(), "{case}");
+        assert_eq!(
+            states[..states.len().min(3)],
+            *wanted.as_array().unwrap(),
+            "{case}"
+        );
         let (drains, deadline) = if manages_nodes {
             (json!(["Drain", "Drain"]), json!(["drain-deadline"]))
         } else {

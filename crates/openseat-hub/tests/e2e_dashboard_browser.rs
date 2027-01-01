@@ -559,6 +559,8 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
             "/api/v1/auth/dashboard-token",
             "/api/v1/spaces/weekly/schedule/pause",
             "/api/v1/spaces/weekly/schedule/resume",
+            // The one the test refuses: the control goes back.
+            "/api/v1/spaces/weekly/schedule/pause",
             "/api/v1/reviews",
             "/api/v1/auth/dashboard-token",
             "/api/v1/reviews",
@@ -615,6 +617,8 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
     };
     let mut expected = vec![
         refused("400 (Bad Request)"),
+        // The pause that the script itself refuses.
+        refused("409 (Conflict)"),
         // The space seen only through its visibility: its Status tab does not
         // ask for the instances, which the Hub shows to collaborators only, and
         // its Schedule and Parameters tabs are not shown, so they ask nothing.
@@ -2228,10 +2232,7 @@ fn the_dashboard_changes_settings_secrets_access_integrations_and_rolls_back_by_
             && text("attach_review").contains("Type your password again"),
         "{seen}"
     );
-    assert!(
-        text("attach_review").contains("for its viewers"),
-        "{seen}"
-    );
+    assert!(text("attach_review").contains("for its viewers"), "{seen}");
     assert!(
         text("row_before").contains("Not connected")
             && text("row_before").contains("Each viewer's own"),

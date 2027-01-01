@@ -3227,7 +3227,7 @@ async function integrationsTab(mine, body, space, name) {
                 ? emptyState("This Hub has no integration.", ...(may("server.integrations.manage") ? ["Add one in ", link(route("admin", "integrations"), "Administration, Integrations"), "."] : ["An administrator of the Hub adds them."]))
                 : emptyState("No integration is connected to the space.")
             : table(["Integration", "Whose account it uses", "State", "Action"], rows.map((i) => integrationCells(space, name, i, attached.find((a) => a.integration === i.name), own, place)), true), own || waysOf(space, "service").length > 0
-            ? h("p", { class: "help" }, "You agree to each change on a page of the Hub, with your password and the name of the space typed.")
+            ? rows.length === 0 ? null : h("p", { class: "help" }, "You agree to each change on a page of the Hub, with your password and the name of the space typed.")
             : h("p", null, space.galaxy || space.owner === signedInName ? notLet("connect or disconnect an integration") : "Only the owner of the space connects or disconnects an integration."));
     }
     catch (e) {
