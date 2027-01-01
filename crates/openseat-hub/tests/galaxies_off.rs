@@ -255,7 +255,7 @@ async fn a_hub_with_a_galaxy_does_not_start_without_galaxies() {
     let mut galaxies = Vec::new();
     for n in 1..=12 {
         let mut galaxy = conformance::galaxy(&format!("team-{n:02}"));
-        galaxy.bounds.volume_quota = Some(1 << 30);
+        galaxy.bounds.volume_quota = 1 << 30;
         let member = conformance::galaxy_member(&galaxy, Principal::User(owner.id), "owner");
         store.insert_galaxy(&galaxy, &member, 100).await.unwrap();
         galaxies.push(galaxy);

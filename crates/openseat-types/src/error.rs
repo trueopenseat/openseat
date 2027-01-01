@@ -474,7 +474,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 238);
+        assert_eq!(seen.len(), 239);
     }
 
     #[test]
@@ -640,7 +640,7 @@ mod tests {
             (OfferNotFound, "offer.not_found", 404, Fault::Caller),
             (OfferExpired, "offer.expired", 409, Fault::Caller),
         ];
-        assert_eq!(rows.len(), 20);
+        assert_eq!(rows.len(), 21);
         for (code, text, status, fault) in rows {
             assert_eq!(code.as_str(), text);
             assert_eq!(code.http_status(), Some(status), "{code}");

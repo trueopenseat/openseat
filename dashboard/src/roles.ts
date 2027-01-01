@@ -165,8 +165,7 @@ function roleForm(kind: RoleKind, now: RoleData | null, spaceRoles: RoleData[], 
   const fields = [
     now?.seeded ? h("p", null, "A seeded role keeps its name.") : name.box,
     description.box,
-    // Without galaxies nobody is given what is for them; a role that has it
-    // keeps it.
+    // Without galaxies a role only keeps what is for them.
     ...byClass(all.filter((p) => p.kind === kind && (hasGalaxies || !p.name.startsWith("server.galaxies.") || from?.permissions.includes(p.name))), own, box),
   ];
   if (kind === "server") {
