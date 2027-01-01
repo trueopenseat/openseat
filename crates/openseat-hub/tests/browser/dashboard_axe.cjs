@@ -168,9 +168,8 @@ run([], async (browser, out, step) => {
         await page.getByRole('button', { name: 'Edit gh', exact: true }).click();
         await axe('#/admin/integrations (edit)');
         await go(page, '#/spaces/' + input.job + '/integrations');
-        await page.getByRole('button', { name: /^Connect / }).first().click();
-        await page.getByRole('group', { name: 'Whose account does the application use?' }).waitFor();
-        await axe('#/spaces/job/integrations (whose account)');
+        await page.getByText('Connecting it approves the state').waitFor();
+        await axe('#/spaces/job/integrations (to connect)');
         // The person's tokens, and what one of them can do now.
         await seen('#/tokens');
         await page.getByText('What it can do now', { exact: true }).first().click();

@@ -347,9 +347,13 @@ also holds `space.deploy` there; in a galaxy's space, for who may deploy to
 it. An integration with one shared account is connected by a person with
 `server.integrations.manage`, as the route needs; the owner can disconnect it.
 Whose account is used follows from the integration and the space: each
-viewer's own, or the shared one. For a job the owner's is possible too, and
-then **Connect** asks "Whose account does the application use?". With no
-integration on the Hub, the page says who adds one.
+viewer's own, or the shared one. A run of a job has no viewer, so a job uses its
+owner's account, and only the owner connects it: the row says that connecting
+approves the state of the space the owner sees now. A job of a galaxy has no
+such owner and can only use a shared account. A job that is already connected
+for viewers stays in the list, which says that its runs get no token this way,
+and can be disconnected. With no integration on the Hub, the page says who adds
+one.
 
 Each change is a strong review: the Hub's page names
 the integration by name, kind and id, and for the owner's account the

@@ -339,7 +339,10 @@ legend { font-weight: 560; padding: 0; margin-bottom: 4px; }
 .small .choice { gap: 0; padding: 3px 0; white-space: nowrap; }
 .small .nm { font-weight: 400; }
 .small > button { flex: none; }
-.notes { min-width: 10rem; }
+.stack > .small { display: block; }
+.stack .small > fieldset { flex-direction: column; }
+.stack .small > button { margin: 4px 0; }
+.notes { min-width: 14rem; }
 @media (min-width: 1200px) {
   td:not(:has(.help)) > .states.small { min-width: 23rem; }
 }

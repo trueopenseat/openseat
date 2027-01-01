@@ -3196,21 +3196,24 @@ function accountWords(as) {
             return words(as);
     }
 }
-function waysOf(space, kind) {
+function wayOf(space, kind) {
     if (!can(space, "space.deploy")) {
-        return [];
+        return null;
     }
     if (kind === "service") {
-        return may("server.integrations.manage") ? ["service"] : [];
+        return may("server.integrations.manage") ? "service" : null;
     }
     const own = !space.galaxy && space.owner === signedInName;
-    return [...(own && space.kind === "job" ? ["owner"] : []), ...(own || space.galaxy ? ["viewer"] : [])];
+    if (space.kind === "job") {
+        return own ? "owner" : null;
+    }
+    return own || space.galaxy ? "viewer" : null;
 }
 async function integrationsTab(mine, body, space, name) {
     const at = route("spaces", name, "integrations");
     const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
-    const place = { at, panel: h("div", null), message: h("p", { "aria-live": "polite" }) };
-    mount(body, h("h2", null, "Integrations"), h("p", null, "An integration lets the application of this space use an account at another service."), place.panel, holder, place.message);
+    const message = h("p", { "aria-live": "polite" });
+    mount(body, h("h2", null, "Integrations"), h("p", null, "An integration lets the application of this space use an account at another service."), holder, message);
     try {
         const [attached, answer] = await Promise.all([
             call("/api/v1/spaces/" + encodeURIComponent(name) + "/integrations"),
@@ -3221,12 +3224,12 @@ async function integrationsTab(mine, body, space, name) {
         }
         const listed = itemsOf(answer);
         const own = can(space, "space.deploy") && (!!space.galaxy || space.owner === signedInName);
-        const rows = listed.filter((i) => own || waysOf(space, i.kind).length > 0 || attached.some((a) => a.integration === i.name));
+        const rows = listed.filter((i) => own || wayOf(space, i.kind) !== null || attached.some((a) => a.integration === i.name));
         mount(holder, rows.length === 0
             ? listed.length === 0
                 ? emptyState("This Hub has no integration.", ...(may("server.integrations.manage") ? ["Add one in ", link(route("admin", "integrations"), "Administration, Integrations"), "."] : ["An administrator of the Hub adds them."]))
                 : emptyState("No integration is connected to the space.")
-            : table(["Integration", "Whose account it uses", "State", "Action"], rows.map((i) => integrationCells(space, name, i, attached.find((a) => a.integration === i.name), own, place)), true), own || waysOf(space, "service").length > 0
+            : table(["Integration", "Whose account it uses", "State", "Action"], rows.map((i) => integrationCells(space, name, i, attached.find((a) => a.integration === i.name), own, at, message)), true), own || wayOf(space, "service") !== null
             ? rows.length === 0 ? null : h("p", { class: "help" }, "You agree to each change on a page of the Hub, with your password and the name of the space typed.")
             : h("p", null, space.galaxy || space.owner === signedInName ? notLet("connect or disconnect an integration") : "Only the owner of the space connects or disconnects an integration."));
     }
@@ -3236,44 +3239,36 @@ async function integrationsTab(mine, body, space, name) {
         }
     }
 }
-function integrationCells(space, name, i, now, own, place) {
-    const label = visible(cut(i.display_name, 60));
-    const ways = waysOf(space, i.kind);
-    const connect = (as, message) => {
+function integrationCells(space, name, i, now, own, at, message) {
+    const way = wayOf(space, i.kind);
+    const review = () => {
         const state = space.owner_approval?.current_state;
-        if (as === "owner" && typeof state !== "string") {
-            mount(message, "The Hub did not say what state of the space you saw.");
-            return;
+        if (now) {
+            void reviewChange(name, { kind: "integration_detach", integration: i.name }, at, message);
         }
-        void reviewChange(name, { kind: "integration_attach", integration: i.name, as, ...(as === "owner" ? { state } : {}) }, place.at, message);
+        else if (way === "owner" && typeof state !== "string") {
+            mount(message, "The Hub did not say what state of the space you saw.");
+        }
+        else {
+            void reviewChange(name, { kind: "integration_attach", integration: i.name, as: way, ...(way === "owner" ? { state } : {}) }, at, message);
+        }
     };
-    const button = on(h("button", { type: "button", "aria-label": (now ? "Disconnect " : "Connect ") + label }, now ? "Disconnect" : "Connect"), {
-        click: () => {
-            if (now) {
-                void reviewChange(name, { kind: "integration_detach", integration: i.name }, place.at, place.message);
-            }
-            else if (ways.length > 1) {
-                openPanel(place.panel, connectQuestion(label, ways, connect, () => closePanel(place.panel, button)));
-            }
-            else {
-                connect(ways[0] ?? "", place.message);
-            }
-        },
-    });
-    const acts = now ? own || ways.length > 0 : ways.length > 0;
+    const job = space.kind === "job" && i.kind !== "service";
+    const more = !job
+        ? null
+        : now
+            ? now.as === "viewer" ? "A job has no viewer: its runs get no token this way." : null
+            : way === null ? "A job has no viewer, so it can only use a shared account." : "Connecting it approves the state of the space that you see now.";
+    const acts = way !== null || (now && own);
+    const verb = now ? "Disconnect" : "Connect";
     return [
         h("span", null, h("span", { class: "nm" }, bdi(i.display_name)), h("span", { class: "mt" }, serviceName(i), " (", bdi(i.name), ")")),
-        now ? accountWords(now.as) : ways.length > 1 ? "You choose when you connect it" : accountWords(ways[0] ?? (i.kind === "service" ? "service" : "viewer")),
+        h("div", null, !now && job && way === null ? "None" : accountWords(now ? now.as : (way ?? (i.kind === "service" ? "service" : "viewer"))), more === null ? null : h("div", { class: "help" }, more)),
         h("span", null, h("span", { class: "state", "data-state": !!now && "active" }, now ? "Connected" : "Not connected"), now ? h("span", { class: "mt" }, "by ", now.attached_by === "" ? "an account that was removed" : bdi(now.attached_by), ", " + when(now.attached_at).slice(0, 10)) : null),
-        acts ? h("div", { class: "actions" }, button) : now ? "" : h("span", { class: "help" }, "An administrator of the Hub connects it."),
+        acts
+            ? h("div", { class: "actions" }, on(h("button", { type: "button", "aria-label": verb + " " + visible(cut(i.display_name, 60)) }, verb), { click: review }))
+            : now || i.kind !== "service" ? "" : h("span", { class: "help" }, "An administrator of the Hub connects it."),
     ];
-}
-function connectQuestion(label, ways, connect, close) {
-    const said = note("connect-note");
-    let as = ways[0] ?? "";
-    return h("section", { class: "card panel", "aria-label": "Connect " + label }, h("h3", null, "Connect " + label), choices("Whose account does the application use?", "connect-as", ways.map((way) => [way, accountWords(way), way === "owner" ? "You approve the state of the space that you see now." : "A run that a schedule starts has no viewer."]), as, (value) => {
-        as = value;
-    }), h("p", { class: "actions" }, on(h("button", { type: "button", class: "p" }, "Connect"), { click: () => connect(as, said) }), on(h("button", { type: "button" }, "Cancel"), { click: close })), said);
 }
 const NO_ROLE = {
     kind: "server",
@@ -4649,7 +4644,7 @@ const BACKEND_STATES = [
 function backendState(b, row, at, message) {
     const set = (state) => adminReview({ kind: "backend_state", name: b.name, state }, at, message);
     const name = visible(cut(b.name, 60));
-    return h("div", null, BACKEND_STATES.some(([state]) => state === b.state) ? null : words(b.state), stateControl("State of " + name, "backend-state-" + row, BACKEND_STATES.map(([state, title]) => [state, title, "", state === "closed" && b.default ? "not for the default backend" : null]), b.state, set, true), b.state === "stopped" ? on(h("button", { type: "button", "aria-label": "Stop again: " + name }, "Stop again"), { click: () => void set("stopped") }) : null);
+    return h("div", { class: "stack" }, BACKEND_STATES.some(([state]) => state === b.state) ? null : words(b.state), stateControl("State of " + name, "backend-state-" + row, BACKEND_STATES.map(([state, title]) => [state, title, "", state === "closed" && b.default ? "not for the default backend" : null]), b.state, set, true), b.state === "stopped" ? on(h("button", { type: "button", "aria-label": "Stop again: " + name }, "Stop again"), { click: () => void set("stopped") }) : null);
 }
 async function nodesScreen(mine, body) {
     const at = route("admin", "nodes");

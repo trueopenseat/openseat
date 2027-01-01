@@ -38,8 +38,9 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   were. See [docs/dashboard.md](./docs/dashboard.md#a-state-and-save).
 - The Integrations part of a space lists every integration the person may
   connect, and every one that is connected, with its state and one button,
-  Connect or Disconnect. It asks whose account the application uses only where
-  the Hub takes more than one answer. In a galaxy's space it now works for who
+  Connect or Disconnect. For a job it offers the owner's account and no longer
+  the viewers', as a run has no viewer and got no token that way. In a galaxy's
+  space it now works for who
   may deploy to the space, as the Hub and the command line already allowed.
 - Administration, Integrations says for each integration which service it is for
   and whose account it uses. The button Manage is now Edit. The form keeps the

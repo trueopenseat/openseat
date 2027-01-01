@@ -832,7 +832,7 @@ function backendState(b: BackendData, row: string, at: string, message: HTMLElem
   const name = visible(cut(b.name, 60));
   return h(
     "div",
-    null,
+    { class: "stack" },
     BACKEND_STATES.some(([state]) => state === b.state) ? null : words(b.state),
     stateControl(
       "State of " + name,
