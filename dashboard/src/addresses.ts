@@ -54,6 +54,15 @@ async function addressesTab(mine: number, body: HTMLElement, space: SpaceRow, na
               change ? addressActions(name, at, a, message) : "",
             ]),
           ),
+      change && rows.length > 1
+        ? stateControl(
+            "The address that names the space",
+            "address-primary",
+            rows.map((a) => [a.value, visible(cut(a.value, 60)), ""]),
+            rows.find((a) => a.primary)?.value ?? "",
+            (value) => reviewChange(name, { kind: "address_primary", value }, at, message),
+          )
+        : null,
       change ? addressForm(name, at, message) : h("p", null, notLet("change its addresses")),
     );
   } catch (e) {
@@ -66,15 +75,6 @@ async function addressesTab(mine: number, body: HTMLElement, space: SpaceRow, na
 function addressActions(name: string, at: string, address: AddressData, message: HTMLElement): HTMLElement {
   const label = visible(cut(address.value, 60));
   const buttons: Kid[] = [];
-  if (!address.primary) {
-    buttons.push(
-      on(h("button", { type: "button", "aria-label": "Make primary: " + label + " names the space" }, "Make primary"), {
-        click: () => {
-          void reviewChange(name, { kind: "address_primary", value: address.value }, at, message);
-        },
-      }),
-    );
-  }
   if (address.kind === "alias" || address.kind === "domain") {
     buttons.push(
       on(h("button", { type: "button", "aria-label": "Take off the space: " + label }, "Take off"), {

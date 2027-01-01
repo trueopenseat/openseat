@@ -43,6 +43,9 @@ run([], async (browser, out, step) => {
   const text = (page) => page.evaluate(() => document.getElementById('tab').innerText);
   const buttons = (page) => page.evaluate(() =>
     Array.from(document.querySelectorAll('#tab button')).map((b) => b.textContent));
+  // Who can open the space: each state, and whether it can be chosen.
+  const opening = (page) => page.evaluate(() =>
+    Object.fromEntries(Array.from(document.querySelectorAll('input[name="access-open"]')).map((r) => [r.id.replace('access-open-', ''), { disabled: r.disabled, checked: r.checked, label: r.closest('label').innerText }])));
   // The radio buttons whose id begins with `id`, each by the name of its role:
   // whether it can be chosen, the text beside it, and the reason that belongs
   // to it (`aria-describedby`).
@@ -80,7 +83,7 @@ run([], async (browser, out, step) => {
   // ---- a person who manages the access by a custom role --------------------
   const manager = await open('manager');
   out.manager_rules = await rules(manager.page);
-  out.manager_buttons = await buttons(manager.page);
+  out.manager_opening = await opening(manager.page);
   out.manager_text = await text(manager.page);
   await manager.page.getByText('Give a user or a group a role', { exact: true }).click();
   out.manager_picker = await picker(manager.page, 'access-role');
@@ -109,7 +112,7 @@ run([], async (browser, out, step) => {
 
   // ---- the owner -----------------------------------------------------------
   const owner = await open('owner');
-  out.owner_buttons = await buttons(owner.page);
+  out.owner_opening = await opening(owner.page);
   await owner.page.getByText('Give a user or a group a role', { exact: true }).click();
   out.owner_picker = await picker(owner.page, 'access-role');
   const change = owner.page.getByRole('button', { name: 'Change the role of ' + input.user, exact: true });
@@ -137,7 +140,7 @@ run([], async (browser, out, step) => {
   await idle(owner.page);
   out.unread_rules = await rules(owner.page);
   out.unread_text = await text(owner.page);
-  out.unread_radios = await owner.page.locator('#tab input[type=radio]').count();
+  out.unread_radios = await owner.page.locator('#tab input[type=radio]:not([name="access-open"])').count();
   step('without the list of roles the rules are shown and the form says why it is missing');
   await owner.context.close();
 });

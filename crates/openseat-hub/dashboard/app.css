@@ -327,3 +327,24 @@ legend { font-weight: 560; padding: 0; margin-bottom: 4px; }
 .pick { display: inline-flex; align-items: center; min-height: 24px; }
 .panel details { margin: 10px 0; }
 .panel .actions { margin: 14px 0 6px; }
+
+/* a state that lasts: its choices, the current one marked, and Save */
+.states > button { margin: 4px 0 8px; }
+.now { display: inline-block; margin-left: 2px; padding: 0 7px; border: 1px solid var(--os-app-edge); border-radius: 99px; color: var(--os-app-mute); font-size: 12px; line-height: 18px; }
+.states + .help { margin-bottom: 12px; }
+.states.small { display: flex; align-items: center; gap: 10px; max-width: 24.5rem; }
+.small > button { margin: 0; }
+.small > fieldset { display: flex; flex-wrap: wrap; gap: 0 12px; margin: 0; }
+.small legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.small .choice { gap: 0; padding: 3px 0; white-space: nowrap; }
+.small .nm { font-weight: 400; }
+.small > button { flex: none; }
+.stack > .small { display: block; }
+.stack .small > fieldset { flex-direction: column; }
+.stack .small > button { margin: 4px 0; }
+.notes { min-width: 14rem; }
+@media (min-width: 1200px) {
+  td:not(:has(.help)) > .states.small { min-width: 23rem; }
+}
+.panel dl { padding: 4px 0 12px; }
+.panel dd { text-align: left; }

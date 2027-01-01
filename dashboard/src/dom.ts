@@ -164,6 +164,64 @@ function bdi(text: string): HTMLElement {
   return h("bdi", null, visible(cut(text, 200)));
 }
 
+// One choice: its value, its title, a line of help, and why this person cannot
+// choose it, if that is so.
+type Choice = [value: string, title: string, help: string, why?: string | null];
+
+// A group of radio buttons that choose one of `choice`. `now` is chosen from the
+// start; with `marked` it is also named as the current one, whatever is chosen.
+function choices(legend: string, group: string, choice: Choice[], now: string, chosen: (value: string) => void, marked = false): HTMLElement {
+  const rows = choice.map(([value, title, help, why]) => {
+    const id = group + "-" + value;
+    const line = why || help;
+    const radio = h("input", { type: "radio", name: group, id, checked: value === now, disabled: !!why });
+    on(radio, { input: () => chosen(value) });
+    return h(
+      "label",
+      { class: "choice" },
+      radio,
+      h("span", null, h("span", { class: "nm" }, title, ...(marked && value === now ? [" ", h("span", { class: "now" }, "current")] : [])), line === "" ? null : h("span", { class: "help" }, line)),
+    );
+  });
+  return h("fieldset", null, h("legend", null, legend), ...rows);
+}
+
+// The one control of a state that lasts (FE-43): every state, with the one the
+// Hub has chosen and marked, and a button that works only when another is
+// chosen. `save` prepares the review or makes the change; when it ends, the
+// control shows the Hub's state again. `small` is the form for a table, where the
+// legend, which names the thing, is for screen readers.
+function stateControl(legend: string, group: string, states: Choice[], now: string, save: (value: string) => Promise<void>, small = false): HTMLElement {
+  let wanted = now;
+  const set = choices(legend, group, states, now, (value) => choose(value), true) as HTMLElement & { disabled: boolean };
+  const button = on(h("button", { type: "button", disabled: true, "aria-label": "Save: " + legend }, "Save"), {
+    click: () => {
+      set.disabled = button.disabled = true;
+      void save(wanted).then(() => {
+        set.disabled = false;
+        choose(now);
+        for (const radio of set.querySelectorAll("input")) {
+          radio.checked = radio.id === group + "-" + now;
+        }
+        // The button that had the keyboard cannot be used now. The screen may
+        // have been drawn again, with the new state.
+        if (document.activeElement === document.body || document.activeElement === button) {
+          for (const radio of document.querySelectorAll("input")) {
+            if (radio.name === group && radio.checked) {
+              radio.focus();
+            }
+          }
+        }
+      });
+    },
+  }) as HTMLButtonElement;
+  const choose = (value: string): void => {
+    wanted = value;
+    button.disabled = value === now;
+  };
+  return h("div", { class: small ? "states small" : "states" }, set, button);
+}
+
 // Adds one node to the end of another.
 function add(parent: Node, kid: Kid): void {
   append(parent, [kid]);

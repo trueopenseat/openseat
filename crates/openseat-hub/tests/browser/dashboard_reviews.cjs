@@ -19,7 +19,7 @@
 //   integration     the name of an integration
 'use strict';
 
-const { run, watchConsole, enter, openTab } = require('./common.cjs');
+const { setState, stateShown, refuse, run, watchConsole, enter, openTab } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -166,10 +166,14 @@ run([], async (browser, out, step) => {
   await agree('settings_unset_review', false, ANY);
   await until('settings', async () => (await shown('capacity.max_instances')) === 'Default');
   step('a setting returns to its default by a review');
-  await page.getByLabel('New value of resources.network', { exact: true }).fill('deny');
-  await page.getByRole('button', { name: 'Review the change to resources.network', exact: true }).click();
+  await setState(page, 'Value of resources.network', 'Default', 'deny');
   await agree('settings_strong_review', true, ANY);
   await until('settings', async () => (await shown('resources.network')) === 'deny');
+  await stateShown(page, 'Value of resources.network', 'deny');
+  // A switch that is not set shows that it has its default, beside both states.
+  await stateShown(page, 'Value of session.pass_authorization', 'Default');
+  out.flag_states = await page.getByRole('group', { name: 'Value of session.pass_authorization', exact: true }).getByRole('radio').count();
+  out.flag_return = await page.getByRole('button', { name: 'Return to default: session.pass_authorization', exact: true }).count();
   step('a setting that needs the password is agreed to with it');
 
   // ---- secrets -------------------------------------------------------------
@@ -201,9 +205,22 @@ run([], async (browser, out, step) => {
   // ---- access --------------------------------------------------------------
   await until('access', async () => true);
   out.access_before = await text();
-  await page.getByRole('button', { name: 'Make it all users: review making the space All users', exact: true }).click();
+  const who = 'Who can open this space';
+  // A review that is left: the page shows what the Hub has, not what was asked.
+  await setState(page, who, 'Private', 'Public');
+  await page.waitForURL(/\/auth\/review\//);
+  await page.goBack();
+  await idle(page);
+  await stateShown(page, who, 'Private');
+  // One the Hub refuses to prepare: the same, where the person is.
+  await refuse(page, '**/api/v1/reviews');
+  await setState(page, who, 'Private', 'Public');
+  await page.getByText(/Somebody changed this space since/).waitFor();
+  await stateShown(page, who, 'Private');
+  await page.unroute('**/api/v1/reviews');
+  await setState(page, who, 'Private', 'All users');
   await agree('access_visibility_review', true, MADE);
-  await page.getByText('All users. Everyone').waitFor();
+  await stateShown(page, who, 'All users');
   out.access_visibility_after = await text();
   step('who may open the space is changed by a strong review');
   await page.getByText('Give a user or a group a role', { exact: true }).click();
@@ -236,24 +253,18 @@ run([], async (browser, out, step) => {
   // ---- integrations --------------------------------------------------------
   await tab('Integrations');
   out.integrations_before = await text();
-  await page.getByText('Attach an integration', { exact: true }).click();
-  // The integrations the Hub lists are offered to choose from; the viewers'
-  // way is the one for an integration of kind `user`, and the service's own
-  // is not offered for it.
-  await page.locator('#attach-integration-' + input.integration).check();
-  out.attach_as_service_disabled = await page.locator('#attach-as-service').isDisabled();
-  // The owner's token is for a job; this space is a service, so it is not offered.
-  out.attach_as_owner_disabled = await page.locator('#attach-as-owner').isDisabled();
-  out.attach_as_owner_help = await page.locator('label:has(#attach-as-owner)').innerText();
-  out.attach_as_viewer_checked = await page.locator('#attach-as-viewer').isChecked();
-  await page.getByRole('button', { name: 'Review attaching it', exact: true }).click();
+  // The one way that can work for a service and an integration of kind `user`
+  // is the viewers': the row says it, and nothing is asked.
+  const row = page.getByRole('row').filter({ has: page.getByText(input.integration, { exact: true }) });
+  out.row_before = await row.innerText();
+  await row.getByRole('button', { name: /^Connect / }).click();
   await agree('attach_review', true, MADE);
-  await page.getByRole('cell', { name: input.integration, exact: true }).waitFor();
+  await row.getByText('Connected', { exact: true }).waitFor();
   out.integrations_after = await text();
   step('an integration is attached by a strong review');
-  await page.getByRole('button', { name: 'Review detaching ' + input.integration, exact: true }).click();
+  await row.getByRole('button', { name: /^Disconnect / }).click();
   await agree('detach_review', true, MADE);
-  await page.getByText('No integration is attached to the space.').waitFor();
+  await row.getByText('Not connected', { exact: true }).waitFor();
   step('an integration is detached by a strong review');
 
   await page.setViewportSize({ width: 320, height: 700 });

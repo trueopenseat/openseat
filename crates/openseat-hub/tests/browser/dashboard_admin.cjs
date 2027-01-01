@@ -15,7 +15,7 @@
 //   password   the administrator's password
 'use strict';
 
-const { run, watchConsole, enter } = require('./common.cjs');
+const { setState, stateShown, run, watchConsole, enter } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -101,14 +101,14 @@ run([], async (browser, out, step) => {
   await back();
   await page.getByRole('row', { name: /dora.*publisher/ }).waitFor();
   step('a role is changed');
-  await page.getByRole('button', { name: 'Disable dora' }).click();
+  await setState(page, 'State of dora', 'Enabled', 'Disabled');
   await agree('disable_review', 'dora');
   await back();
-  await page.getByRole('row', { name: /dora.*Disabled/ }).waitFor();
-  await page.getByRole('button', { name: 'Enable dora' }).click();
+  await stateShown(page, 'State of dora', 'Disabled');
+  await setState(page, 'State of dora', 'Disabled', 'Enabled');
   await agree('enable_review', 'dora');
   await back();
-  await page.getByRole('row', { name: /dora.*Enabled/ }).waitFor();
+  await stateShown(page, 'State of dora', 'Enabled');
   step('a user is disabled and enabled');
   out.own_row = await page.getByRole('row', { name: /^admin/ }).innerText();
   // DB-37: no button in the person's own row, other rows keep theirs.
