@@ -53,6 +53,23 @@ pub enum Need {
     DashboardOnly,
 }
 
+impl Need {
+    fn of_galaxies(self) -> bool {
+        match self {
+            Need::Galaxy(_) | Need::GalaxySpace(..) | Need::Offered => true,
+            Need::Server(perm) => {
+                matches!(perm, Perm::ServerGalaxiesCreate | Perm::ServerGalaxiesManage)
+            }
+            Need::Open
+            | Need::Account(_)
+            | Need::Space(_)
+            | Need::OwnerPerson { .. }
+            | Need::OwnerOrServer { .. }
+            | Need::DashboardOnly => false,
+        }
+    }
+}
+
 /// What a token of the `dashboard` form may do at a route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dash {
@@ -132,6 +149,17 @@ impl Row {
     /// The need of a case of this row.
     pub fn case(&self, name: &str) -> Option<Need> {
         self.cases.iter().find(|c| c.name == name).map(|c| c.need)
+    }
+
+    /// Whether the route is one of galaxies, their volumes or the offers of
+    /// their spaces, which a Hub with `galaxies.enabled = false` refuses
+    /// (GX-78): every route of `openseat_types::api::galaxies`, and any other
+    /// that needs something of a galaxy.
+    pub fn of_galaxies(&self) -> bool {
+        self.name.starts_with("t_galaxies")
+            || std::iter::once(self.need)
+                .chain(self.cases.iter().map(|c| c.need))
+                .any(Need::of_galaxies)
     }
 }
 

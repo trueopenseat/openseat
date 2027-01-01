@@ -98,6 +98,7 @@ codes! {
     GalaxyClusterMixed => "galaxy.cluster_mixed", Some(409), Operator;
     GalaxyOwnerAttachment => "galaxy.owner_attachment", Some(409), Caller;
     GalaxyAtLimit => "galaxy.at_limit", Some(409), Caller;
+    GalaxyTurnedOff => "galaxy.turned_off", Some(403), Operator;
     VolumeNotFound => "volume.not_found", Some(404), Caller;
     VolumeInUse => "volume.in_use", Some(409), Caller;
     VolumeBackendMismatch => "volume.backend_mismatch", Some(409), Caller;
@@ -609,6 +610,7 @@ mod tests {
                 Fault::Caller,
             ),
             (GalaxyAtLimit, "galaxy.at_limit", 409, Fault::Caller),
+            (GalaxyTurnedOff, "galaxy.turned_off", 403, Fault::Operator),
             (SpaceGalaxyOwned, "space.galaxy_owned", 409, Fault::Caller),
             (VolumeNotFound, "volume.not_found", 404, Fault::Caller),
             (VolumeInUse, "volume.in_use", 409, Fault::Caller),

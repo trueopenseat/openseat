@@ -108,6 +108,20 @@ impl SqliteStore {
     pub async fn read_names_with_a_galaxys_prefix(
         path: &std::path::Path,
     ) -> StoreResult<Vec<String>> {
+        read_names(path, NAMES_WITH_A_PREFIX).await
+    }
+
+    /// The names of all galaxies of the database at `path`, in order, which
+    /// is only read: none for a database that does not exist or that has no
+    /// galaxies yet.
+    pub async fn read_galaxy_names(path: &std::path::Path) -> StoreResult<Vec<String>> {
+        read_names(path, "SELECT name FROM galaxies ORDER BY name").await
+    }
+}
+
+/// The texts that `query` reads in the database at `path`, where that is one
+/// that has galaxies.
+async fn read_names(path: &std::path::Path, query: &'static str) -> StoreResult<Vec<String>> {
         if !path.is_file() {
             return Ok(Vec::new());
         }
@@ -127,7 +141,7 @@ impl SqliteStore {
             if has_table == 0 {
                 return Ok(Vec::new());
             }
-            sqlx::query_scalar(NAMES_WITH_A_PREFIX)
+            sqlx::query_scalar(query)
                 .fetch_all(&pool)
                 .await
                 .map_err(map_error)
@@ -135,7 +149,6 @@ impl SqliteStore {
         .await;
         super::close_pool(&pool).await;
         read
-    }
 }
 
 impl GalaxyRepo for SqliteStore {

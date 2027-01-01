@@ -178,6 +178,11 @@ fn volume_items(config: &HubConfig, put: &mut impl FnMut(&str, String)) {
             put(item, value);
         }
     };
+    differs(
+        openseat_types::config::GALAXIES_ENABLED,
+        json(&galaxies.enabled),
+        json(&usual.enabled),
+    );
     differs("galaxies.max", json(&galaxies.max), json(&usual.max));
     differs(
         "galaxies.reserved_names",
@@ -874,7 +879,8 @@ mod tests {
         let kind = openseat_types::config::BackendKind::Systemd;
         let plain = items_with(&keys, kind, |_| ());
         type Change = fn(&mut HubConfig);
-        let changes: [(&str, Change); 9] = [
+        let changes: [(&str, Change); 10] = [
+            ("galaxies.enabled", |c| c.galaxies.enabled = false),
             ("galaxies.max", |c| c.galaxies.max = 5),
             ("galaxies.reserved_names", |c| {
                 c.galaxies.reserved_names = vec!["legal".to_owned()];

@@ -28,6 +28,7 @@ use openseat_types::api::spaces::{
     UpdateSpace,
 };
 use openseat_types::api::{Page, SpaceRole, Timestamp};
+use openseat_types::galaxies::turned_off;
 use openseat_types::id::{SpaceId, UserId, VersionId};
 use openseat_types::permissions::{Perm, PermSet};
 use openseat_types::project::Visibility;
@@ -440,6 +441,9 @@ pub async fn list_for(
     query: &SpaceListQuery,
 ) -> ApiResult<Page<SpaceSummary>> {
     principal_holds(p, Perm::AccountRead)?;
+    if query.galaxy.is_some() && !app.config.galaxies.enabled {
+        return Err(turned_off().into());
+    }
     let subject = p.subject();
     let effective = effective_subject(app, p);
     let owner = match &query.owner {

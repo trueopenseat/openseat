@@ -3254,6 +3254,8 @@ impl StorageConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GalaxiesConfig {
+    /// Whether this Hub has galaxies at all (GX-78).
+    pub enabled: bool,
     /// The most galaxies on this Hub (GX-68).
     pub max: u32,
     /// Names no galaxy may take, besides the Hub's own reserved names
@@ -3270,6 +3272,7 @@ pub struct GalaxiesConfig {
 impl Default for GalaxiesConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             max: 1000,
             reserved_names: Vec::new(),
             volume_scan_interval: Duration::from_mins(10),
@@ -3284,6 +3287,10 @@ impl GalaxiesConfig {
         *self == Self::default()
     }
 }
+
+/// The name of the item by which the nodes of a cluster compare
+/// `galaxies.enabled`. A node records it only when galaxies are off there.
+pub const GALAXIES_ENABLED: &str = "galaxies.enabled";
 
 /// The `[galaxies.default_bounds]` table (GX-49).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

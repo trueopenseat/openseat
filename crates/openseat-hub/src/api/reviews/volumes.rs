@@ -554,7 +554,7 @@ pub(super) async fn perform(
     ctx: Ctx,
     (galaxy, act, of): (&Who, &Act, Option<&Of>),
 ) -> Result<Done, Error> {
-    let caller = of_person(person, ctx, act_route(act)).map_err(error_of)?;
+    let caller = of_person(&app.config.galaxies, person, ctx, act_route(act)).map_err(error_of)?;
     let at = galaxy.name.as_str();
     let what = match of {
         Some(of) => format!(

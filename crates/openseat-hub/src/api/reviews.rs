@@ -23,6 +23,7 @@
 mod galaxies;
 mod volumes;
 
+use super::route_table::{check::refuse_turned_off, row_for};
 use super::{ApiResult, Caller, Ctx, HostTransport, IfMatch, Json, created, invalid, ok};
 use crate::safeguards::Asked;
 use crate::state::App;
@@ -2014,6 +2015,13 @@ pub async fn create(
              and `-._~/`, with no `..` and no `//`",
         ));
     }
+    // A change of a galaxy is refused as its route refuses it, before
+    // anything of the change is looked at.
+    for change in &body.changes {
+        if let ChangeNeed::Route(route) = need_of(change) {
+            refuse_turned_off(&app.config.galaxies, row_for(route))?;
+        }
+    }
     // A change of an account or a group names no space and is a review of
     // its own (D4a).
     if body.changes.iter().any(ReviewChange::is_administration) {
@@ -3789,7 +3797,7 @@ async fn perform_admin(
             };
             super::integrations::create(
                 State(app.clone()),
-                Caller::of_person(person, ctx, &types::integrations::CREATE).map_err(error_of)?,
+                Caller::of_person(app, person, ctx, &types::integrations::CREATE).map_err(error_of)?,
                 Json(facts.with_secret(&value)),
             )
             .await
@@ -3828,7 +3836,7 @@ async fn perform_admin(
                 .map_err(|_| changed(&format!("The integration {}", visible(name))))?;
             super::integrations::update_expecting(
                 app,
-                &Caller::of_person(person, ctx, &types::integrations::UPDATE).map_err(error_of)?,
+                &Caller::of_person(app, person, ctx, &types::integrations::UPDATE).map_err(error_of)?,
                 name,
                 &UpdateIntegration {
                     display_name: display_name.as_ref().map(|(_, new)| new.clone()),
@@ -3869,7 +3877,7 @@ async fn perform_admin(
             }
             super::integrations::delete_expecting(
                 app,
-                &Caller::of_person(person, ctx, &types::integrations::DELETE).map_err(error_of)?,
+                &Caller::of_person(app, person, ctx, &types::integrations::DELETE).map_err(error_of)?,
                 name,
                 Some((noted, *revision)),
             )
@@ -5646,7 +5654,7 @@ async fn performed(
         // The caller is checked as the route of the change is: its row names
         // what it needs.
         let made = match route_of(&change) {
-            Some(route) => match Caller::of_person(person.clone(), ctx.clone(), route) {
+            Some(route) => match Caller::of_person(app, person.clone(), ctx.clone(), route) {
                 Ok(made) => Some(made),
                 Err(error) => return Err(stopped_with(error_of(error), &taken)),
             },

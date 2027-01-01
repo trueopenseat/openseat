@@ -306,8 +306,8 @@ impl Caller {
     /// A caller that is the person themselves, by their session, for what
     /// the Hub does for them after they agreed to it on a page of its own.
     /// It is checked as the route is: the row of `route` names what it needs.
-    pub(crate) fn of_person(p: Principal, ctx: Ctx, route: &Route) -> ApiResult<Self> {
-        route_table::check::of_person(p, ctx, route)
+    pub(crate) fn of_person(app: &App, p: Principal, ctx: Ctx, route: &Route) -> ApiResult<Self> {
+        route_table::check::of_person(&app.config.galaxies, p, ctx, route)
     }
 
     pub fn again_later(&self) -> Again {
@@ -479,6 +479,9 @@ impl FromRequestParts<Arc<App>> for Caller {
         };
         if p.is_dashboard() {
             refuse_with_dashboard_off(app)?;
+        }
+        route_table::check::refuse_turned_off(&app.config.galaxies, mark.row)?;
+        if p.is_dashboard() {
             p.scopes = Some(route_table::check::dashboard_scopes(
                 &p,
                 mark.row,

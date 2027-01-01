@@ -1222,6 +1222,14 @@ async fn build_app(
     // are still open (C116). The member's lock goes with the values.
     let closing = store.clone();
     let built: Result<Arc<App>, String> = async move {
+        // After the migrations and, in a cluster, once this node is active: a
+        // node that still makes galaxies sees it from then on, and makes none
+        // beside it (GX-78).
+        if let (Opening::Hub, false) = (opening, config.galaxies.enabled)
+            && let Some(refusal) = crate::galaxies_off::Left::of(&store).await?.refusal()
+        {
+            return Err(format!("the Hub does not start: {refusal}"));
+        }
         let keys = Keys::load_or_create(&config.server.keys_dir).map_err(|e| {
             format!(
                 "the keys in {} cannot be used: {e}",
@@ -2077,7 +2085,10 @@ pub async fn recover(app: &App) -> Result<(), String> {
     // this: the volumes of the other backends are looked after, except those
     // that a space had before (a row of a former user), since what may run
     // unseen may still use them.
-    app.deployer.start_volumes();
+    // With galaxies turned off there is none: the start was refused otherwise.
+    if app.config.galaxies.enabled {
+        app.deployer.start_volumes();
+    }
     // What was adopted has its places asked for now: those that find none
     // are stopped, newest first (C99), and the poll for spaces below
     // their minimum begins.

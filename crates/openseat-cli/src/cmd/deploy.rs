@@ -616,6 +616,9 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
             client.server, file.schema_version
         )));
     }
+    if args.galaxy.is_some() {
+        client.require_galaxies()?;
+    }
     if let Some(limits) = &client.meta.limits {
         bundle::check_limits(&tree, archive.len() as u64, limits)?;
     }

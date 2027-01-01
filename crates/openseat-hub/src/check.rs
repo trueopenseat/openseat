@@ -168,6 +168,22 @@ impl DbRead {
             .map_err(|e| e.to_string())
     }
 
+    /// What keeps a Hub with galaxies turned off from starting.
+    async fn galaxies_left(&self) -> Result<crate::galaxies_off::Left, String> {
+        use crate::galaxies_off::{HELD, Left};
+        use openseat_store::sqlite::SqliteStore;
+        if let DbRead::Sqlite(path) = self {
+            let text = |e: openseat_store::repo::StoreError| e.to_string();
+            return Ok(Left {
+                galaxies: SqliteStore::read_galaxy_names(path).await.map_err(text)?,
+                held: SqliteStore::read_volumes_in(path, &HELD)
+                    .await
+                    .map_err(text)?,
+            });
+        }
+        Left::of(self.store()?).await
+    }
+
     /// The volumes that are not being removed.
     async fn kept_volumes(&self) -> Result<Vec<openseat_store::model::Volume>, String> {
         use openseat_store::model::VolumeState;
@@ -1059,6 +1075,35 @@ async fn check_kept_names(out: &mut String, db: &DbRead) {
              or deploy the space under another name and delete this one.",
             name.escape_debug()
         );
+    }
+}
+
+/// The `galaxies:` lines, where they are turned off (GX-78): a Hub that has a
+/// galaxy refuses to start so.
+async fn check_galaxies_off(
+    out: &mut String,
+    config: &HubConfig,
+    db: &DbRead,
+    problems: &mut u32,
+) {
+    if config.galaxies.enabled {
+        return;
+    }
+    let _ = writeln!(out, "galaxies: turned off");
+    match db.galaxies_left().await.map(|left| left.refusal()) {
+        Ok(None) => {}
+        Ok(Some(refusal)) => {
+            *problems += 1;
+            let _ = writeln!(out, "  PROBLEM: a Hub does not start so: {refusal}");
+        }
+        Err(why) => {
+            *problems += 1;
+            let _ = writeln!(
+                out,
+                "  PROBLEM: whether there is a galaxy is not known ({why}), and a Hub that has \
+                 one does not start so; put the database right, and run `check` again"
+            );
+        }
     }
 }
 
@@ -3286,6 +3331,7 @@ async fn report_and_identity(
     check_group_roles(&mut out, config, &db, &mut problems).await;
     check_account_names(&mut out, &db).await;
     check_kept_names(&mut out, &db).await;
+    check_galaxies_off(&mut out, config, &db, &mut problems).await;
     crate::check_volumes::check_volumes(
         &mut out,
         config,

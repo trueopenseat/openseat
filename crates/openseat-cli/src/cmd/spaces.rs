@@ -548,6 +548,7 @@ fn decline(ctx: &Ctx, client: &Client, name: &SpaceName) -> Result<()> {
 
 pub fn run(ctx: &Ctx, args: SpacesArgs) -> Result<()> {
     let client = ctx.client()?;
+    client.require_galaxies()?;
     let done = match args.command {
         SpacesCommand::Move {
             space,
