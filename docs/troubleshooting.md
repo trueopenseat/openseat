@@ -2564,7 +2564,9 @@ The change would leave the galaxy without an account that is its owner itself, n
 
 HTTP 409. Fault: operator.
 
-A node of the cluster runs a release that does not know galaxies. Finish the rolling upgrade, so that every node runs the new release, and try again. The message names the nodes to a caller who holds `server.status.read`. Do not start a node of the older release again afterwards: see [Galaxies in a cluster](./upgrade.md#galaxies-in-a-cluster).
+A node of the cluster has galaxies turned off while this one has them, and the message says so: give `galaxies.enabled` the same value on every node, and try again.
+
+Otherwise a node of the cluster runs a release that does not know galaxies. Finish the rolling upgrade, so that every node runs the new release, and try again. The message names the nodes to a caller who holds `server.status.read`. Do not start a node of the older release again afterwards: see [Galaxies in a cluster](./upgrade.md#galaxies-in-a-cluster).
 
 ### `galaxy.owner_attachment`
 
@@ -2577,6 +2579,12 @@ The space has an integration that uses its owner's own account, and a galaxy has
 HTTP 409. Fault: caller.
 
 The galaxy has as many spaces, volumes or members, or as much storage, as it may have, or the Hub has as many galaxies as it may have. The message names the limit. Delete what is not needed. Some limits are fixed: a galaxy never has more than 1,000 members or 100 volumes. An administrator can raise a bound that is set for the galaxy, up to the fixed limits.
+
+### `galaxy.turned_off`
+
+HTTP 403. Fault: operator.
+
+The Hub has galaxies turned off, so everything about galaxies, their volumes and the offers of their spaces is refused. The answer is the same whether or not there is what you named. An operator turns galaxies on: take `enabled = false` out of `[galaxies]` in the configuration, on every node of a cluster, and restart the Hub. See [Turning galaxies off](./galaxies.md#turning-galaxies-off).
 
 ### `space.galaxy_owned`
 

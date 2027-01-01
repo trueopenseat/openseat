@@ -95,6 +95,10 @@ interface RoleData {
 // it there: they ask `may`.
 let mine: ReadonlySet<string> = new Set();
 
+// Whether the Hub has galaxies (`galaxies.enabled`, GX-78), set there too. A
+// Hub of an older release does not say, and has them.
+let hasGalaxies = true;
+
 function may(perm: ServerPermission): boolean {
   return mine.has(perm);
 }

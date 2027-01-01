@@ -1515,12 +1515,25 @@ mod tests {
             client: [127, 0, 0, 1].into(),
             https: false,
         };
-        let refused = of_person(&GalaxiesConfig::default(), session(ServerRole::Publisher), ctx(), &integrations::CREATE);
+        let refused = of_person(
+            &GalaxiesConfig::default(),
+            session(ServerRole::Publisher),
+            ctx(),
+            &integrations::CREATE,
+        );
         let Err(error) = refused else {
             panic!("a publisher was let make an integration")
         };
         assert_eq!(error.0.code, ErrorCode::AuthForbidden);
-        assert!(of_person(&GalaxiesConfig::default(), session(ServerRole::Admin), ctx(), &integrations::CREATE).is_ok());
+        assert!(
+            of_person(
+                &GalaxiesConfig::default(),
+                session(ServerRole::Admin),
+                ctx(),
+                &integrations::CREATE
+            )
+            .is_ok()
+        );
         let refused = of_person(
             &GalaxiesConfig::default(),
             session(ServerRole::Publisher),
@@ -1531,8 +1544,24 @@ mod tests {
             panic!("a publisher was let read a service's metadata")
         };
         assert_eq!(error.0.code, ErrorCode::AuthForbidden);
-        assert!(of_person(&GalaxiesConfig::default(), session(ServerRole::Admin), ctx(), &integrations::DISCOVER).is_ok());
-        assert!(of_person(&GalaxiesConfig::default(), session(ServerRole::Publisher), ctx(), &tokens::LIST).is_ok());
+        assert!(
+            of_person(
+                &GalaxiesConfig::default(),
+                session(ServerRole::Admin),
+                ctx(),
+                &integrations::DISCOVER
+            )
+            .is_ok()
+        );
+        assert!(
+            of_person(
+                &GalaxiesConfig::default(),
+                session(ServerRole::Publisher),
+                ctx(),
+                &tokens::LIST
+            )
+            .is_ok()
+        );
     }
 
     /// Facts that meet every need below, for a test to take from.

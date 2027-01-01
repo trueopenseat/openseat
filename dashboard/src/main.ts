@@ -77,7 +77,7 @@ function frame(user: string): void {
       "nav",
       { "aria-label": "The dashboard" },
       sideLink(route(), "grid", "Spaces"),
-      sideLink(route("galaxies"), "galaxy", "Galaxies"),
+      hasGalaxies ? sideLink(route("galaxies"), "galaxy", "Galaxies") : null,
       sideLink(route("tokens"), "link", "Tokens"),
       // The parts of the administration the person may read: no link to another.
       admin[0] ? h("p", { class: "label" }, "Administration") : null,
@@ -165,7 +165,9 @@ async function start(): Promise<void> {
   }
   let me: Me;
   try {
-    me = await call<Me>("/api/v1/users/me");
+    const [who, hub] = await Promise.all([call<Me>("/api/v1/users/me"), call<{ galaxies?: boolean }>("/api/v1/meta")]);
+    me = who;
+    hasGalaxies = hub.galaxies !== false;
   } catch (e) {
     if ((e as Partial<ApiFailure>).status !== 401) {
       problem(failureText(e), true);

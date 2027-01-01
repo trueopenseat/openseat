@@ -11,18 +11,18 @@ use crate::galaxy_roles::GalaxySets;
 use crate::permissions::may_give_space;
 use crate::{Auth, Principal, access, db};
 use openseat_store::model::{
-    AccessRule, Galaxy, GalaxyMember, MemberState, OFFER_LASTS_MS, OfferEnd, Owner, Principal as RulePrincipal,
-    RoleRow, Space, SpaceOffer, SpaceRole, User,
+    AccessRule, Galaxy, GalaxyMember, MemberState, OFFER_LASTS_MS, OfferEnd, Owner,
+    Principal as RulePrincipal, RoleRow, Space, SpaceOffer, SpaceRole, User,
 };
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::galaxies::PutBounds;
+use openseat_types::config::GALAXIES_ENABLED;
 use openseat_types::galaxies::{
     GalaxyBounds, GalaxyName, GalaxySettings, MAX_GALAXY_DESCRIPTION, MAX_GALAXY_MEMBERS,
     MAX_GALAXY_TITLE, MAX_GALAXY_VOLUMES, reserved_prefix,
 };
 use openseat_types::id::{GalaxyId, GalaxyMemberId, UserId};
 use openseat_types::permissions::{Perm, PermSet, RoleKind};
-use openseat_types::config::GALAXIES_ENABLED;
 use openseat_types::release::GALAXIES_SERIAL;
 use openseat_types::{Error, ErrorCode, Result};
 use serde_json::{Value, json};

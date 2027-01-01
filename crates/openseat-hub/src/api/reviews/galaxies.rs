@@ -158,7 +158,12 @@ pub(super) fn person_for(app: &App, caller: &Caller, route: &'static Route) -> A
         )
         .into());
     }
-    of_person(&app.config.galaxies, caller.p.as_the_person(), caller.ctx.clone(), route)
+    of_person(
+        &app.config.galaxies,
+        caller.p.as_the_person(),
+        caller.ctx.clone(),
+        route,
+    )
 }
 
 pub(super) fn galaxy_who(galaxy: &Galaxy) -> Who {
@@ -1027,7 +1032,13 @@ pub(super) async fn perform(
                     visible(&principal.name)
                 )));
             }
-            let caller = of_person(&app.config.galaxies, person, ctx, member_route(role.is_some())).map_err(error_of)?;
+            let caller = of_person(
+                &app.config.galaxies,
+                person,
+                ctx,
+                member_route(role.is_some()),
+            )
+            .map_err(error_of)?;
             let member = (
                 galaxy.name.as_str(),
                 kind_word(*principal_kind),

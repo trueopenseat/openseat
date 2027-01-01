@@ -58,7 +58,10 @@ impl Need {
         match self {
             Need::Galaxy(_) | Need::GalaxySpace(..) | Need::Offered => true,
             Need::Server(perm) => {
-                matches!(perm, Perm::ServerGalaxiesCreate | Perm::ServerGalaxiesManage)
+                matches!(
+                    perm,
+                    Perm::ServerGalaxiesCreate | Perm::ServerGalaxiesManage
+                )
             }
             Need::Open
             | Need::Account(_)

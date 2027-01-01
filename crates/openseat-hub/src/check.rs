@@ -1080,12 +1080,7 @@ async fn check_kept_names(out: &mut String, db: &DbRead) {
 
 /// The `galaxies:` lines, where they are turned off (GX-78): a Hub that has a
 /// galaxy refuses to start so.
-async fn check_galaxies_off(
-    out: &mut String,
-    config: &HubConfig,
-    db: &DbRead,
-    problems: &mut u32,
-) {
+async fn check_galaxies_off(out: &mut String, config: &HubConfig, db: &DbRead, problems: &mut u32) {
     if config.galaxies.enabled {
         return;
     }

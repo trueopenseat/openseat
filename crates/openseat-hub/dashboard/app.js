@@ -865,6 +865,7 @@ function onUnauthenticated() {
     });
 }
 let mine = new Set();
+let hasGalaxies = true;
 function may(perm) {
     return mine.has(perm);
 }
@@ -1928,6 +1929,9 @@ async function show() {
     }
     else if (first === "tokens") {
         await tokensScreen(mine);
+    }
+    else if (first === "galaxies" && !hasGalaxies) {
+        mount(root(), h("h1", null, "Galaxies"), h("p", null, "Galaxies are turned off on this Hub."));
     }
     else if (first === "galaxies") {
         await (name ? galaxyScreen(mine, name, tab) : galaxiesScreen(mine));
@@ -3588,7 +3592,7 @@ async function rolesScreen(mine, body, rest) {
         if (!stale(mine)) {
             mount(holder, server[0]?.holders ? null : h("p", { class: "note" }, "Sign in again to see who holds each role. ", freshSignInButton()), ...(role
                 ? rolePage(role, { server, space, galaxy }, all)
-                : [rolesTable("Server roles", server), rolesTable("Space roles", space), rolesTable("Galaxy roles", galaxy), roleForm("space", null, space, all), roleForm("server", null, space, all), roleForm("galaxy", null, space, all)]));
+                : [rolesTable("Server roles", server), rolesTable("Space roles", space), hasGalaxies ? rolesTable("Galaxy roles", galaxy) : null, roleForm("space", null, space, all), roleForm("server", null, space, all), hasGalaxies ? roleForm("galaxy", null, space, all) : null]));
         }
     }
     catch (e) {
@@ -3678,7 +3682,7 @@ function roleForm(kind, now, spaceRoles, all, from = now) {
     const fields = [
         now?.seeded ? h("p", null, "A seeded role keeps its name.") : name.box,
         description.box,
-        ...byClass(all.filter((p) => p.kind === kind), own, box),
+        ...byClass(all.filter((p) => p.kind === kind && (hasGalaxies || !p.name.startsWith("server.galaxies.") || from?.permissions.includes(p.name))), own, box),
     ];
     if (kind === "server") {
         wide.reach = from?.reach ?? "viewer";
@@ -5062,7 +5066,7 @@ function frame(user) {
                 focusNode(main);
             }
         },
-    }), wordmark(), h("nav", { "aria-label": "The dashboard" }, sideLink(route(), "grid", "Spaces"), sideLink(route("galaxies"), "galaxy", "Galaxies"), sideLink(route("tokens"), "link", "Tokens"), admin[0] ? h("p", { class: "label" }, "Administration") : null, ...admin.map(([key, name, text]) => sideLink(route("admin", key), name, text))), h("div", { class: "me" }, h("div", { class: "who" }, h("span", { class: "av", "aria-hidden": "true" }, initials(user).slice(0, 1) || "?"), h("span", { class: "name" }, "Signed in as ", bdi(user))), h("nav", { "aria-label": "Your account" }, sideLink(getHubOrigin() + "/auth/account", "user", "Account pages"), on(sideLink(getHubOrigin() + "/", "out", "Sign out at the Hub"), { click: () => forgetSession() }))));
+    }), wordmark(), h("nav", { "aria-label": "The dashboard" }, sideLink(route(), "grid", "Spaces"), hasGalaxies ? sideLink(route("galaxies"), "galaxy", "Galaxies") : null, sideLink(route("tokens"), "link", "Tokens"), admin[0] ? h("p", { class: "label" }, "Administration") : null, ...admin.map(([key, name, text]) => sideLink(route("admin", key), name, text))), h("div", { class: "me" }, h("div", { class: "who" }, h("span", { class: "av", "aria-hidden": "true" }, initials(user).slice(0, 1) || "?"), h("span", { class: "name" }, "Signed in as ", bdi(user))), h("nav", { "aria-label": "Your account" }, sideLink(getHubOrigin() + "/auth/account", "user", "Account pages"), on(sideLink(getHubOrigin() + "/", "out", "Sign out at the Hub"), { click: () => forgetSession() }))));
     markSide();
 }
 function problem(text, retry) {
@@ -5122,7 +5126,9 @@ async function start() {
     }
     let me;
     try {
-        me = await call("/api/v1/users/me");
+        const [who, hub] = await Promise.all([call("/api/v1/users/me"), call("/api/v1/meta")]);
+        me = who;
+        hasGalaxies = hub.galaxies !== false;
     }
     catch (e) {
         if (e.status !== 401) {

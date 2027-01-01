@@ -8602,6 +8602,7 @@ path = "/usr/bin/python3.12"
         assert_eq!(config.volumes_dir(), Path::new("/var/lib/openseat/volumes"));
         assert!(!config.storage.measured_quotas);
         assert_eq!(config.storage.project_ids, None);
+        assert!(config.galaxies.enabled);
         assert_eq!(config.galaxies.max, 1000);
         assert!(config.galaxies.reserved_names.is_empty());
         assert_eq!(config.galaxies.volume_scan_interval.to_string(), "10m");
@@ -8619,6 +8620,7 @@ measured_quotas = true
 project_ids = [500000, 500999]
 
 [galaxies]
+enabled = false
 max = 5
 reserved_names = ["finance", "www"]
 volume_scan_interval = "1h"
@@ -8633,6 +8635,7 @@ volume_quota = "200GiB"
         assert_eq!(config.isolation.volume_gids, Some([70_000, 70_999]));
         assert_eq!(config.volumes_dir(), Path::new("/data/volumes"));
         assert_eq!(config.storage.project_ids, Some([500_000, 500_999]));
+        assert!(!config.galaxies.enabled);
         assert_eq!(config.galaxies.reserved_names, ["finance", "www"]);
         assert_eq!(
             config.galaxies.default_bounds.volume_quota,

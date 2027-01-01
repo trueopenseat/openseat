@@ -3797,7 +3797,8 @@ async fn perform_admin(
             };
             super::integrations::create(
                 State(app.clone()),
-                Caller::of_person(app, person, ctx, &types::integrations::CREATE).map_err(error_of)?,
+                Caller::of_person(app, person, ctx, &types::integrations::CREATE)
+                    .map_err(error_of)?,
                 Json(facts.with_secret(&value)),
             )
             .await
@@ -3836,7 +3837,8 @@ async fn perform_admin(
                 .map_err(|_| changed(&format!("The integration {}", visible(name))))?;
             super::integrations::update_expecting(
                 app,
-                &Caller::of_person(app, person, ctx, &types::integrations::UPDATE).map_err(error_of)?,
+                &Caller::of_person(app, person, ctx, &types::integrations::UPDATE)
+                    .map_err(error_of)?,
                 name,
                 &UpdateIntegration {
                     display_name: display_name.as_ref().map(|(_, new)| new.clone()),
@@ -3877,7 +3879,8 @@ async fn perform_admin(
             }
             super::integrations::delete_expecting(
                 app,
-                &Caller::of_person(app, person, ctx, &types::integrations::DELETE).map_err(error_of)?,
+                &Caller::of_person(app, person, ctx, &types::integrations::DELETE)
+                    .map_err(error_of)?,
                 name,
                 Some((noted, *revision)),
             )

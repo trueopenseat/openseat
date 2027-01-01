@@ -1016,6 +1016,7 @@ cluster every node needs the same values, as for `[storage]`
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
+| `enabled` | boolean | `true` | Whether this Hub has galaxies. With `false` everything about them is refused with `galaxy.turned_off`, and a Hub that still has a galaxy does not start: see [galaxies.md](./galaxies.md#turning-galaxies-off). |
 | `max` | integer | `1000` | The most galaxies on this Hub. |
 | `reserved_names` | list of names | `[]` | Names no galaxy may take, besides the Hub's own reserved names. Each is a name that a galaxy could have: 3 to 40 lower-case letters, digits and single hyphens, starting with a letter and not ending with a hyphen. Any other is refused at start. |
 | `volume_scan_interval` | duration | `"10m"` | How often a volume with a measured quota is counted. Less than `"1m"` is refused at start. |
