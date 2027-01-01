@@ -5126,9 +5126,8 @@ async function start() {
     }
     let me;
     try {
-        const [who, hub] = await Promise.all([call("/api/v1/users/me"), call("/api/v1/meta")]);
-        me = who;
-        hasGalaxies = hub.galaxies !== false;
+        me = await call("/api/v1/users/me");
+        hasGalaxies = (await call("/api/v1/meta")).galaxies !== false;
     }
     catch (e) {
         if (e.status !== 401) {

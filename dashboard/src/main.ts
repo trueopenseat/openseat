@@ -165,9 +165,10 @@ async function start(): Promise<void> {
   }
   let me: Me;
   try {
-    const [who, hub] = await Promise.all([call<Me>("/api/v1/users/me"), call<{ galaxies?: boolean }>("/api/v1/meta")]);
-    me = who;
-    hasGalaxies = hub.galaxies !== false;
+    me = await call<Me>("/api/v1/users/me");
+    // Only then: the Hub answers this one whatever the token is, and an answer
+    // ends the guard against a loop of sign-ins.
+    hasGalaxies = (await call<{ galaxies?: boolean }>("/api/v1/meta")).galaxies !== false;
   } catch (e) {
     if ((e as Partial<ApiFailure>).status !== 401) {
       problem(failureText(e), true);
