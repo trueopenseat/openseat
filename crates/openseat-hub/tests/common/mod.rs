@@ -31,7 +31,8 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -1151,7 +1152,37 @@ fn ran(output: Output) -> Ran {
     }
 }
 
-fn run_with_stdin(mut command: Command, stdin: Option<&str>) -> Ran {
+/// The longest a command of a test may take, the build of a program too.
+/// Without a limit, one that waits for ever holds the whole job until the
+/// job's own limit, and nothing says where it waited.
+const COMMAND_LIMIT: Duration = Duration::from_secs(20 * 60);
+
+fn run_with_stdin(command: Command, stdin: Option<&str>) -> Ran {
+    run_within(command, stdin, COMMAND_LIMIT).unwrap_or_else(|waited| panic!("{waited}"))
+}
+
+/// Reads `pipe` to its end on a thread of its own. What has come so far
+/// can be read at any time.
+fn read_along(mut pipe: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8>>>, JoinHandle<()>) {
+    let read = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&read);
+    let thread = std::thread::spawn(move || {
+        let mut part = [0; 8192];
+        while let Ok(length @ 1..) = pipe.read(&mut part) {
+            kept.lock().unwrap().extend_from_slice(&part[..length]);
+        }
+    });
+    (read, thread)
+}
+
+/// Runs a command to its end, and to the end of its output. One that takes
+/// longer than `limit` is killed, and the error says what it had printed
+/// and which processes there were.
+pub fn run_within(
+    mut command: Command,
+    stdin: Option<&str>,
+    limit: Duration,
+) -> Result<Ran, String> {
     command
         .stdin(if stdin.is_some() {
             Stdio::piped()
@@ -1169,7 +1200,44 @@ fn run_with_stdin(mut command: Command, stdin: Option<&str>) -> Ran {
             .write_all(text.as_bytes())
             .unwrap();
     }
-    ran(child.wait_with_output().unwrap())
+    let (stdout, stdout_read) = read_along(child.stdout.take().unwrap());
+    let (stderr, stderr_read) = read_along(child.stderr.take().unwrap());
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        let status = child.try_wait().unwrap();
+        let all_read = stdout_read.is_finished() && stderr_read.is_finished();
+        if let (Some(status), true) = (status, all_read) {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let processes = Command::new("ps")
+                .args(["xww", "-o", "pid,ppid,etimes,stat,wchan:24,args"])
+                .output()
+                .map(|ps| String::from_utf8_lossy(&ps.stdout).into_owned())
+                .unwrap_or_else(|e| format!("ps: {e}"));
+            let _ = child.kill();
+            let _ = child.wait();
+            let said =
+                |read: &Mutex<Vec<u8>>| String::from_utf8_lossy(&read.lock().unwrap()).into_owned();
+            return Err(format!(
+                "{command:?} did not end within {} s ({})\n--- stdout ---\n{}\n--- stderr ---\n{}\n--- processes ---\n{processes}",
+                limit.as_secs(),
+                match status {
+                    Some(status) => format!("it ended with {status}, its output is still open"),
+                    None => "it still ran".to_owned(),
+                },
+                said(&stdout),
+                said(&stderr),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let taken = |read: &Mutex<Vec<u8>>| std::mem::take(&mut *read.lock().unwrap());
+    Ok(ran(Output {
+        status,
+        stdout: taken(&stdout),
+        stderr: taken(&stderr),
+    }))
 }
 
 /// The real CLI with its configuration in `config_dir`, ready to run.
@@ -1616,7 +1684,8 @@ impl Hub {
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
-        run_with_stdin(command, stdin)
+        run_within(command, stdin, COMMAND_LIMIT)
+            .unwrap_or_else(|waited| panic!("{waited}\n--- the Hub's log ---\n{}", self.log()))
     }
 
     /// Signs a user in with the CLI. With `new_password`, the account has
