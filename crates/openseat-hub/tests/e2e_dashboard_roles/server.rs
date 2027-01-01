@@ -48,7 +48,6 @@ fn who_only_reads_the_status_sees_no_button_on_the_backends_and_the_nodes() {
         String::new,
     );
 
-    let of_backends = ["Open", "Close", "Stop"].map(|b| json!(b));
     for (who, manages_backends, manages_nodes) in [
         ("reader", false, false),
         ("backends", true, false),
@@ -62,14 +61,23 @@ fn who_only_reads_the_status_sees_no_button_on_the_backends_and_the_nodes() {
             // The list itself is there for each of them.
             assert!(screen["rows"].as_u64().unwrap() > 0, "{case}");
             let headers = screen["headers"].as_array().unwrap();
-            assert_eq!(headers.contains(&json!("Actions")), manages, "{case}");
+            let acts = part == "nodes" && manages;
+            assert_eq!(headers.contains(&json!("Actions")), acts, "{case}");
         }
         let buttons = screens["backends"]["buttons"].as_array().unwrap();
         if manages_backends {
-            assert_eq!(buttons[..3], of_backends, "{case}");
+            assert_eq!(buttons[..1], [json!("Save")], "{case}");
         } else {
             assert!(buttons.is_empty(), "{case}");
         }
+        // The three states, for who may set one; the others read the word.
+        let states = screens["backends"]["fields"].as_array().unwrap();
+        let wanted = if manages_backends {
+            json!(["open", "closed", "stopped"].map(|s| format!("backend-state-0-{s}")))
+        } else {
+            json!([])
+        };
+        assert_eq!(states[..states.len().min(3)], *wanted.as_array().unwrap(), "{case}");
         let (drains, deadline) = if manages_nodes {
             (json!(["Drain", "Drain"]), json!(["drain-deadline"]))
         } else {

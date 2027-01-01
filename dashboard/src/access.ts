@@ -48,14 +48,14 @@ interface NextAccess {
 // cannot. The Hub keeps a rule bound to the galaxy that is not in `end_bound`,
 // unless a rule for the same user takes its place.
 type AccessEdit = (data: AccessData) => NextAccess | string;
-type Ask = (edit: AccessEdit) => void;
+type Ask = (edit: AccessEdit) => Promise<void>;
 // The permissions of a role that the person does not hold in the space.
 type Lacks = (role: RoleData) => string[];
 
 const VISIBILITIES: [string, string, string][] = [
-  ["private", "Private", "Only the owner and the people and groups below open it."],
-  ["all_users", "All users", "Everyone with an account on this Hub opens it."],
-  ["public", "Public", "Anyone opens it, with no sign-in."],
+  ["private", "Private", "Only people with a role in it."],
+  ["all_users", "All users", "Everyone with an account on this Hub."],
+  ["public", "Public", "Anyone, without signing in."],
 ];
 
 function visibilityWords(visibility: string): string {
@@ -106,20 +106,21 @@ async function accessTab(mine: number, body: HTMLElement, space: SpaceRow, name:
     const lacks: Lacks = (role) => lacking(role, held, all);
     // Everyone holds the role `viewer` in a space that is not private, so the
     // Hub lets only a person who may give that role open or close the space.
-    // Where the roles could not be read the buttons stay, and the Hub decides.
+    // Where the roles could not be read every state can be chosen, and the Hub decides.
     // Here and in `sourcesOf` alone a role is known by its name: the Hub gives visitors the
     // seeded role of this name, which nobody can rename or delete. It decides
     // what the role holds, never what the person is.
     const closed = data.visibility === "private";
     const sources = sourcesOf(data).filter((s) => sourceWords(s).length > 0);
     const fixed = roles.some((role) => role.name === "viewer" && lacks(role).length > 0);
-    const ask: Ask = (edit) => {
+    const shut = notLet(closed ? "open it to all users or the public" : "make it private");
+    const ask: Ask = async (edit) => {
       const next = edit(data);
       if (typeof next === "string") {
         mount(message, next);
         return;
       }
-      void reviewChange(name, { kind: "access", ...next, revision: data.revision }, at, message, () => {
+      await reviewChange(name, { kind: "access", ...next, revision: data.revision }, at, message, () => {
         if (!stale(mine)) {
           void accessTab(mine, body, space, name, "Somebody changed this space since the page was shown, so no review was prepared. The access is shown as it is now: look at it and choose again.");
         }
@@ -127,26 +128,23 @@ async function accessTab(mine: number, body: HTMLElement, space: SpaceRow, name:
     };
     mount(
       holder,
+      manages
+        ? stateControl(
+            "Who can open this space",
+            "access-open",
+            VISIBILITIES.map(([key, title, help]) => [key, title, help, fixed && (key === "private") !== closed ? shut : null]),
+            data.visibility,
+            (key) => ask((now) => ({ visibility: key, rules: now.rules })),
+          )
+        : null,
+      manages ? h("p", { class: "help" }, "You agree to the change on a page of the Hub.") : null,
       h(
         "dl",
         null,
-        h("dt", null, "Who may open it"),
-        h("dd", null, visibilityWords(data.visibility)),
+        ...(manages ? [] : fact("Who can open it", visibilityWords(data.visibility) + " " + notLet("change this"))),
         h("dt", null, "The owner"),
         h("dd", null, ownerOf(space), space.galaxy ? ". Its members have what their role in the galaxy gives in its spaces." : " has every role, with no rule."),
       ),
-      !manages
-        ? h("p", null, notLet("change this"))
-        : h(
-            "div",
-            { class: "actions" },
-            ...VISIBILITIES.filter(([key]) => key !== data.visibility && !(fixed && (key === "private") !== closed)).map(([key, label]) =>
-              on(h("button", { type: "button", "aria-label": "Make it " + label.toLowerCase() + ": review making the space " + label }, "Make it " + label.toLowerCase()), {
-                click: () => ask((now) => ({ visibility: key, rules: now.rules })),
-              }),
-            ),
-          ),
-      manages && fixed ? h("p", null, notLet(closed ? "open it to all users or the public" : "make it private")) : null,
       h("h3", null, "Who can use this space, and why"),
       space.galaxy && !space.my_galaxy_permissions?.[0] ? h("p", null, "Members of the galaxy can use it too. Who they are is shown to its members.") : null,
       sources.length === 0
@@ -226,7 +224,7 @@ function ruleActions(id: string, source: AccessSourceData, roles: RoleData[], la
       place,
       picker.element,
       reviewButton("Review the role", "Review the role of " + label, picker, message, (role) =>
-        ask((now) => ({
+        void ask((now) => ({
           visibility: now.visibility,
           rules: now.rules.map((r) => (sameRule(r, rule) ? { principal_kind: r.principal_kind, principal: r.principal, role } : r)),
         })),
@@ -244,7 +242,7 @@ function ruleActions(id: string, source: AccessSourceData, roles: RoleData[], la
       roles.length === 0 || bound ? null : change,
       on(h("button", { type: "button", "aria-label": "Take away the rule of " + label }, "Take away"), {
         click: () =>
-          ask((now) =>
+          void ask((now) =>
             bound
               ? { visibility: now.visibility, rules: now.rules, end_bound: [{ principal_kind: rule.principal_kind, principal: rule.principal }] }
               : { visibility: now.visibility, rules: now.rules.filter((r) => !sameRule(r, rule)) },
@@ -286,7 +284,7 @@ function ruleForm(roles: RoleData[], lacks: Lacks, ask: Ask, message: HTMLElemen
       principal,
       role,
     };
-    ask((now) =>
+    void ask((now) =>
       now.galaxy_bound?.some((r) => sameRule(r, rule))
         ? "This user has a rule that counts while they are a member of the galaxy. Take that rule away first."
         : { visibility: now.visibility, rules: [...now.rules.filter((r) => !sameRule(r, rule)), rule] },

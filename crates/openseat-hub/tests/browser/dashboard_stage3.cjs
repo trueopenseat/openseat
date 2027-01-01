@@ -13,7 +13,7 @@
 //   space      the name of the job space the person owns
 'use strict';
 
-const { run, watchConsole, enter, spaceLink, openTab } = require('./common.cjs');
+const { setState, stateShown, run, watchConsole, enter, spaceLink, openTab } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -69,6 +69,13 @@ run([], async (browser, out, step) => {
   await page.getByRole('cell', { name: 'nightly-two', exact: true }).waitFor();
   out.addresses_after = await text();
   step('an alias is added by a strong review');
+  await setState(page, 'The address that names the space', input.space, 'nightly-two');
+  await page.waitForURL(/\/auth\/review\//);
+  out.primary_review = await page.evaluate(() => document.body.innerText);
+  // Left without agreeing: the page shows the address the Hub has.
+  await page.goBack();
+  await idle();
+  await stateShown(page, 'The address that names the space', input.space);
   await page.getByRole('button', { name: /^Take off the space: nightly-two/ }).click();
   await agree('alias_off_review', true);
   await page.getByText('Made from the name').waitFor();
@@ -89,10 +96,18 @@ run([], async (browser, out, step) => {
   await page.getByText('acme/site', { exact: true }).waitFor();
   out.source_after_set = await text();
   step('a source is set by a strong review');
-  await page.getByRole('button', { name: 'Stop following' }).click();
+  await setState(page, 'Following the branch or tag', 'On', 'Off');
   await agree('unfollow_review', false);
-  await page.getByText('Yes: the Hub deploys').waitFor({ state: 'detached' });
+  await stateShown(page, 'Following the branch or tag', 'Off');
   out.source_after_unfollow = await text();
+  // Turning it on sets the same source again: the Hub's page says it, and it
+  // is not agreed to here.
+  await setState(page, 'Following the branch or tag', 'Off', 'On');
+  await page.waitForURL(/\/auth\/review\//);
+  out.follow_review = await page.evaluate(() => document.body.innerText);
+  await page.goBack();
+  await idle();
+  await stateShown(page, 'Following the branch or tag', 'Off');
   step('following is turned off by a review');
   await page.getByRole('button', { name: 'Remove the source' }).click();
   await agree('clear_review', false);

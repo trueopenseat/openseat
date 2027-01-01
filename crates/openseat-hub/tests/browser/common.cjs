@@ -181,4 +181,45 @@ function screensOfSpace(page) {
   return page.evaluate(() => Array.from(document.querySelectorAll('nav.more a')).map((a) => a.textContent));
 }
 
-module.exports = { signedInVisit, openTab, partsOfSpace, screensOfSpace, spaceLink, browserName, run, watchConsole, cookies, endedByThePage, enter };
+// The control of a state that lasts (FE-43), by its legend. It is as the design
+// has it: the state `now` is chosen and is the only one named as current, and
+// Save cannot be used.
+async function stateShown(page, legend, now) {
+  const group = page.getByRole('group', { name: legend, exact: true });
+  await group.waitFor();
+  const save = page.getByRole('button', { name: 'Save: ' + legend, exact: true });
+  const marked = await group.locator('label:has(.now)').evaluateAll((all) => all.map((l) => l.querySelector('.nm').firstChild.textContent));
+  const chosen = await group.locator('label:has(:checked)').evaluateAll((all) => all.map((l) => l.querySelector('.nm').firstChild.textContent));
+  const seen = JSON.stringify({ marked, chosen, save: await save.isEnabled() });
+  if (seen !== JSON.stringify({ marked: [now], chosen: [now], save: false })) {
+    throw new Error(`${legend}: expected ${now} as the state the Hub has, seen ${seen}`);
+  }
+  return { group, save };
+}
+
+// Chooses another state and saves it. Until then the state the Hub has keeps its
+// mark, and going back to it takes the use of Save away again.
+async function setState(page, legend, now, next) {
+  const { group, save } = await stateShown(page, legend, now);
+  const radio = (title) => group.getByRole('radio', { name: new RegExp('^' + title + '( current)?( |$)') });
+  await radio(next).check();
+  if (!(await save.isEnabled())) throw new Error(`${legend}: Save cannot be used after ${next} was chosen`);
+  await radio(now).check();
+  await stateShown(page, legend, now);
+  await radio(next).check();
+  const marked = await group.locator('label:has(.now) .nm').evaluateAll((all) => all.map((n) => n.firstChild.textContent));
+  if (marked.join() !== now) throw new Error(`${legend}: ${marked} is marked, not ${now}`);
+  await save.click();
+}
+
+// Makes the Hub refuse one call, as it refuses a change that cannot be made.
+async function refuse(page, address) {
+  await page.route(address, (route) => (route.request().method() !== 'POST' ? route.continue() : route.fulfill({
+    status: 409,
+    headers: { 'access-control-allow-origin': '*' },
+    contentType: 'application/json',
+    body: JSON.stringify({ error: { code: 'conflict.revision', message: 'Refused by the test.' } }),
+  })));
+}
+
+module.exports = { stateShown, setState, refuse, signedInVisit, openTab, partsOfSpace, screensOfSpace, spaceLink, browserName, run, watchConsole, cookies, endedByThePage, enter };

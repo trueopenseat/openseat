@@ -12,7 +12,7 @@
 //   space      the name of the job space the person owns
 'use strict';
 
-const { run, watchConsole, endedByThePage, enter, spaceLink, openTab } = require('./common.cjs');
+const { setState, stateShown, refuse, run, watchConsole, endedByThePage, enter, spaceLink, openTab } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -105,7 +105,7 @@ run([], async (browser, out, step) => {
   await page.waitForURL(input.dashboard + '/**');
   await page.getByText('The change was made.').waitFor();
   await page.getByRole('heading', { name: 'Schedule', level: 2 }).waitFor();
-  await page.getByText('Pause the schedule').waitFor();
+  await stateShown(page, 'The schedule', 'Active');
   out.back_url = page.url();
   out.back_text = await view();
   out.back_storage = await page.evaluate(() => JSON.stringify(Object.assign({}, window.sessionStorage)));
@@ -114,13 +114,22 @@ run([], async (browser, out, step) => {
   await tab('Parameters', 'Parameters');
   out.note_gone = await page.evaluate(() => document.getElementById('note').innerText);
   await tab('Schedule', 'Schedule');
-  await page.getByRole('button', { name: 'Pause the schedule' }).click();
+  await setState(page, 'The schedule', 'Active', 'Paused');
   await page.getByText('The schedule is paused.').waitFor();
-  await page.getByRole('button', { name: 'Resume the schedule' }).waitFor();
+  await stateShown(page, 'The schedule', 'Paused');
+  // The keyboard is on the state that is now the current one.
+  out.paused_focus = await page.evaluate(() => document.activeElement.id);
   out.paused_text = await view();
-  await page.getByRole('button', { name: 'Resume the schedule' }).click();
-  await page.getByText('The schedule is resumed.').waitFor();
-  await page.getByRole('button', { name: 'Pause the schedule' }).waitFor();
+  await setState(page, 'The schedule', 'Paused', 'Active');
+  await page.getByText('The schedule is active.').waitFor();
+  await stateShown(page, 'The schedule', 'Active');
+  // A call that fails: the message says so, and the control is at the state the
+  // Hub has.
+  await refuse(page, '**/schedule/pause');
+  await setState(page, 'The schedule', 'Active', 'Paused');
+  await page.getByText(/Refused by the test/).first().waitFor();
+  await stateShown(page, 'The schedule', 'Active');
+  await page.unroute('**/schedule/pause');
   step('a schedule is paused and resumed');
   await page.getByRole('button', { name: 'Clear the schedule' }).click();
   await page.waitForURL(/\/auth\/review\//);
@@ -145,11 +154,13 @@ run([], async (browser, out, step) => {
   await page.getByRole('cell', { name: 'region', exact: true }).waitFor();
   await page.getByRole('cell', { name: 'apac', exact: true }).waitFor();
   out.params_text = await page.evaluate(() => document.getElementById('tab').innerText);
-  await page.getByRole('button', { name: /^Pause the schedule of the variant apac/ }).click();
-  await page.getByText('The schedule of the variant is paused.').waitFor();
-  await page.getByRole('button', { name: /^Resume the schedule of the variant apac/ }).waitFor();
-  await page.getByRole('button', { name: /^Resume the schedule of the variant apac/ }).click();
-  await page.getByText('The schedule of the variant is resumed.').waitFor();
+  const variant = 'The schedule of the variant apac';
+  await setState(page, variant, 'Active', 'Paused');
+  await page.getByText(variant + ' is paused.').waitFor();
+  await stateShown(page, variant, 'Paused');
+  await setState(page, variant, 'Paused', 'Active');
+  await page.getByText(variant + ' is active.').waitFor();
+  await stateShown(page, variant, 'Active');
   step('a variant\'s schedule is paused and resumed');
   const before = await page.evaluate(() => document.querySelector('#tab p[aria-live]').textContent);
   await page.getByRole('button', { name: /^Render now: the variant apac/ }).click();

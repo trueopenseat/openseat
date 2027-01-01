@@ -210,7 +210,7 @@ fn a_log_reader_sees_no_deploy_and_a_secrets_editor_sees_its_button() {
         ("versions", "Roll back"),
         ("settings", "Review the change"),
         ("secrets", "Review the change"),
-        ("access", "Make it public"),
+        ("access", "Save"),
         ("addresses", "Review adding the alias"),
         ("mail", "Review the change"),
     ];

@@ -173,7 +173,6 @@ async function scheduleTab(mine: number, body: HTMLElement, space: SpaceRow, nam
       );
       return;
     }
-    const paused = data.state === "paused";
     mount(
       holder,
       h(
@@ -185,8 +184,7 @@ async function scheduleTab(mine: number, body: HTMLElement, space: SpaceRow, nam
         h("dd", null, bdi(data.timezone)),
         h("dt", null, "Missed firings"),
         h("dd", null, data.missed === "run_once" ? "The newest runs, once" : "None of them runs"),
-        h("dt", null, "State"),
-        h("dd", null, stateMark(data.state), " ", scheduleStateWords(data.state)),
+        ...(edits && data.state !== "waiting" ? [] : fact("State", h("span", null, stateMark(data.state), " ", scheduleStateWords(data.state)))),
         h("dt", null, "Next firings"),
         h("dd", null, data.next.length === 0 ? "None" : h("ul", null, ...data.next.map((t) => h("li", null, visible(cut(t, 40)))))),
         h("dt", null, "Last firing"),
@@ -199,22 +197,12 @@ async function scheduleTab(mine: number, body: HTMLElement, space: SpaceRow, nam
         ),
       ),
       edits
+        ? scheduleState("The schedule", "schedule-state", data.state, path, "", message, async (answer) => draw(answer))
+        : null,
+      edits
         ? h(
             "div",
             { class: "actions" },
-            on(h("button", { type: "button" }, paused ? "Resume the schedule" : "Pause the schedule"), {
-              click: () => {
-                void (async () => {
-                  try {
-                    const answer = await send<ScheduleData>(path + (paused ? "/resume" : "/pause"), null);
-                    mount(message, paused ? "The schedule is resumed." : "The schedule is paused.");
-                    draw(answer);
-                  } catch (e) {
-                    mount(message, ...failureParts(e));
-                  }
-                })();
-              },
-            }),
             on(h("button", { type: "button" }, "Clear the schedule"), {
               click: () => {
                 void reviewChange(name, { kind: "schedule_clear" }, at, message);
@@ -240,6 +228,30 @@ async function scheduleTab(mine: number, body: HTMLElement, space: SpaceRow, nam
       stopped(holder, e);
     }
   }
+}
+
+// Whether a schedule starts runs, for a person who may say so. `query` names the
+// variant it is of, in a table. `done` draws it anew.
+function scheduleState(what: string, id: string, state: string, path: string, query: string, message: HTMLElement, done: (answer: ScheduleData) => Promise<void>): HTMLElement {
+  const small = query !== "";
+  return stateControl(
+    what,
+    id,
+    ["active", "paused"].map((s) => [s, s === "active" ? "Active" : "Paused", small ? "" : scheduleStateWords(s)]),
+    // A schedule that waits for a version is not paused.
+    state === "paused" ? state : "active",
+    async (value) => {
+      const pause = value === "paused";
+      try {
+        const answer = await send<ScheduleData>(path + (pause ? "/pause" : "/resume") + query, null);
+        mount(message, what + (pause ? " is paused." : " is active."));
+        await done(answer);
+      } catch (e) {
+        mount(message, ...failureParts(e));
+      }
+    },
+    small,
+  );
 }
 
 // The form that sets a schedule: its fields, a zone, and whether one missed
@@ -355,6 +367,7 @@ async function paramsTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       }
     }
   };
+  const changes = can(space, "space.schedule.edit");
   const drawVariants = async (): Promise<void> => {
     try {
       const answer = await call<VariantData[]>(base + "/variants");
@@ -378,13 +391,24 @@ async function paramsTab(mine: number, body: HTMLElement, space: SpaceRow, name:
                 v.schedule === null
                   ? "None"
                   : h(
-                      "span",
+                      "div",
                       null,
                       h("code", null, visible(cut(v.schedule.schedule, 100))),
                       " (",
                       bdi(v.schedule.timezone),
                       ") ",
-                      stateMark(v.schedule.state),
+                      changes && v.schedule.state !== "waiting" ? null : stateMark(v.schedule.state),
+                      changes
+                        ? scheduleState(
+                            "The schedule of the variant " + visible(cut(v.name, 60)),
+                            "variant-state-" + v.name,
+                            v.schedule.state,
+                            base + "/schedule",
+                            "?variant=" + encodeURIComponent(v.name),
+                            message,
+                            drawVariants,
+                          )
+                        : null,
                     ),
                 v.output === null
                   ? "No output yet"
@@ -396,7 +420,11 @@ async function paramsTab(mine: number, body: HTMLElement, space: SpaceRow, name:
                       ", " + when(v.output.published_at),
                     ),
                 addressLink(v.address),
-                variantActions(space, base, name, v, message, () => void drawVariants()),
+                can(space, "space.runs.start")
+                  ? on(h("button", { type: "button", "aria-label": "Render now: the variant " + visible(cut(v.name, 60)) }, "Render now"), {
+                      click: () => void startRun(name, { variant: v.name }, message),
+                    })
+                  : "",
               ]),
             ),
       );
@@ -412,47 +440,4 @@ async function paramsTab(mine: number, body: HTMLElement, space: SpaceRow, name:
 function valuesText(values: { [name: string]: unknown }): string {
   const keys = Object.keys(values).sort();
   return keys.length === 0 ? "None" : keys.map((k) => visible(cut(k, 60)) + " = " + valueText(values[k])).join(", ");
-}
-
-// Render a variant now, and pause or resume its schedule: what the dashboard's
-// token may do about a variant, for a person who may. Its values and its
-// schedule are in the project file.
-function variantActions(space: SpaceRow, base: string, name: string, variant: VariantData, message: HTMLElement, redraw: () => void): HTMLElement {
-  const query = "?variant=" + encodeURIComponent(variant.name);
-  const buttons: Kid[] = [];
-  if (can(space, "space.runs.start")) {
-    buttons.push(
-      on(h("button", { type: "button", "aria-label": "Render now: the variant " + visible(cut(variant.name, 60)) }, "Render now"), {
-        click: () => {
-          void startRun(name, { variant: variant.name }, message);
-        },
-      }),
-    );
-  }
-  if (variant.schedule !== null && can(space, "space.schedule.edit")) {
-    const paused = variant.schedule.state === "paused";
-    buttons.push(
-      on(
-        h(
-          "button",
-          { type: "button", "aria-label": (paused ? "Resume" : "Pause") + " the schedule of the variant " + visible(cut(variant.name, 60)) },
-          paused ? "Resume" : "Pause",
-        ),
-        {
-          click: () => {
-            void (async () => {
-              try {
-                await send<ScheduleData>(base + "/schedule/" + (paused ? "resume" : "pause") + query, null);
-                mount(message, "The schedule of the variant is " + (paused ? "resumed." : "paused."));
-                redraw();
-              } catch (e) {
-                mount(message, ...failureParts(e));
-              }
-            })();
-          },
-        },
-      ),
-    );
-  }
-  return h("div", { class: "actions" }, ...buttons);
 }

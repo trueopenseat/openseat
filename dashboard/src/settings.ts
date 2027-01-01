@@ -7,8 +7,9 @@
 // any storage of the browser, and the API never gives one back.
 
 // A setting the screen changes, by its key: the kind of value it takes, which
-// is how the dashboard words it for the Hub, and what to type for it.
-type SettingKind = "count" | "text" | "number" | "flag";
+// is how the dashboard words it for the Hub, and what to type for it. For a
+// `flag` and a `pick` the hint is the list of its states.
+type SettingKind = "count" | "text" | "number" | "flag" | "pick";
 
 interface SettingKey {
   key: string;
@@ -44,12 +45,12 @@ const SETTING_KEYS: SettingKey[] = [
   { key: "retention.runs_kept", kind: "count", hint: "a number", strong: false },
   { key: "retention.outputs_kept", kind: "count", hint: "a number", strong: false },
   { key: "job.run_timeout", kind: "text", hint: "a time, such as 1h", strong: false },
-  { key: "job.concurrency", kind: "text", hint: "skip, queue or allow", strong: false },
+  { key: "job.concurrency", kind: "pick", hint: "skip queue allow", strong: false },
   { key: "job.retries", kind: "count", hint: "a number", strong: false },
-  { key: "resources.network", kind: "text", hint: "allow or deny", strong: true },
-  { key: "session.identity", kind: "text", hint: "header or start", strong: true },
-  { key: "session.pass_authorization", kind: "flag", hint: "", strong: true },
-  { key: "compat.connect_identity", kind: "flag", hint: "", strong: true },
+  { key: "resources.network", kind: "pick", hint: "allow deny", strong: true },
+  { key: "session.identity", kind: "pick", hint: "header start", strong: true },
+  { key: "session.pass_authorization", kind: "flag", hint: "On Off", strong: true },
+  { key: "compat.connect_identity", kind: "flag", hint: "On Off", strong: true },
 ];
 
 const ENV_PREFIX = "launch.env.";
@@ -188,22 +189,25 @@ async function settingsTab(mine: number, body: HTMLElement, space: SpaceRow, nam
 function settingRow(k: SettingKey, now: unknown, change: boolean, name: string, at: string, message: HTMLElement): Kid[] {
   const label = visible(k.key);
   const shown = h("code", null, k.key + (k.strong ? " *" : ""));
-  const current = now === undefined ? "Default" : h("code", null, valueText(now));
+  const state = now === undefined ? "" : k.kind === "flag" ? (now === true ? "On" : "Off") : valueText(now);
+  const current = now === undefined ? "Default" : h("code", null, state);
   if (!change) {
     return [shown, current, "", ""];
   }
   const buttons: Kid[] = [];
   let input: HTMLElement | null = null;
-  if (k.kind === "flag") {
-    for (const enable of [true, false]) {
-      buttons.push(
-        on(h("button", { type: "button", "aria-label": (enable ? "Turn on " : "Turn off ") + label }, enable ? "Turn on" : "Turn off"), {
-          click: () => {
-            void reviewChange(name, { kind: "settings", settings: nestedSetting(k.key, enable) }, at, message);
-          },
-        }),
-      );
-    }
+  if (k.kind === "flag" || k.kind === "pick") {
+    // What the default comes to is not in the Hub's answer: an unset key shows
+    // "Default" as its state, and no guess.
+    const states = k.hint.split(" ").map((v): Choice => [v, v, ""]);
+    input = stateControl(
+      "Value of " + label,
+      "set-" + k.key,
+      now === undefined ? [["", "Default", ""], ...states] : states,
+      state,
+      (v) => reviewChange(name, { kind: "settings", settings: nestedSetting(k.key, k.kind === "flag" ? v === "On" : v) }, at, message),
+      true,
+    );
   } else {
     const field = h("input", { type: "text", placeholder: k.hint, "aria-label": "New value of " + label });
     input = field;

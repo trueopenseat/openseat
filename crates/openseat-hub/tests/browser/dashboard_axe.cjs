@@ -143,8 +143,8 @@ run([], async (browser, out, step) => {
         // Administration, and the screens that say no.
         for (const part of ADMIN_PARTS) await seen('#/admin/' + part);
         // The Integrations screen with its panels open: each service of the
-        // add panel, with problems shown, after discovery, and Manage; and the
-        // attach form of a space.
+        // add panel, with problems shown, after discovery, and Edit; and the
+        // question of a job's Integrations.
         await go(page, '#/admin/integrations');
         await page.getByRole('button', { name: 'Add an integration', exact: true }).click();
         for (const service of ['github', 'gitlab', 'oauth2']) {
@@ -165,11 +165,12 @@ run([], async (browser, out, step) => {
         await page.locator('#new-integration-offered-email').waitFor();
         await axe('#/admin/integrations (add, after discovery)');
         await page.getByRole('button', { name: 'Cancel', exact: true }).click();
-        await page.getByRole('button', { name: 'Manage gh', exact: true }).click();
-        await axe('#/admin/integrations (manage)');
-        await go(page, '#/spaces/' + input.service + '/integrations');
-        await page.getByText('Attach an integration', { exact: true }).click();
-        await axe('#/spaces/service/integrations (attach form)');
+        await page.getByRole('button', { name: 'Edit gh', exact: true }).click();
+        await axe('#/admin/integrations (edit)');
+        await go(page, '#/spaces/' + input.job + '/integrations');
+        await page.getByRole('button', { name: /^Connect / }).first().click();
+        await page.getByRole('group', { name: 'Whose account does the application use?' }).waitFor();
+        await axe('#/spaces/job/integrations (whose account)');
         // The person's tokens, and what one of them can do now.
         await seen('#/tokens');
         await page.getByText('What it can do now', { exact: true }).first().click();

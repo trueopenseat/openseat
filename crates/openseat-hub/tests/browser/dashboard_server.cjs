@@ -13,7 +13,7 @@
 //   secret     the client secret typed into the form
 'use strict';
 
-const { run, watchConsole } = require('./common.cjs');
+const { setState, stateShown, run, watchConsole } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -77,6 +77,8 @@ run([], async (browser, out, step) => {
   out.fields_gitlab = await fieldsOf();
   await page.locator('#new-integration-service-oauth2').check();
   out.fields_oauth2 = await fieldsOf();
+  const advanced = page.locator('#integration-panel details');
+  out.advanced_closed = !(await advanced.evaluate((d) => d.open));
   step('choosing a service shows only its fields');
 
   // ---- the redirect address follows the name ---------------------------------
@@ -107,6 +109,8 @@ run([], async (browser, out, step) => {
       error: document.getElementById(i.id + '-err').innerText,
     })));
   out.posts_before_problem_ok = out.posts.length;
+  out.advanced_with_faults = await advanced.evaluate((d) => d.open);
+  await advanced.locator('summary').click();
   step('problems are shown under their fields');
 
   // ---- discovery: the Hub refuses an address, and nothing changes ----------
@@ -170,6 +174,7 @@ run([], async (browser, out, step) => {
   out.offered = await page.locator('#new-integration-offered-read').isVisible();
   out.discover_error_cleared = await page.locator('#new-integration-discover-err').isHidden();
   out.credentials_note = await page.locator('#new-integration-creds').innerText();
+  out.advanced_after_discovery = await advanced.evaluate((d) => d.open);
   // A second discovery empties what its answer leaves out, and offers its own scopes.
   answerNo = 2;
   await page.locator('#new-integration-discover').fill('https://other.example.test');
@@ -184,6 +189,7 @@ run([], async (browser, out, step) => {
     offered_read: await page.locator('#new-integration-offered-read').count(),
     message: await page.locator('#integration-panel #new-integration-find-note').innerText(),
   };
+  out.advanced_after_poor_discovery = await advanced.evaluate((d) => d.open);
   answerNo = 1;
   await page.locator('#new-integration-discover').fill('https://git.example.test');
   await page.locator('#new-integration-find').click();
@@ -212,7 +218,7 @@ run([], async (browser, out, step) => {
   step('an integration is registered by a review that does not show its secret');
 
   // ---- a change --------------------------------------------------------------
-  const manage = page.getByRole('button', { name: 'Manage corp-git', exact: true });
+  const manage = page.getByRole('button', { name: 'Edit corp-git', exact: true });
   await manage.click();
   out.manage_panel = await view();
   out.manage_redirect = await page.locator('#manage-redirect').inputValue();
@@ -268,19 +274,24 @@ run([], async (browser, out, step) => {
   // ---- backends --------------------------------------------------------------
   await part('Backends', 'Backends');
   out.backends_screen = await view();
-  await page.getByRole('button', { name: 'Close ' + input.backend }).click();
-  await page.getByText(/is the default backend/).first().waitFor();
-  out.default_close_refused = await view();
-  step('closing the default backend is refused when prepared');
-  await page.getByRole('button', { name: 'Stop ' + input.backend }).click();
+  const state = 'State of ' + input.backend;
+  const closed = page.getByRole('group', { name: state, exact: true }).getByRole('radio', { name: /^Closed/ });
+  out.default_close_disabled = await closed.isDisabled();
+  out.default_close_why = await page.locator('label').filter({ has: closed }).innerText();
+  step('the default backend cannot be closed, and the state says why');
+  await setState(page, state, 'Open', 'Stopped');
   await agree('stop_review', input.backend);
   await back();
-  await page.getByRole('cell', { name: 'stopped', exact: true }).waitFor();
+  await stateShown(page, state, 'Stopped');
+  // A stop that failed in part is made again.
+  await page.getByRole('button', { name: 'Stop again: ' + input.backend, exact: true }).click();
+  await agree('stop_again_review', input.backend);
+  await back();
   step('a backend is stopped by a review');
-  await page.getByRole('button', { name: 'Open ' + input.backend }).click();
+  await setState(page, state, 'Stopped', 'Open');
   await agree('open_review', input.backend);
   await back();
-  await page.getByRole('cell', { name: 'open', exact: true }).waitFor();
+  await stateShown(page, state, 'Open');
   step('a backend is opened by a review');
 
   // ---- the reads -------------------------------------------------------------

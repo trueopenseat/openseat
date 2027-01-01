@@ -520,6 +520,7 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
         text("paused_text").contains("Firings do not happen"),
         "{seen}"
     );
+    assert_eq!(seen["paused_focus"], "schedule-state-paused", "{seen}");
     assert!(
         text("clear_review_text")
             .contains("is cleared, so the space no longer starts runs by itself"),
@@ -721,7 +722,8 @@ fn the_dashboard_shows_addresses_a_source_and_mail_and_changes_them_by_reviews()
     );
     let shown = text("source_after_set");
     assert!(
-        shown.contains("acme/site") && shown.contains("Yes: the Hub deploys when the ref moves"),
+        shown.contains("acme/site")
+            && shown.contains("the Hub deploys whenever the branch or tag moves"),
         "{shown}"
     );
     assert!(
@@ -730,9 +732,15 @@ fn the_dashboard_shows_addresses_a_source_and_mail_and_changes_them_by_reviews()
         "{seen}"
     );
     assert!(
-        !text("source_after_unfollow").contains("Stop following"),
+        text("source_after_unfollow").contains("a person turned it off"),
         "{seen}"
     );
+    assert!(
+        text("follow_review").contains("The space is given the Git source")
+            && text("follow_review").contains("Type your password again"),
+        "{seen}"
+    );
+    assert!(text("primary_review").contains("nightly-two"), "{seen}");
     assert!(
         text("clear_review").contains("is removed") && !text("clear_review").contains("password"),
         "{seen}"
@@ -1103,6 +1111,7 @@ fn the_dashboard_asks_an_administrator_to_sign_in_again_and_changes_users_and_gr
         "{seen}"
     );
     assert_eq!(seen["own_row_buttons"], 0, "{seen}");
+    // Save, Change the role, Reset password.
     assert!(seen["other_row_buttons"].as_i64().unwrap() >= 3, "{seen}");
     assert_eq!(seen["refused_here"], true, "{seen}");
     assert_eq!(seen["other_links"], 0, "{seen}");
@@ -1385,7 +1394,7 @@ fn the_dashboard_changes_integrations_and_backends_by_reviews_and_reads_the_serv
     assert_eq!(
         seen["manage_redirect"],
         format!("{}/auth/integrations/corp-git/callback", hub.origin()),
-        "the redirect address to register is shown by Manage: {seen}"
+        "the redirect address to register is shown by Edit: {seen}"
     );
     assert!(
         text("delete_area").contains("every space source that uses it"),
@@ -1397,8 +1406,8 @@ fn the_dashboard_changes_integrations_and_backends_by_reviews_and_reads_the_serv
         "{seen}"
     );
     assert_eq!(seen["panel_focus"], "Add an integration", "{seen}");
-    assert_eq!(seen["manage_focus"], "Manage Corp Git", "{seen}");
-    assert_eq!(seen["focus_back"], "Manage corp-git", "{seen}");
+    assert_eq!(seen["manage_focus"], "Edit Corp Git", "{seen}");
+    assert_eq!(seen["focus_back"], "Edit corp-git", "{seen}");
     // Choosing a service shows only the fields of that service.
     let field = |key: &str, name: &str| seen[key][name].as_bool().unwrap();
     assert!(
@@ -1414,9 +1423,15 @@ fn the_dashboard_changes_integrations_and_backends_by_reviews_and_reads_the_serv
         "{seen}"
     );
     assert!(
-        field("fields_oauth2", "authorize") && field("fields_oauth2", "discover"),
+        !field("fields_oauth2", "authorize") && field("fields_oauth2", "discover"),
         "{seen}"
     );
+    // What few need is under Advanced: open only for a fault, or for what is
+    // still to be filled in.
+    assert_eq!(seen["advanced_closed"], true, "{seen}");
+    assert_eq!(seen["advanced_with_faults"], true, "{seen}");
+    assert_eq!(seen["advanced_after_discovery"], false, "{seen}");
+    assert_eq!(seen["advanced_after_poor_discovery"], true, "{seen}");
     assert!(
         field("fields_oauth2", "kind") && !field("fields_oauth2", "base"),
         "{seen}"
@@ -1520,13 +1535,13 @@ fn the_dashboard_changes_integrations_and_backends_by_reviews_and_reads_the_serv
             "id_field": "",
             "name_field": "",
             "offered_read": 0,
-            "message": "Filled in from https://other.example.test: 2 fields, 1 scope offered. Check them, then review and create.",
+            "message": "Filled in from https://other.example.test: 2 fields, 1 scope offered. It did not give every address: fill in the rest under Advanced.",
         }),
         "what the second answer leaves out is emptied: {seen}"
     );
     assert_eq!(
         seen["step_headings"],
-        json!({"panel": 1, "steps": 6}),
+        json!({"panel": 1, "steps": 4}),
         "{seen}"
     );
     assert_eq!(
@@ -1551,8 +1566,9 @@ fn the_dashboard_changes_integrations_and_backends_by_reviews_and_reads_the_serv
         text("backends_screen").contains("The default backend."),
         "{seen}"
     );
+    assert_eq!(seen["default_close_disabled"], true, "{seen}");
     assert!(
-        text("default_close_refused").contains("default backend"),
+        text("default_close_why").contains("default backend"),
         "{seen}"
     );
     assert!(text("nodes_screen").contains("(this node)"), "{seen}");
@@ -2112,6 +2128,10 @@ fn the_dashboard_changes_settings_secrets_access_integrations_and_rolls_back_by_
         "{seen}"
     );
 
+    // A switch that is not set: Default, On and Off, and nothing to return from.
+    assert_eq!(seen["flag_states"], 3, "{seen}");
+    assert_eq!(seen["flag_return"], 0, "{seen}");
+
     // Secrets: strong; the value is on no page, address or storage; only the
     // one call that prepared the review carried it.
     let review = text("secret_review");
@@ -2208,18 +2228,16 @@ fn the_dashboard_changes_settings_secrets_access_integrations_and_rolls_back_by_
             && text("attach_review").contains("Type your password again"),
         "{seen}"
     );
-    assert_eq!(seen["attach_as_service_disabled"], true, "{seen}");
-    assert_eq!(seen["attach_as_viewer_checked"], true, "{seen}");
-    assert_eq!(seen["attach_as_owner_disabled"], true, "{seen}");
     assert!(
-        text("attach_as_owner_help").contains("only a job can use its owner's token"),
+        text("attach_review").contains("for its viewers"),
+        "{seen}"
+    );
+    assert!(
+        text("row_before").contains("Not connected")
+            && text("row_before").contains("Each viewer's own"),
         "{seen}"
     );
     assert!(text("integrations_after").contains("gh"), "{seen}");
-    assert!(
-        text("integrations_before").contains("No integration"),
-        "{seen}"
-    );
 
     // Nothing but reviews, and the token's own exchange, was asked of the Hub;
     // every outcome was shown on the part that made the review.
@@ -2576,7 +2594,7 @@ fn an_empty_list_says_why_and_what_to_do() {
     );
     assert_eq!(
         first("tab_integrations")["text"],
-        "No integration is attached to the space. | Attach one here, or with openseat integrations attach.",
+        "This Hub has no integration. | An administrator of the Hub adds them.",
         "{seen}"
     );
     assert_eq!(

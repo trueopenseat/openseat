@@ -58,7 +58,7 @@ run([], async (browser, out, step) => {
   }
   const { context, page } = await look('admin');
   await page.goto(input.dashboard + '/#/admin/integrations');
-  await page.getByRole('button', { name: 'Manage gh', exact: true }).click();
+  await page.getByRole('button', { name: 'Edit gh', exact: true }).click();
   const panel = page.locator('#view section.panel');
   await panel.waitFor();
   out.manage = await panel.innerText();

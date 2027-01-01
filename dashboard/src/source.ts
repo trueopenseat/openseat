@@ -65,14 +65,8 @@ async function sourceTab(mine: number, body: HTMLElement, space: SpaceRow, name:
         h("dd", null, bdi(data.path)),
         h("dt", null, "Set by"),
         h("dd", null, bdi(data.set_by), " ", when(data.set_at)),
-        h("dt", null, "Following"),
-        h(
-          "dd",
-          null,
-          data.follow
-            ? "Yes: the Hub deploys when the ref moves, with the account of the person who set it."
-            : "No" + (data.stopped_reason ? ". It stopped because " + stopWords(data.stopped_reason) + "." : "."),
-        ),
+        ...(change ? [] : fact("Following", data.follow ? "On: " + FOLLOWS + " with the account of the person who set it." : "Off")),
+        ...(data.follow || !data.stopped_reason ? [] : fact("Following stopped because", stopWords(data.stopped_reason))),
         h(
           "dt",
           null,
@@ -91,17 +85,11 @@ async function sourceTab(mine: number, body: HTMLElement, space: SpaceRow, name:
             : "Nothing yet",
         ),
       ),
+      change ? followControl(name, at, data, message) : null,
       change
         ? h(
             "div",
             { class: "actions" },
-            data.follow
-              ? on(h("button", { type: "button" }, "Stop following"), {
-                  click: () => {
-                    void reviewChange(name, { kind: "source_unfollow" }, at, message);
-                  },
-                })
-              : null,
             on(h("button", { type: "button" }, "Remove the source"), {
               click: () => {
                 void reviewChange(name, { kind: "source_clear" }, at, message);
@@ -128,6 +116,24 @@ async function sourceTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       stopped(holder, e);
     }
   }
+}
+
+const FOLLOWS = "the Hub deploys whenever the branch or tag moves,";
+
+// Whether the space follows its source. Turning it on is setting the same
+// source again, by the person who asks: the Hub has no other way to it.
+function followControl(name: string, at: string, data: SourceData, message: HTMLElement): HTMLElement {
+  const { integration, repository, ref, path, follow } = data;
+  return stateControl(
+    "Following the branch or tag",
+    "source-following",
+    [
+      ["on", "On", FOLLOWS + (follow ? " with the account of the person who set it." : " with your account. This sets the source again, in your name.")],
+      ["off", "Off", "Nothing is deployed by itself."],
+    ],
+    follow ? "on" : "off",
+    (value) => reviewChange(name, value === "off" ? { kind: "source_unfollow" } : { kind: "source_set", integration, repository, ref, path, follow: true }, at, message),
+  );
 }
 
 // The form that sets a source. The integration is named, as on the command
