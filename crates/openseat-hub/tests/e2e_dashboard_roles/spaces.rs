@@ -26,6 +26,51 @@ fn two_versions(hub: &PlainHub, space: openseat_types::id::SpaceId) {
     });
 }
 
+/// Three jobs that `pub-owner` can deploy to: one with nothing connected, one
+/// with `gh` connected for viewers, and one of a galaxy of theirs.
+fn jobs(hub: &PlainHub) {
+    use openseat_store::model::{Attachment, Owner, SpaceKind};
+    use openseat_store::repo::{IntegrationRepo, SpaceRepo, UserRepo};
+    use openseat_types::api::hub_socket::AttachedAs;
+    for name in ["nightly", "hourly", "shared-job"] {
+        let id = hub.add_space(name, "pub-owner", Visibility::Private, None, "script", 1);
+        hub.runtime.block_on(async {
+            let store = &hub.app.store;
+            let mut row = store.space(id).await.unwrap().unwrap();
+            row.kind = SpaceKind::Job;
+            store.update_space(&row).await.unwrap();
+            if name == "hourly" {
+                let owner = store.user_by_name("pub-owner").await.unwrap().unwrap();
+                let gh = store.integration_by_name("gh").await.unwrap().unwrap();
+                let attachment = Attachment {
+                    space_id: id,
+                    integration_id: gh.id,
+                    attached_as: AttachedAs::Viewer,
+                    attached_by: owner.id,
+                    attached_at: crate::plain_hub::T0,
+                };
+                store
+                    .put_attachment(&attachment, Owner::User(owner.id))
+                    .await
+                    .unwrap();
+            }
+        });
+    }
+    for (path, body) in [
+        (
+            "/api/v1/galaxies",
+            json!({"name": "analytics", "title": "Analytics", "owner": "pub-owner"}),
+        ),
+        (
+            "/api/v1/galaxies/analytics/spaces/shared-job/adopt",
+            json!({}),
+        ),
+    ] {
+        let made = hub.api("POST", path, Some(&hub.admin), Some(&body.to_string()));
+        assert!(made.status < 300, "{path}: {}", made.text());
+    }
+}
+
 fn holds(list: &Value, word: &str) -> bool {
     list.as_array().unwrap().iter().any(|v| v == word)
 }
@@ -73,6 +118,14 @@ fn a_log_reader_sees_no_deploy_and_a_secrets_editor_sees_its_button() {
         1,
     );
     two_versions(&hub, sales);
+    hub.runtime
+        .block_on(async {
+            use openseat_store::conformance::integrations::integration;
+            use openseat_store::repo::IntegrationRepo;
+            hub.app.store.insert_integration(&integration("gh")).await
+        })
+        .unwrap();
+    jobs(&hub);
     let roles: [(&str, &[&str]); 3] = [
         (
             "log-reader",
@@ -210,7 +263,7 @@ fn a_log_reader_sees_no_deploy_and_a_secrets_editor_sees_its_button() {
         ("versions", "Roll back"),
         ("settings", "Review the change"),
         ("secrets", "Review the change"),
-        ("access", "Make it public"),
+        ("access", "Save"),
         ("addresses", "Review adding the alias"),
         ("mail", "Review the change"),
     ];
@@ -240,7 +293,7 @@ fn a_log_reader_sees_no_deploy_and_a_secrets_editor_sees_its_button() {
             );
         }
     }
-    let attach = "Review attaching it";
+    let attach = "Connect";
     assert!(
         holds(&seen["owner"]["integrations"]["buttons"], attach),
         "{seen:#}"
@@ -250,12 +303,48 @@ fn a_log_reader_sees_no_deploy_and_a_secrets_editor_sees_its_button() {
         json!([]),
         "{seen:#}"
     );
+    // A job has no viewer: its owner connects their own account, and is told
+    // before the click what that approves.
+    let jobs = &seen["jobs"];
+    let nightly = &jobs["nightly"];
+    assert_eq!(nightly["buttons"], json!(["Connect"]), "{seen:#}");
+    for words in [
+        "The owner's, in the runs of this job",
+        "Connecting it approves the state of the space that you see now.",
+        "Not connected",
+    ] {
+        assert!(says(nightly, words), "{words}: {seen:#}");
+    }
+    let review = seen["job_review"].as_str().unwrap();
+    assert!(
+        review.contains("nightly") && review.contains("owner"),
+        "{seen:#}"
+    );
+    // One connected for viewers stays, and can be disconnected.
+    let hourly = &jobs["hourly"];
+    assert_eq!(hourly["buttons"], json!(["Disconnect"]), "{seen:#}");
+    for words in ["Each viewer's own", "its runs get no token this way."] {
+        assert!(says(hourly, words), "{words}: {seen:#}");
+    }
+    // In a galaxy nobody is the owner, so nothing can be connected, and no
+    // administrator could do it.
+    let shared = &jobs["shared-job"];
+    assert_eq!(shared["buttons"], json!([]), "{seen:#}");
+    assert!(
+        says(shared, "so it can only use a shared account.")
+            && !says(shared, "An administrator of the Hub connects it."),
+        "{seen:#}"
+    );
+
     // The Hub asks the owner for `space.deploy` too, to prepare the review.
     let bounded = &seen["bounded"]["integrations"];
     assert_eq!(bounded["buttons"], json!([]), "{seen:#}");
     assert_eq!(bounded["forms"], json!([]), "{seen:#}");
     assert!(
-        says(bounded, "does not let you attach or detach an integration."),
+        says(
+            bounded,
+            "does not let you connect or disconnect an integration."
+        ),
         "{seen:#}"
     );
 

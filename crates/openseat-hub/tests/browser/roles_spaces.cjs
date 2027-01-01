@@ -90,6 +90,18 @@ run([], async (browser, out, step) => {
     ['addresses', 'Addresses'], ['integrations', 'Integrations'], ['mail', 'Mail'],
   ];
   const owner = await look('owner', all);
+  // Jobs: a run has no viewer. One of the owner's that is not connected, one
+  // connected for viewers, and one of a galaxy.
+  const jobs = {};
+  for (const name of ['nightly', 'hourly', 'shared-job']) {
+    jobs[name] = await go(owner.page, 'integrations', 'Integrations', name);
+  }
+  out.jobs = jobs;
+  await go(owner.page, 'integrations', 'Integrations', 'nightly');
+  await owner.page.getByRole('button', { name: 'Connect GitHub', exact: true }).click();
+  await owner.page.waitForURL(/\/auth\/review\//);
+  out.job_review = await owner.page.evaluate(() => document.body.innerText);
+  step('the integrations of jobs');
   await owner.context.close();
   const bounded = await look('bounded', [['integrations', 'Integrations']], input.own);
   await bounded.context.close();

@@ -113,16 +113,6 @@ function flag(c: Ctl, text: string | null): void {
   setAria(c.input, "aria-describedby", help + c.id + "-err");
 }
 
-// A group of radio buttons that choose one of `choices` (value, title, help).
-function choices(legend: string, group: string, choice: [string, string, string][], now: string, chosen: (value: string) => void): HTMLElement {
-  const rows = choice.map(([value, title, line]) => {
-    const radio = h("input", { type: "radio", name: group, id: group + "-" + value, checked: value === now }) as HTMLInputElement;
-    on(radio, { input: () => chosen(value) });
-    return h("label", { class: "choice" }, radio, h("span", null, h("span", { class: "nm" }, title), line === "" ? null : h("span", { class: "help" }, line)));
-  });
-  return h("fieldset", null, h("legend", null, legend), ...rows);
-}
-
 // An address that is https, with a host.
 function httpsProblem(text: string): string | null {
   try {
@@ -208,25 +198,36 @@ async function integrationsScreen(mine: number, body: HTMLElement): Promise<void
   }
 }
 
+// The service an integration is for: where it is, when the template alone does
+// not say that.
 function serviceName(i: IntegrationRow): string {
-  return i.template === "github" ? "GitHub" : i.template === "gitlab" ? "GitLab" : "OAuth 2";
+  if (i.template === "github") {
+    return "GitHub";
+  }
+  const where = i.template === "gitlab" ? i.base_url : i.endpoints?.authorize_url;
+  const host = where === undefined || httpsProblem(where) !== null ? "" : visible(cut(new URL(where).host, 80));
+  return i.template === "gitlab" ? (host === "gitlab.com" || host === "" ? "GitLab" : "GitLab at " + host) : host === "" ? "OAuth 2 service" : "OAuth 2 service at " + host;
+}
+
+function whoseAccount(kind: string): string {
+  return kind === "service" ? "One shared account of the Hub" : "Each person's own account";
 }
 
 function integrationsTable(rows: IntegrationRow[], at: string, panel: HTMLElement): HTMLElement {
-  const head = ["Name", "Service", "Who connects"];
+  const head = ["Name", "Service", "Whose account it uses"];
   const shown = rows.some((i) => i.connections !== undefined);
   return table(
-    shown ? [...head, "Connections", "Manage"] : [...head, "Manage"],
+    shown ? [...head, "Connections", "Action"] : [...head, "Action"],
     rows.map((i) => {
-      const manage = on(h("button", { type: "button", "aria-label": "Manage " + visible(cut(i.name, 60)) }, "Manage"), {
-        click: () => openPanel(panel, managePanel(i, at, () => closePanel(panel, manage))),
+      const edit = on(h("button", { type: "button", "aria-label": "Edit " + visible(cut(i.name, 60)) }, "Edit"), {
+        click: () => openPanel(panel, managePanel(i, at, () => closePanel(panel, edit))),
       });
       return [
         h("span", null, h("span", { class: "nm" }, bdi(i.display_name)), h("span", { class: "mt" }, bdi(i.name))),
         serviceName(i),
-        i.kind === "service" ? "One shared identity" : "Each user their own",
+        whoseAccount(i.kind),
         ...(shown ? [i.connections === undefined ? "" : String(i.connections)] : []),
-        manage,
+        edit,
       ];
     }),
   );
@@ -240,7 +241,6 @@ function managePanel(i: IntegrationRow, at: string, close: () => void): HTMLElem
   const [redirect] = copyField("Redirect address", "manage-redirect", i.redirect_uri, copied);
   const e = i.endpoints;
   const facts: [string, string | undefined][] = [
-    ["Client id", i.client_id],
     ["Address of the GitLab", i.base_url],
     ["Authorization address", e?.authorize_url],
     ["Token address", e?.token_url],
@@ -249,6 +249,7 @@ function managePanel(i: IntegrationRow, at: string, close: () => void): HTMLElem
     ["Field holding the account id", e?.account_id_field],
     ["Field holding the account name", e?.account_name_field],
   ];
+  const given = facts.flatMap(([k, v]) => (v === undefined ? [] : fact(k, bdi(v))));
   const display = control("Display name", "manage-display", "text", null, i.display_name);
   const scopes = control("Scopes", "manage-scopes", "text", "Separated by spaces. Changing them makes every user connect again.", i.scopes.join(" "));
   const secret = control("Replace the client secret", "manage-secret", "password", "Leave empty to keep the current one. The Hub seals the new one and never shows it.");
@@ -276,17 +277,18 @@ function managePanel(i: IntegrationRow, at: string, close: () => void): HTMLElem
   });
   return h(
     "section",
-    { class: "card panel", "aria-label": "Manage " + visible(cut(i.name, 60)) },
-    h("h3", null, "Manage ", bdi(i.display_name)),
+    { class: "card panel", "aria-label": "Edit " + visible(cut(i.name, 60)) },
+    h("h3", null, "Edit ", bdi(i.display_name)),
+    h("dl", null, ...fact("Service", serviceName(i)), ...fact("Whose account it uses", whoseAccount(i.kind)), ...fact("Client id", bdi(i.client_id))),
+    given.length === 0 ? null : h("details", null, h("summary", null, "Advanced: addresses"), h("dl", null, ...given)),
+    h("p", { class: "help" }, "These cannot change: delete the integration and add it again for another service or client id."),
     redirect,
     copied,
-    h("p", { class: "help" }, "Enter the redirect address at the service."),
-    h("dl", null, ...facts.flatMap(([k, v]) => (v === undefined ? [] : [h("dt", null, k), h("dd", null, bdi(v))]))),
-    h("p", { class: "help" }, "These cannot change: delete the integration and add it again for other addresses."),
+    h("p", { class: "help" }, "The redirect address is the one to enter at the service."),
     h("h4", null, "Change"),
+    secret.box,
     display.box,
     scopes.box,
-    secret.box,
     h("p", { class: "actions" }, change, on(h("button", { type: "button" }, "Close"), { click: close })),
     message,
     h("h4", null, "Delete"),
@@ -304,14 +306,14 @@ function addPanel(at: string, close: () => void): HTMLElement {
   let service = "github";
   let kind = "user";
   const c = (label: string, id: string, help: string | null, type: "text" | "password" = "text"): Ctl => control(label, "new-integration-" + id, type, help);
-  const name = c("Name", "name", "Lower-case letters, digits and -, beginning with a letter, at most 40.");
+  const name = c("Name", "name", "A short name for the Hub, such as github. It becomes a part of the redirect address. Lower-case letters, digits and -, at most 40.");
   const display = c("Display name (optional)", "display", "Shown on pages. The name, if left empty.");
   const [redirectBox, redirect, copy] = copyField("Redirect address", "new-integration-redirect", redirectFor(""), copied);
   const hint = h("p", { class: "help" });
   const clientId = c("Client id", "client", null);
   const secret = c("Client secret", "secret", "The Hub seals it and never shows it again.", "password");
   const base = c("Address of your GitLab", "base", "Leave empty for GitLab.com.");
-  const discover = c("Discovery address", "discover", "The issuer, or the address of its metadata document. Optional.");
+  const discover = c("Discovery address", "discover", "The issuer, or the address of its metadata document. The Hub reads the service's addresses there. Without one, give them under Advanced.");
   const authorize = c("Authorization address", "authorize", null);
   const token = c("Token address", "token", null);
   const userinfo = c("User-info address (optional)", "userinfo", "Where the Hub reads whose account it is. Needed when each user connects their own.");
@@ -322,12 +324,13 @@ function addPanel(at: string, close: () => void): HTMLElement {
   const offered = h("div", { hidden: true });
   const creds = h("p", { class: "help", id: "new-integration-creds" });
   const find = on(h("button", { type: "button", id: "new-integration-find" }, "Fill in from the service"), { click: () => void discovery() }) as HTMLButtonElement;
-  const who = choices("Who connects", "new-integration-kind", [["user", "Each user connects their own account", ""], ["service", "One shared identity for the Hub (client credentials)", ""]], kind, (v) => {
+  const who = choices("Whose account does it use?", "new-integration-kind", [["user", whoseAccount("user"), "People connect it themselves."], ["service", whoseAccount("service"), "The Hub gets a token with the client id and secret alone (client credentials)."]], kind, (v) => {
     kind = v;
   });
-  const stepHead = h("h4", null);
-  const oauth = h("div", null, discover.box, h("p", { class: "actions" }, find), findNote, authorize.box, token.box, userinfo.box, revoke.box, h("details", null, h("summary", null, "Advanced"), idField.box, nameField.box), who, creds);
-  const details = h("li", null, stepHead, base.box, oauth);
+  // What few need to look at: closed until the person must fill something in.
+  const advanced = h("details", null, h("summary", null, "Advanced: addresses and names of fields"), authorize.box, token.box, userinfo.box, revoke.box, idField.box, nameField.box) as HTMLElement & { open: boolean };
+  const lacks = (): boolean => valueOf(authorize.input) === "" || valueOf(token.input) === "" || (kind === "user" && valueOf(userinfo.input) === "");
+  const oauth = h("div", null, discover.box, h("p", { class: "actions" }, find), findNote, who, creds);
   const checks: [string, HTMLInputElement][] = [];
   const sync = (): void => {
     const wanted = scopesOf(scopes.input);
@@ -339,9 +342,7 @@ function addPanel(at: string, close: () => void): HTMLElement {
   const show = (): void => {
     mount(hint, (SERVICES.find(([key]) => key === service) ?? [])[3] ?? "");
     base.box.hidden = service !== "gitlab";
-    oauth.hidden = service !== "oauth2";
-    details.hidden = service === "github";
-    mount(stepHead, service === "gitlab" ? "Your GitLab" : "The service's addresses");
+    oauth.hidden = advanced.hidden = service !== "oauth2";
   };
   on(name.input, {
     input: () => {
@@ -415,9 +416,11 @@ function addPanel(at: string, close: () => void): HTMLElement {
       sync();
       mount(creds, found.client_credentials ? "" : "This service does not say it offers client credentials.");
       flag(discover, null);
-      mount(findNote, "Filled in from " + visible(cut(found.issuer, 120)) + ": " + String(count) + (count === 1 ? " field, " : " fields, ") + String(found.scopes_supported.length) + (found.scopes_supported.length === 1 ? " scope" : " scopes") + " offered. Check them, then review and create.");
+      advanced.open = lacks();
+      mount(findNote, "Filled in from " + visible(cut(found.issuer, 120)) + ": " + String(count) + (count === 1 ? " field, " : " fields, ") + String(found.scopes_supported.length) + (found.scopes_supported.length === 1 ? " scope" : " scopes") + " offered. " + (lacks() ? "It did not give every address: fill in the rest under Advanced." : "You can look at them under Advanced."));
     } catch (e) {
       flag(discover, failureText(e));
+      advanced.open = true;
       mount(findNote, "The service could not be read, so nothing was changed. " + failureText(e));
     } finally {
       find.disabled = false;
@@ -450,6 +453,9 @@ function addPanel(at: string, close: () => void): HTMLElement {
     }
     const first = problems[0];
     if (first !== undefined) {
+      if (problems.some(([ctl]) => advanced.contains(ctl.input))) {
+        advanced.open = true;
+      }
       first[0].input.focus();
       mount(message, String(problems.length) + (problems.length === 1 ? " thing to fix: " : " things to fix; the first: ") + first[1]);
       return;
@@ -492,13 +498,12 @@ function addPanel(at: string, close: () => void): HTMLElement {
       h("li", null, h("h4", null, "Choose the service"), choices("Service", "new-integration-service", SERVICES.map(([k, title, line]) => [k, title, line]), service, (v) => {
         service = v;
         show();
-      })),
-      h("li", null, h("h4", null, "Name it"), name.box, display.box),
-      h("li", null, h("h4", null, "Register the Hub at the service"), redirectBox, copied, hint),
+      }), base.box, oauth),
+      h("li", null, h("h4", null, "Register the Hub at the service"), name.box, redirectBox, copied, hint),
       h("li", null, h("h4", null, "Paste what the service gave you"), clientId.box, secret.box),
-      details,
-      h("li", null, h("h4", null, "Scopes"), scopes.box, offered),
+      h("li", null, h("h4", null, "Say what it may do, and how pages name it"), scopes.box, offered, display.box),
     ),
+    advanced,
     h(
       "p",
       { class: "actions" },
@@ -618,16 +623,15 @@ async function backendsScreen(mine: number, body: HTMLElement): Promise<void> {
 function backendsTable(rows: BackendData[], at: string, message: HTMLElement): HTMLElement {
   const manage = may("server.backends.manage");
   return table(
-    ["Name", "Kind", "State", "Spaces", "Instances", "Notes", "Protections", ...(manage ? ["Actions"] : [])],
-    rows.map((b) => [
+    ["Name", "Kind", "State", "Spaces", "Instances", "Notes", "Protections"],
+    rows.map((b, i) => [
       bdi(b.name),
       bdi(b.kind),
-      words(b.state),
+      manage ? backendState(b, String(i), at, message) : words(b.state),
       unreadOf(b, "database") ? "Unknown" : String(b.spaces),
       unreadOf(b, "database") ? "Unknown" : String(b.instances),
       backendNotes(b),
       protectionsOf(b),
-      ...(manage ? [backendActions(b, at, message)] : []),
     ]),
   );
 }
@@ -665,7 +669,7 @@ function backendNotes(b: BackendData): HTMLElement {
   if (b.warning !== undefined) {
     notes.push(visible(cut(b.warning, 300)));
   }
-  return h("span", null, notes.length === 0 ? "None" : notes.join(" "));
+  return h("div", { class: "notes" }, notes.length === 0 ? "None" : notes.join(" "));
 }
 
 function protectionsOf(b: BackendData): HTMLElement {
@@ -814,16 +818,32 @@ function kubernetesPanel(b: BackendData): Kid {
   );
 }
 
-// One button for each state a backend can be set to. The Hub refuses what it
-// refuses (the default backend closed, the state it has already).
-function backendActions(b: BackendData, at: string, message: HTMLElement): HTMLElement {
-  const button = (label: string, state: string): HTMLElement =>
-    on(h("button", { type: "button", "aria-label": label + " " + visible(cut(b.name, 60)) }, label), {
-      click: () => {
-        void adminReview({ kind: "backend_state", name: b.name, state }, at, message);
-      },
-    });
-  return h("span", null, button("Open", "open"), " ", button("Close", "closed"), " ", button("Stop", "stopped"));
+const BACKEND_STATES: [string, string][] = [
+  ["open", "Open"],
+  ["closed", "Closed"],
+  ["stopped", "Stopped"],
+];
+
+// The state of a backend, for a person who may set it; `row` tells the controls
+// of the table apart. A state that nobody sets (missing) is said beside it. A
+// stop that failed in part leaves things running, so a stop can be made again.
+function backendState(b: BackendData, row: string, at: string, message: HTMLElement): HTMLElement {
+  const set = (state: string): Promise<void> => adminReview({ kind: "backend_state", name: b.name, state }, at, message);
+  const name = visible(cut(b.name, 60));
+  return h(
+    "div",
+    { class: "stack" },
+    BACKEND_STATES.some(([state]) => state === b.state) ? null : words(b.state),
+    stateControl(
+      "State of " + name,
+      "backend-state-" + row,
+      BACKEND_STATES.map(([state, title]) => [state, title, "", state === "closed" && b.default ? "not for the default backend" : null]),
+      b.state,
+      set,
+      true,
+    ),
+    b.state === "stopped" ? on(h("button", { type: "button", "aria-label": "Stop again: " + name }, "Stop again"), { click: () => void set("stopped") }) : null,
+  );
 }
 
 // ---- nodes -----------------------------------------------------------------

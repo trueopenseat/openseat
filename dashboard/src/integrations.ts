@@ -1,10 +1,12 @@
-// The integrations attached to a space (stage 6): which services the space
-// reaches, and as whom. Shown by `space.settings.read`. The owner in person,
-// with `space.deploy`, attaches and detaches them, each a strong review (design §5, DB-30): the
+// The integrations of a space (stage 6, FE-44): which services the space can
+// reach, and with whose account. Shown by `space.settings.read`. Each one that
+// is connected, and each one the person may connect, is a row with its state and
+// one button. Every change is a strong review (design §5, DB-30): the
 // Hub's page names the integration by name, kind and id and as whom it acts,
-// and asks for the password and the name of the space typed. An integration attached
-// as the owner's is bound to the state the owner saw, which the dashboard
-// takes from the space's own answer.
+// and asks for the password and the name of the space typed. An integration
+// connected as the owner's is bound to the state the owner saw, which the
+// dashboard takes from the space's own answer. The API and the command line say
+// "attach" and "detach" for what the page calls "connect" and "disconnect".
 
 interface AttachmentData {
   integration: string;
@@ -13,68 +15,69 @@ interface AttachmentData {
   attached_at: string;
 }
 
-function attachedWords(as: string): string {
+// Whose account the application uses, by the Hub's word for it.
+function accountWords(as: string): string {
   switch (as) {
     case "viewer":
-      return "Viewers: the application gets the token of each viewer who agrees.";
+      return "Each viewer's own, for the viewers who agree";
     case "service":
-      return "The service: the space gets the integration's own token.";
+      return "One shared account, the same for everyone";
     case "owner":
-      return "The owner: a job gets its owner's token, for the state the owner approved.";
+      return "The owner's, in the runs of this job";
     default:
       return words(as);
   }
+}
+
+// As whom this person may connect an integration to the space, as the Hub
+// decides it, or null: the shared account is for who manages the integrations;
+// in a job an account at the service is the owner's, for its owner, as a run
+// has no viewer; elsewhere it is the viewers', for the owner (in a galaxy's
+// space, for who may deploy). Nobody does it without `space.deploy`.
+function wayOf(space: SpaceRow, kind: string): string | null {
+  if (!can(space, "space.deploy")) {
+    return null;
+  }
+  if (kind === "service") {
+    return may("server.integrations.manage") ? "service" : null;
+  }
+  const own = !space.galaxy && space.owner === signedInName;
+  if (space.kind === "job") {
+    return own ? "owner" : null;
+  }
+  return own || space.galaxy ? "viewer" : null;
 }
 
 async function integrationsTab(mine: number, body: HTMLElement, space: SpaceRow, name: string): Promise<void> {
   const at = route("spaces", name, "integrations");
   const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
   const message = h("p", { "aria-live": "polite" });
-  mount(body, h("h2", null, "Integrations"), holder, message);
+  mount(body, h("h2", null, "Integrations"), h("p", null, "An integration lets the application of this space use an account at another service."), holder, message);
   try {
-    const rows = await call<AttachmentData[]>("/api/v1/spaces/" + encodeURIComponent(name) + "/integrations");
+    const [attached, answer] = await Promise.all([
+      call<AttachmentData[]>("/api/v1/spaces/" + encodeURIComponent(name) + "/integrations"),
+      call<Page<IntegrationRow> | IntegrationRow[]>("/api/v1/integrations"),
+    ]);
     if (stale(mine)) {
       return;
     }
-    // The Hub asks for the owner in person, and for `space.deploy` to prepare
-    // the review: a server role may reach less than its holder's own space.
-    const own = space.owner === signedInName;
-    const owner = own && can(space, "space.deploy");
-    let listed: IntegrationRow[] | null = null;
-    if (owner) {
-      try {
-        listed = itemsOf(await call<Page<IntegrationRow> | IntegrationRow[]>("/api/v1/integrations"));
-      } catch {
-        listed = null;
-      }
-      if (stale(mine)) {
-        return;
-      }
-    }
+    const listed = itemsOf(answer);
+    const own = can(space, "space.deploy") && (!!space.galaxy || space.owner === signedInName);
+    const rows = listed.filter((i) => own || wayOf(space, i.kind) !== null || attached.some((a) => a.integration === i.name));
     mount(
       holder,
       rows.length === 0
-        ? emptyState(
-            "No integration is attached to the space.",
-            ...(owner ? ["Attach one here, or with ", command("openseat integrations attach"), "."] : []),
-          )
+        ? listed.length === 0
+          ? emptyState("This Hub has no integration.", ...(may("server.integrations.manage") ? ["Add one in ", link(route("admin", "integrations"), "Administration, Integrations"), "."] : ["An administrator of the Hub adds them."]))
+          : emptyState("No integration is connected to the space.")
         : table(
-            ["Integration", "Acts as", "Attached by", "Attached", "Action"],
-            rows.map((a) => [
-              bdi(a.integration),
-              attachedWords(a.as),
-              a.attached_by === "" ? "An account that was removed" : bdi(a.attached_by),
-              when(a.attached_at),
-              owner
-                ? on(h("button", { type: "button", "aria-label": "Review detaching " + visible(cut(a.integration, 60)) }, "Detach"), {
-                    click: () => {
-                      void reviewChange(name, { kind: "integration_detach", integration: a.integration }, at, message);
-                    },
-                  })
-                : "",
-            ]),
+            ["Integration", "Whose account it uses", "State", "Action"],
+            rows.map((i) => integrationCells(space, name, i, attached.find((a) => a.integration === i.name), own, at, message)),
+            true,
           ),
-      owner ? attachForm(space, name, at, message, listed) : h("p", null, own ? notLet("attach or detach an integration") : "Only the owner of the space attaches or detaches an integration."),
+      own || wayOf(space, "service") !== null
+        ? rows.length === 0 ? null : h("p", { class: "help" }, "You agree to each change on a page of the Hub, with your password and the name of the space typed.")
+        : h("p", null, space.galaxy || space.owner === signedInName ? notLet("connect or disconnect an integration") : "Only the owner of the space connects or disconnects an integration."),
     );
   } catch (e) {
     if (!stale(mine)) {
@@ -83,94 +86,41 @@ async function integrationsTab(mine: number, body: HTMLElement, space: SpaceRow,
   }
 }
 
-// The form that attaches an integration, for viewers, as the service or as
-// the owner's. The integrations are those the Hub lists (a radio group, as the
-// page has no menu); if the Hub does not list them the name is typed. What the
-// Hub enforces is followed: the service's own token only for an integration
-// of kind `service`, the viewers' and the owner's only for kind `user`. For the
-// owner's, the state the owner saw is the one the space's answer gives
-// (`owner_approval.current_state`).
-function attachForm(space: SpaceRow, name: string, at: string, message: HTMLElement, listed: IntegrationRow[] | null): HTMLElement {
-  const typed = h("input", { type: "text", id: "attach-integration", placeholder: "github", "aria-label": "Integration" }) as HTMLInputElement;
-  let integration = "";
-  let as = "viewer";
-  // The owner's token is for a job; a space of another kind is refused (the
-  // space's own answer says its kind).
-  const notJob = space.kind !== undefined && space.kind !== "job";
-  const ASES: [string, string, string][] = [
-    ["viewer", "Viewers", attachedWords("viewer")],
-    ["service", "The service", attachedWords("service")],
-    ["owner", "The owner", notJob ? "Not offered: only a job can use its owner's token, and this space is a " + visible(space.kind ?? "") + "." : attachedWords("owner")],
-  ];
-  const pick = (id: string, on: boolean): void => {
-    const radio = document.getElementById(id);
-    if (radio instanceof HTMLInputElement) {
-      radio.checked = on;
+// One integration: what it is, whose account the space uses or would use, and
+// the one thing that can be done about it.
+function integrationCells(space: SpaceRow, name: string, i: IntegrationRow, now: AttachmentData | undefined, own: boolean, at: string, message: HTMLElement): Kid[] {
+  const way = wayOf(space, i.kind);
+  const review = (): void => {
+    const state = space.owner_approval?.current_state;
+    if (now) {
+      void reviewChange(name, { kind: "integration_detach", integration: i.name }, at, message);
+    } else if (way === "owner" && typeof state !== "string") {
+      mount(message, "The Hub did not say what state of the space you saw.");
+    } else {
+      void reviewChange(name, { kind: "integration_attach", integration: i.name, as: way, ...(way === "owner" ? { state } : {}) }, at, message);
     }
   };
-  const allow = (found: IntegrationRow | undefined): void => {
-    for (const [key] of ASES) {
-      const radio = document.getElementById("attach-as-" + key);
-      if (radio instanceof HTMLInputElement) {
-        radio.disabled = (key === "owner" && notJob) || (found !== undefined && (key === "service") !== (found.kind === "service"));
-      }
-    }
-    if (found !== undefined) {
-      as = found.kind === "service" ? "service" : "viewer";
-      for (const [key] of ASES) {
-        pick("attach-as-" + key, key === as);
-      }
-    }
-  };
-  const which =
-    listed === null || listed.length === 0
-      ? h("div", { class: "field" }, h("label", null, "Integration ", typed))
-      : choices(
-          "Integration",
-          "attach-integration",
-          listed.map((i): [string, string, string] => [i.name, i.display_name, i.name + ", " + (i.kind === "service" ? "one shared identity" : "each user their own")]),
-          "",
-          (v) => {
-            integration = v;
-            allow(listed.find((i) => i.name === v));
-          },
-        );
-  const asGroup = choices("Acts as", "attach-as", ASES, as, (v) => {
-    as = v;
-  });
-  const ownerRadio = asGroup.querySelector("#attach-as-owner");
-  if (notJob && ownerRadio instanceof HTMLInputElement) {
-    ownerRadio.disabled = true;
-  }
-  return h(
-    "details",
-    null,
-    h("summary", null, "Attach an integration"),
-    h("p", null, "Every change here is agreed to on a page of the Hub, with your password and the name of the space typed. An integration attached as the owner's approves the state of the space you see now."),
-    which,
-    asGroup,
+  // What a job can do with an account at the service, before the click.
+  const job = space.kind === "job" && i.kind !== "service";
+  const more = !job
+    ? null
+    : now
+      ? now.as === "viewer" ? "A job has no viewer: its runs get no token this way." : null
+      : way === null ? "A job has no viewer, so it can only use a shared account." : "Connecting it approves the state of the space that you see now.";
+  // The owner may take away what somebody else connected.
+  const acts = way !== null || (now && own);
+  const verb = now ? "Disconnect" : "Connect";
+  return [
+    h("span", null, h("span", { class: "nm" }, bdi(i.display_name)), h("span", { class: "mt" }, serviceName(i), " (", bdi(i.name), ")")),
+    h("div", null, !now && job && way === null ? "None" : accountWords(now ? now.as : (way ?? (i.kind === "service" ? "service" : "viewer"))), more === null ? null : h("div", { class: "help" }, more)),
     h(
-      "p",
-      { class: "actions" },
-      on(h("button", { type: "button", class: "p" }, "Review attaching it"), {
-        click: () => {
-          const chosen = listed === null || listed.length === 0 ? typed.value.trim() : integration;
-          if (chosen === "") {
-            mount(message, "Choose the integration to attach.");
-            return;
-          }
-          const change: { kind: string; integration: string; as: string; state?: string } = { kind: "integration_attach", integration: chosen, as };
-          if (as === "owner") {
-            const state = space.owner_approval?.current_state;
-            if (typeof state !== "string") {
-              mount(message, "The Hub did not say what state of the space you saw.");
-              return;
-            }
-            change.state = state;
-          }
-          void reviewChange(name, change, at, message);
-        },
-      }),
+      "span",
+      null,
+      h("span", { class: "state", "data-state": !!now && "active" }, now ? "Connected" : "Not connected"),
+      now ? h("span", { class: "mt" }, "by ", now.attached_by === "" ? "an account that was removed" : bdi(now.attached_by), ", " + when(now.attached_at).slice(0, 10)) : null,
     ),
-  );
+    acts
+      ? h("div", { class: "actions" }, on(h("button", { type: "button", "aria-label": verb + " " + visible(cut(i.display_name, 60)) }, verb), { click: review }))
+      : now || i.kind !== "service" ? "" : h("span", { class: "help" }, "An administrator of the Hub connects it."),
+  ];
 }

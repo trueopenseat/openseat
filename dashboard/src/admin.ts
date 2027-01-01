@@ -241,11 +241,11 @@ function usersTable(rows: UserRow[], place: Place): HTMLElement {
   const manage = may("server.users.manage");
   return table(
     ["Name", "Email", "Role", "State", "Groups", ...(manage ? ["Actions"] : [])],
-    rows.map((u) => [
+    rows.map((u, i) => [
       bdi(u.name),
       u.email === null ? "" : bdi(u.email),
       heldRoles(u),
-      u.disabled ? "Disabled" : u.must_change_password ? "Enabled, one-time password" : "Enabled",
+      h("div", null, manage && u.name !== signedInName ? userState(u, String(i), place) : u.disabled ? "Disabled" : "Enabled", u.must_change_password && !u.disabled ? h("span", { class: "help" }, "Still has its one-time password") : null),
       u.groups.length === 0 ? "" : h("span", null, ...u.groups.map((g, i) => (i === 0 ? bdi(g) : h("span", null, ", ", bdi(g))))),
       ...(manage ? [userActions(u, place)] : []),
     ]),
@@ -258,6 +258,21 @@ function heldRoles(user: UserRow): HTMLElement {
   return h("div", null, bdi(user.role), ...through.map((r) => h("div", { class: "help" }, bdi(r.name), " through ", bdi(r.via.slice(6)))));
 }
 
+// Whether an account may be used. `row` tells the controls of the table apart.
+function userState(user: UserRow, row: string, place: Place): HTMLElement {
+  return stateControl(
+    "State of " + visible(cut(user.name, 60)),
+    "user-state-" + row,
+    [
+      ["enabled", "Enabled", ""],
+      ["disabled", "Disabled", ""],
+    ],
+    user.disabled ? "disabled" : "enabled",
+    (state) => adminReview({ kind: state === "disabled" ? "user_disable" : "user_enable", name: user.name }, place.at, place.message),
+    true,
+  );
+}
+
 // The buttons of an account: each one prepares a review. Not for the person's
 // own account (DB-37: an administrator cannot disable, demote or delete
 // themself, here or anywhere; the Hub refuses it with `user.self_lockout`):
@@ -266,20 +281,13 @@ function userActions(user: UserRow, place: Place): HTMLElement {
   if (user.name === signedInName) {
     return h("span", null, "Your account. Another administrator disables, demotes or deletes it.");
   }
-  const button = (label: string, change: object): HTMLElement =>
-    on(h("button", { type: "button", "aria-label": label + " " + visible(cut(user.name, 60)) }, label), {
-      click: () => {
-        void adminReview(change, place.at, place.message);
-      },
-    });
   return h(
     "div",
     { class: "actions" },
     roleButton("Change the role", user.name, user.role, () => serverRoles("role", user.role), (role) => ({ kind: "user_role", name: user.name, role }), place),
-    user.disabled
-      ? button("Enable", { kind: "user_enable", name: user.name })
-      : button("Disable", { kind: "user_disable", name: user.name }),
-    button("Reset password", { kind: "user_reset_password", name: user.name }),
+    on(h("button", { type: "button", "aria-label": "Reset password " + visible(cut(user.name, 60)) }, "Reset password"), {
+      click: () => void adminReview({ kind: "user_reset_password", name: user.name }, place.at, place.message),
+    }),
   );
 }
 
