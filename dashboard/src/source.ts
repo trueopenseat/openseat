@@ -65,7 +65,7 @@ async function sourceTab(mine: number, body: HTMLElement, space: SpaceRow, name:
         h("dd", null, bdi(data.path)),
         h("dt", null, "Set by"),
         h("dd", null, bdi(data.set_by), " ", when(data.set_at)),
-        ...(change ? [] : fact("Following", data.follow ? "On: " + FOLLOWS + " with the account of the person who set it." : "Off")),
+        ...(change ? [] : fact("Following", data.follow ? "On. " + FOLLOWS + " with the account of the person who set it." : "Off")),
         ...(data.follow || !data.stopped_reason ? [] : fact("Following stopped because", stopWords(data.stopped_reason))),
         h(
           "dt",
@@ -118,7 +118,7 @@ async function sourceTab(mine: number, body: HTMLElement, space: SpaceRow, name:
   }
 }
 
-const FOLLOWS = "the Hub deploys whenever the branch or tag moves,";
+const FOLLOWS = "The Hub deploys whenever the branch or tag moves,";
 
 // Whether the space follows its source. Turning it on is setting the same
 // source again, by the person who asks: the Hub has no other way to it.

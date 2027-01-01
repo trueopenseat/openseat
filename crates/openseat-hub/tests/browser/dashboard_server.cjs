@@ -277,7 +277,7 @@ run([], async (browser, out, step) => {
   const state = 'State of ' + input.backend;
   const closed = page.getByRole('group', { name: state, exact: true }).getByRole('radio', { name: /^Closed/ });
   out.default_close_disabled = await closed.isDisabled();
-  out.default_close_why = await page.locator('label').filter({ has: closed }).innerText();
+  out.default_close_why = await page.locator('label:has(#backend-state-0-closed)').innerText();
   step('the default backend cannot be closed, and the state says why');
   await setState(page, state, 'Open', 'Stopped');
   await agree('stop_review', input.backend);

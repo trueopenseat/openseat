@@ -128,7 +128,7 @@ function choices(legend, group, choice, now, chosen, marked = false) {
         const line = why || help;
         const radio = h("input", { type: "radio", name: group, id, checked: value === now, disabled: !!why });
         on(radio, { input: () => chosen(value) });
-        return h("label", { class: "choice" }, radio, h("span", null, h("span", { class: "nm" }, title, marked && value === now ? h("span", { class: "now" }, " current") : null), line === "" ? null : h("span", { class: "help" }, line)));
+        return h("label", { class: "choice" }, radio, h("span", null, h("span", { class: "nm" }, title, ...(marked && value === now ? [" ", h("span", { class: "now" }, "current")] : [])), line === "" ? null : h("span", { class: "help" }, line)));
     });
     return h("fieldset", null, h("legend", null, legend), ...rows);
 }
@@ -2605,7 +2605,7 @@ async function sourceTab(mine, body, space, name) {
         if (stale(mine)) {
             return;
         }
-        mount(holder, h("dl", null, h("dt", null, "Integration"), h("dd", null, bdi(data.integration)), h("dt", null, "Repository"), h("dd", null, bdi(data.repository)), h("dt", null, "Ref"), h("dd", null, bdi(data.ref)), h("dt", null, "Directory"), h("dd", null, bdi(data.path)), h("dt", null, "Set by"), h("dd", null, bdi(data.set_by), " ", when(data.set_at)), ...(change ? [] : fact("Following", data.follow ? "On: " + FOLLOWS + " with the account of the person who set it." : "Off")), ...(data.follow || !data.stopped_reason ? [] : fact("Following stopped because", stopWords(data.stopped_reason))), h("dt", null, "Last tried"), h("dd", null, data.tried_commit
+        mount(holder, h("dl", null, h("dt", null, "Integration"), h("dd", null, bdi(data.integration)), h("dt", null, "Repository"), h("dd", null, bdi(data.repository)), h("dt", null, "Ref"), h("dd", null, bdi(data.ref)), h("dt", null, "Directory"), h("dd", null, bdi(data.path)), h("dt", null, "Set by"), h("dd", null, bdi(data.set_by), " ", when(data.set_at)), ...(change ? [] : fact("Following", data.follow ? "On. " + FOLLOWS + " with the account of the person who set it." : "Off")), ...(data.follow || !data.stopped_reason ? [] : fact("Following stopped because", stopWords(data.stopped_reason))), h("dt", null, "Last tried"), h("dd", null, data.tried_commit
             ? visible(cut(data.tried_commit, 12)) +
                 ", " +
                 String(data.tries ?? 0) +
@@ -2632,7 +2632,7 @@ async function sourceTab(mine, body, space, name) {
         }
     }
 }
-const FOLLOWS = "the Hub deploys whenever the branch or tag moves,";
+const FOLLOWS = "The Hub deploys whenever the branch or tag moves,";
 function followControl(name, at, data, message) {
     const { integration, repository, ref, path, follow } = data;
     return stateControl("Following the branch or tag", "source-following", [
@@ -3262,7 +3262,7 @@ function integrationCells(space, name, i, now, own, place) {
     });
     const acts = now ? own || ways.length > 0 : ways.length > 0;
     return [
-        h("span", null, h("span", { class: "nm" }, bdi(i.display_name)), h("span", { class: "mt" }, serviceName(i))),
+        h("span", null, h("span", { class: "nm" }, bdi(i.display_name)), h("span", { class: "mt" }, serviceName(i), " (", bdi(i.name), ")")),
         now ? accountWords(now.as) : ways.length > 1 ? "You choose when you connect it" : accountWords(ways[0] ?? (i.kind === "service" ? "service" : "viewer")),
         h("span", null, h("span", { class: "state", "data-state": !!now && "active" }, now ? "Connected" : "Not connected"), now ? h("span", { class: "help" }, " by ", now.attached_by === "" ? "an account that was removed" : bdi(now.attached_by), ", " + whenShort(now.attached_at)) : null),
         acts ? button : now ? "" : h("span", { class: "help" }, "An administrator of the Hub connects it."),

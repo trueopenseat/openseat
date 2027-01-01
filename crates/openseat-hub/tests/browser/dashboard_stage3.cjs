@@ -74,7 +74,6 @@ run([], async (browser, out, step) => {
   out.primary_review = await page.evaluate(() => document.body.innerText);
   // Left without agreeing: the page shows the address the Hub has.
   await page.goBack();
-  await idle();
   await stateShown(page, 'The address that names the space', input.space);
   await page.getByRole('button', { name: /^Take off the space: nightly-two/ }).click();
   await agree('alias_off_review', true);
@@ -106,7 +105,6 @@ run([], async (browser, out, step) => {
   await page.waitForURL(/\/auth\/review\//);
   out.follow_review = await page.evaluate(() => document.body.innerText);
   await page.goBack();
-  await idle();
   await stateShown(page, 'Following the branch or tag', 'Off');
   step('following is turned off by a review');
   await page.getByRole('button', { name: 'Remove the source' }).click();

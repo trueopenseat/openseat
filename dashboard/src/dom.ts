@@ -180,7 +180,7 @@ function choices(legend: string, group: string, choice: Choice[], now: string, c
       "label",
       { class: "choice" },
       radio,
-      h("span", null, h("span", { class: "nm" }, title, marked && value === now ? h("span", { class: "now" }, " current") : null), line === "" ? null : h("span", { class: "help" }, line)),
+      h("span", null, h("span", { class: "nm" }, title, ...(marked && value === now ? [" ", h("span", { class: "now" }, "current")] : [])), line === "" ? null : h("span", { class: "help" }, line)),
     );
   });
   return h("fieldset", null, h("legend", null, legend), ...rows);

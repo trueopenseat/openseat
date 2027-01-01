@@ -723,7 +723,7 @@ fn the_dashboard_shows_addresses_a_source_and_mail_and_changes_them_by_reviews()
     let shown = text("source_after_set");
     assert!(
         shown.contains("acme/site")
-            && shown.contains("the Hub deploys whenever the branch or tag moves"),
+            && shown.contains("The Hub deploys whenever the branch or tag moves"),
         "{shown}"
     );
     assert!(
@@ -736,7 +736,7 @@ fn the_dashboard_shows_addresses_a_source_and_mail_and_changes_them_by_reviews()
         "{seen}"
     );
     assert!(
-        text("follow_review").contains("The space is given the Git source")
+        text("follow_review").contains("The space follows it: the Hub deploys")
             && text("follow_review").contains("Type your password again"),
         "{seen}"
     );

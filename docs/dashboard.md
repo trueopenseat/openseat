@@ -101,12 +101,23 @@ Cancel here: a deployment is cancelled as a whole, on its own screen. The run
 of a migration has the trigger "database migration". Starting and cancelling are things the
 dashboard's token does itself ([dashboard-token.md](dashboard-token.md)).
 
+### A state, and Save
+
+Where you set a state that lasts (who can open a space, a setting with fixed
+values, an active or paused schedule, following a source, which address names
+the space, an enabled account, an open backend), the page shows every state.
+The present one is chosen and has the mark "current". **Save** can be used
+only when you chose another. A change that needs a review goes to the Hub's
+page first, and until you agree there the dashboard shows the state the Hub
+has. A state you may not set is shown, cannot be chosen, and says why.
+
 ### Schedule
 
 The schedule shows its fields, its time zone, what becomes of missed firings,
 its state (active, paused, or waiting for an active version), the next five
-firings and the last one that started a run. **Pause** and **Resume** are
-made by the dashboard's token itself and take effect at once.
+firings and the last one that started a run. Active or Paused is a
+[state with Save](#a-state-and-save); the dashboard's token makes the change
+itself, and it takes effect at once.
 
 **Set a schedule** and **Clear the schedule** are changes that need a review
 ([reviews.md](reviews.md)): the dashboard prepares the change, the browser goes
@@ -125,7 +136,7 @@ deployment, which takes it from the project file.
 The declarations of the active version (name, type, default, choices), and the
 variants of a document: each one's values, its schedule and its state, what it
 serves and its address. **Render now** asks for a run of the variant, with its
-values. **Pause** and **Resume** act on a variant's schedule. The parameters
+values. A variant's schedule is Active or Paused, set in its row. The parameters
 and the variants themselves are written in the project file (`[params]`,
 `[variants.<name>]`) and change with a deployment; no route of the API changes
 them, so the dashboard shows where to change them and does not offer to.
@@ -136,7 +147,7 @@ The addresses of a space: the one made from its name, its aliases and its
 custom domains, with which one names the space, whether a domain has a
 certificate, and a link to each. The part needs `space.access.read`, and its
 buttons `space.addresses.manage`. **Add an address** (an alias, or a custom domain), **Take off** and
-**Make primary** are each a strong review ([reviews.md](reviews.md)): the Hub's
+another choice under **The address that names the space** are each a strong review ([reviews.md](reviews.md)): the Hub's
 page says what changes, and asks for your password (or a sign-in again at your
 provider) and the name of the space typed before its button works. The address
 list is a read the dashboard's token makes with the scope `read` (DB-35).
@@ -149,7 +160,9 @@ space follows the ref and, when it was tried, the commit and the number of
 tries; when following stopped, why. Changing it needs `space.deploy`.
 **Set the source** is a strong review (it chooses the code later deployments
 run); you need a working connection to the integration, as on the command line.
-**Stop following** and **Remove the source** are reviews of the first strength.
+**Following the branch or tag** is On or Off. Turning it off, and **Remove the
+source**, are reviews of the first strength. Turning it on sets the same source
+again in your name, which is a strong review.
 The Hub refuses when the review is prepared what the source route would (an
 integration that is not a GitHub or GitLab one of kind user, a repository, ref
 or directory that is not valid, no connection, following that is off or
@@ -240,8 +253,11 @@ or a phase of a newer Hub is shown by its name.
 
 What the space has set, as the API stores it (a setting left out has its
 default), and a row for each setting the Hub has words for: the value now, a
-box for a new one, and **Review the change** and **Return to default**; a
-setting that is a switch has **Turn on** and **Turn off**. The dashboard types
+box for a new one, and **Review the change** and **Return to default**. A
+setting with a few fixed values (On and Off; allow and deny) shows them as
+[a state with Save](#a-state-and-save). One that is not set has the state
+Default as well: the Hub's answer does not say what the default comes to, so
+the page does not either. The dashboard types
 the value for the Hub (a whole number, a number of cores, or the text
 typed: a time such as `30s`, a size such as `512MiB`, a word such as `deny`)
 and refuses an empty or malformed one before it asks; the Hub's refusal of a
@@ -289,10 +305,11 @@ then the list has the rules and the visibility. A person
 with `space.access.read` sees the part; one with `space.access.manage` also has
 its buttons:
 
-*   **Make it all users**, **Make it public** and **Make it private**. Everyone
+*   **Who can open this space**: Private, All users or Public, as
+    [a state with Save](#a-state-and-save). Everyone
     holds the role `viewer` in a space that is not private, so opening a space
     and making it private again need every permission of `viewer` too. A person
-    who lacks one has no such button, and a sentence says so.
+    who lacks one sees the states and cannot choose them, and each says why.
 *   **Give a user or a group a role**: a name, whether it is a group, and the
     role.
 *   **Change the role** and **Take away**, beside each rule. A rule whose role
@@ -319,18 +336,29 @@ the account a name stood for, changed meanwhile.
 
 ### Integrations
 
-The integrations attached to the space, as whom each acts (viewers, the
-service, the owner) and who attached it. The list needs `space.settings.read`.
-The owner of the space, in person and not by a role, has **Detach** and
-**Attach an integration** if they also hold `space.deploy` there: a name with a
-button for each way of acting. Each is a strong review: the Hub's page names
-the integration by name, kind and id, and for an attachment as the owner's the
-parts of the space that changed since the owner last approved it. An
-attachment as the owner's carries the state of the space the owner saw, which
+Every integration that is connected to the space, and every one the person may
+connect, each in a row: the service, whose account the application uses,
+**Connected** (by whom and when) or **Not connected**, and one button,
+**Connect** or **Disconnect**. The list needs `space.settings.read`. The
+command line calls the same acts `attach` and `detach`.
+
+The buttons are for the owner of the space, in person and not by a role, who
+also holds `space.deploy` there; in a galaxy's space, for who may deploy to
+it. An integration with one shared account is connected by a person with
+`server.integrations.manage`, as the route needs; the owner can disconnect it.
+Whose account is used follows from the integration and the space: each
+viewer's own, or the shared one. For a job the owner's is possible too, and
+then **Connect** asks "Whose account does the application use?". With no
+integration on the Hub, the page says who adds one.
+
+Each change is a strong review: the Hub's page names
+the integration by name, kind and id, and for the owner's account the
+parts of the space that changed since the owner last approved it. That
+connection carries the state of the space the owner saw, which
 the dashboard takes from the space's own answer (`owner_approval`); the Hub
-refuses it with `conflict.revision` if the state moved. An attachment for the
-service needs `server.integrations.manage`, as the route does, and the Hub's
-refusal is shown. Registering an integration needs `server.integrations.manage` (Administration).
+refuses it with `conflict.revision` if the state moved. In `host` mode the Hub
+refuses the viewers' accounts for a space with no custom domain, and the page
+shows its reason. Registering an integration needs `server.integrations.manage` (Administration).
 
 ## Galaxies
 
@@ -433,8 +461,9 @@ groups ...`.
 **Users.** The list (name, email, role, state, groups). The role is the
 account's own; under it stands each role the account has from a group, with the
 group's name. A person with `server.users.manage` has these buttons for each
-account, and each makes a review: **Change the role**, `Disable` or `Enable`,
-`Reset password`. **Change the role** opens a panel above the list with every
+account, and each makes a review: **Change the role** and **Reset password**.
+Under State the account is Enabled or Disabled, as
+[a state with Save](#a-state-and-save), which is a review too. **Change the role** opens a panel above the list with every
 server role of the Hub, the custom ones included; the present one is marked. A
 role that holds a server permission the person does not hold is shown and
 cannot be chosen, and the text under it names what is missing. The panel does
@@ -443,8 +472,8 @@ the review is prepared, and the panel shows its message. It refuses in the same
 way to change an account that holds more than the person does
 (`role.target_exceeds`).
 **Create a user** takes a name, an optional email and a role from the same
-choice, `viewer` at first. The buttons are
-not drawn for the person's own account: its row says "Your account.
+choice, `viewer` at first. Neither is
+drawn for the person's own account: its row says "Your account.
 Another administrator disables, demotes or deletes it." An administrator cannot
 disable, demote or delete their own account, whoever else is an administrator;
 the Hub refuses it with `409` `user.self_lockout`, for a review when it is
@@ -518,10 +547,16 @@ these screens. The reads of **Backends**, **Nodes**, **Images**, **Events** and
 same fresh sign-in as the users do. **Integrations** and **Content types** (and the interpreters on it) are
 plain reads of the Hub and need none; their changes are reviews all the same.
 
-*   **Integrations.** The list (name, display name, template, kind, client id, scopes, redirect address). **Register**
-    takes a template (GitHub, GitLab or a generic OAuth 2 provider, one form
-    each), a name, a display name, the client id and the client secret, and for
-    OAuth 2 the endpoints; **Change** takes a display name, scopes or a new
+*   **Integrations.** The list says for each integration which service it is
+    for and whose account it uses (each person's own, or one shared account of
+    the Hub). **Add an integration** asks for the service first (GitHub, GitLab,
+    or another OAuth 2 or OpenID Connect service with its discovery address),
+    then for the name, which gives the redirect address to register, the client
+    id and secret, and the scopes. The addresses of an OAuth 2 service, the
+    names of its fields and the revocation address are under **Advanced**,
+    which opens when one of them has a fault or must be filled in.
+    **Edit** shows what cannot change (the service, the client id, the
+    addresses) and the redirect address, and takes a display name, scopes or a new
     secret; **Delete** says what goes with it. Each makes a strong review. The
     secret is typed on the dashboard once, sealed in the review, and shown
     nowhere: not in the words, not on the Hub's page, not in a list. **Delete**
@@ -532,10 +567,11 @@ plain reads of the Hub and need none; their changes are reviews all the same.
     number of connections is not on the list, because the dashboard's token
     reads integrations as an ordinary read.
 *   **Backends.** The list, and, for a person with `server.backends.manage`,
-    **Stop**, **Open** or **Close** for each, as a
+    the state of each, Open, Closed or Stopped, as
+    [a state with Save](#a-state-and-save). A change is a
     strong review that says what the backend holds (spaces, instances). The
-    default backend cannot be closed: the Hub refuses it when the review is
-    prepared. Stopping a backend that is stopped already is allowed: it stops
+    default backend cannot be closed: the choice says so, and the Hub refuses
+    it. A backend that is stopped has **Stop again**: it stops
     again what a stop that failed in part left running. If a step after the state
     was written fails, the review page says the state was written and the stop
     is incomplete, and what to do (prepare a stop again, or `openseat admin

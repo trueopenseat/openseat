@@ -218,7 +218,7 @@ async function refuse(page, address) {
     status: 409,
     headers: { 'access-control-allow-origin': '*' },
     contentType: 'application/json',
-    body: JSON.stringify({ error: { code: 'conflict.revision', message: 'Refused by the test.' } }),
+    body: JSON.stringify({ code: 'conflict.revision', message: 'Refused by the test.' }),
   })));
 }
 

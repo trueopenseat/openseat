@@ -109,7 +109,7 @@ function integrationCells(space: SpaceRow, name: string, i: IntegrationRow, now:
   // The owner may take away what somebody else connected.
   const acts = now ? own || ways.length > 0 : ways.length > 0;
   return [
-    h("span", null, h("span", { class: "nm" }, bdi(i.display_name)), h("span", { class: "mt" }, serviceName(i))),
+    h("span", null, h("span", { class: "nm" }, bdi(i.display_name)), h("span", { class: "mt" }, serviceName(i), " (", bdi(i.name), ")")),
     now ? accountWords(now.as) : ways.length > 1 ? "You choose when you connect it" : accountWords(ways[0] ?? (i.kind === "service" ? "service" : "viewer")),
     h(
       "span",

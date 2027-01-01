@@ -27,6 +27,26 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   beside it is in
   [docs/upgrade.md](./docs/upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-52e2).
 
+### The dashboard shows what is set now
+
+- Where a state is set, the dashboard shows every state with the present one
+  chosen and marked "current", and one button, Save, that can be used only when
+  another is chosen. Before, a button named what the thing could become ("Make
+  it public"). It holds for who can open a space, the settings with fixed
+  values, a schedule and the schedule of a variant, following a Git source, the
+  address that names a space, an account and a backend. The reviews are as they
+  were. See [docs/dashboard.md](./docs/dashboard.md#a-state-and-save).
+- The Integrations part of a space lists every integration the person may
+  connect, and every one that is connected, with its state and one button,
+  Connect or Disconnect. It asks whose account the application uses only where
+  the Hub takes more than one answer. In a galaxy's space it now works for who
+  may deploy to the space, as the Hub and the command line already allowed.
+- Administration, Integrations says for each integration which service it is for
+  and whose account it uses. The button Manage is now Edit. The form keeps the
+  addresses and the names of fields of a service under Advanced.
+- The default backend cannot be chosen to be closed, which the Hub refuses. A
+  stopped backend has Stop again.
+
 ### Migrations in the CLI and the dashboard
 
 - `openseat deploy` shows the phase of a migration as "migrating the database",
