@@ -3264,8 +3264,8 @@ function integrationCells(space, name, i, now, own, place) {
     return [
         h("span", null, h("span", { class: "nm" }, bdi(i.display_name)), h("span", { class: "mt" }, serviceName(i), " (", bdi(i.name), ")")),
         now ? accountWords(now.as) : ways.length > 1 ? "You choose when you connect it" : accountWords(ways[0] ?? (i.kind === "service" ? "service" : "viewer")),
-        h("span", null, h("span", { class: "state", "data-state": !!now && "active" }, now ? "Connected" : "Not connected"), now ? h("span", { class: "help" }, " by ", now.attached_by === "" ? "an account that was removed" : bdi(now.attached_by), ", " + whenShort(now.attached_at)) : null),
-        acts ? button : now ? "" : h("span", { class: "help" }, "An administrator of the Hub connects it."),
+        h("span", null, h("span", { class: "state", "data-state": !!now && "active" }, now ? "Connected" : "Not connected"), now ? h("span", { class: "mt" }, "by ", now.attached_by === "" ? "an account that was removed" : bdi(now.attached_by), ", " + when(now.attached_at).slice(0, 10)) : null),
+        acts ? h("div", { class: "actions" }, button) : now ? "" : h("span", { class: "help" }, "An administrator of the Hub connects it."),
     ];
 }
 function connectQuestion(label, ways, connect, close) {
@@ -4575,7 +4575,7 @@ function backendNotes(b) {
     if (b.warning !== undefined) {
         notes.push(visible(cut(b.warning, 300)));
     }
-    return h("span", null, notes.length === 0 ? "None" : notes.join(" "));
+    return h("div", { class: "notes" }, notes.length === 0 ? "None" : notes.join(" "));
 }
 function protectionsOf(b) {
     if (b.protections.length === 0) {

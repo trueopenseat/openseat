@@ -669,7 +669,7 @@ function backendNotes(b: BackendData): HTMLElement {
   if (b.warning !== undefined) {
     notes.push(visible(cut(b.warning, 300)));
   }
-  return h("span", null, notes.length === 0 ? "None" : notes.join(" "));
+  return h("div", { class: "notes" }, notes.length === 0 ? "None" : notes.join(" "));
 }
 
 function protectionsOf(b: BackendData): HTMLElement {

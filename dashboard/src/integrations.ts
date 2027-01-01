@@ -115,9 +115,9 @@ function integrationCells(space: SpaceRow, name: string, i: IntegrationRow, now:
       "span",
       null,
       h("span", { class: "state", "data-state": !!now && "active" }, now ? "Connected" : "Not connected"),
-      now ? h("span", { class: "help" }, " by ", now.attached_by === "" ? "an account that was removed" : bdi(now.attached_by), ", " + whenShort(now.attached_at)) : null,
+      now ? h("span", { class: "mt" }, "by ", now.attached_by === "" ? "an account that was removed" : bdi(now.attached_by), ", " + when(now.attached_at).slice(0, 10)) : null,
     ),
-    acts ? button : now ? "" : h("span", { class: "help" }, "An administrator of the Hub connects it."),
+    acts ? h("div", { class: "actions" }, button) : now ? "" : h("span", { class: "help" }, "An administrator of the Hub connects it."),
   ];
 }
 
