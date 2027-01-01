@@ -3254,6 +3254,8 @@ impl StorageConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GalaxiesConfig {
+    /// Whether this Hub has galaxies at all (GX-78).
+    pub enabled: bool,
     /// The most galaxies on this Hub (GX-68).
     pub max: u32,
     /// Names no galaxy may take, besides the Hub's own reserved names
@@ -3270,6 +3272,7 @@ pub struct GalaxiesConfig {
 impl Default for GalaxiesConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             max: 1000,
             reserved_names: Vec::new(),
             volume_scan_interval: Duration::from_mins(10),
@@ -3284,6 +3287,10 @@ impl GalaxiesConfig {
         *self == Self::default()
     }
 }
+
+/// The name of the item by which the nodes of a cluster compare
+/// `galaxies.enabled`. A node records it only when galaxies are off there.
+pub const GALAXIES_ENABLED: &str = "galaxies.enabled";
 
 /// The `[galaxies.default_bounds]` table (GX-49).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -8595,6 +8602,7 @@ path = "/usr/bin/python3.12"
         assert_eq!(config.volumes_dir(), Path::new("/var/lib/openseat/volumes"));
         assert!(!config.storage.measured_quotas);
         assert_eq!(config.storage.project_ids, None);
+        assert!(config.galaxies.enabled);
         assert_eq!(config.galaxies.max, 1000);
         assert!(config.galaxies.reserved_names.is_empty());
         assert_eq!(config.galaxies.volume_scan_interval.to_string(), "10m");
@@ -8612,6 +8620,7 @@ measured_quotas = true
 project_ids = [500000, 500999]
 
 [galaxies]
+enabled = false
 max = 5
 reserved_names = ["finance", "www"]
 volume_scan_interval = "1h"
@@ -8626,6 +8635,7 @@ volume_quota = "200GiB"
         assert_eq!(config.isolation.volume_gids, Some([70_000, 70_999]));
         assert_eq!(config.volumes_dir(), Path::new("/data/volumes"));
         assert_eq!(config.storage.project_ids, Some([500_000, 500_999]));
+        assert!(!config.galaxies.enabled);
         assert_eq!(config.galaxies.reserved_names, ["finance", "www"]);
         assert_eq!(
             config.galaxies.default_bounds.volume_quota,

@@ -123,6 +123,14 @@ pub struct Meta {
     /// A server older than this field sends none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub providers: Vec<ProviderInfo>,
+    /// Whether the server has galaxies: `galaxies.enabled` (GX-78). A server
+    /// older than this field sends none, and has them.
+    #[serde(default = "on")]
+    pub galaxies: bool,
+}
+
+const fn on() -> bool {
+    true
 }
 
 /// A sign-in provider as the sign-in page lists it.
@@ -173,13 +181,15 @@ mod tests {
                     name: "Example Corp".into(),
                     kind: Some(crate::config::ProviderKind::Saml),
                 }],
+                galaxies: false,
             },
             json!({
                 "server_version": "0.1.0", "api_versions": ["v1"],
                 "project_schema_versions": [1], "content_mode": "subdomain",
                 "content_domain": "example-apps.com", "features": [],
                 "limits": { "bundle_bytes": 1_073_741_824u64, "bundle_files": 50_000 },
-                "providers": [ { "id": "corp", "name": "Example Corp", "kind": "saml" } ]
+                "providers": [ { "id": "corp", "name": "Example Corp", "kind": "saml" } ],
+                "galaxies": false
             }),
         );
         round_trip(&ContentMode::SameOrigin, json!("same-origin"));
@@ -201,5 +211,7 @@ mod tests {
         // An older server lists no providers; the client then signs in
         // with a password.
         assert!(meta.providers.is_empty());
+        // One that does not say whether it has galaxies has them.
+        assert!(meta.galaxies);
     }
 }

@@ -7056,6 +7056,61 @@ fn a_galaxy_is_created_with_what_was_given() {
     assert_eq!(mock.requests().len(), before, "nothing is sent");
 }
 
+/// On a server with galaxies turned off every command about them says so, and
+/// looks for nothing first. A server of before the field has them.
+#[test]
+fn a_server_without_galaxies_is_said_to_have_none() {
+    let off = openseat_types::api::meta::Meta {
+        galaxies: false,
+        ..common::meta()
+    };
+    let mock = Mock::start_with_meta(off, |_| None);
+    let home = Home::new();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("openseat.toml"),
+        "schema_version = 1\n[space]\nname = \"demo\"\ntype = \"static\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("index.html"), "x").unwrap();
+    for args in [
+        &["galaxy", "list"][..],
+        &["galaxy", "create", "analytics"],
+        &["galaxy", "show", "analytics"],
+        &["galaxy", "volume", "list", "analytics"],
+        &["spaces", "offers"],
+        &[
+            "spaces",
+            "move",
+            "demo",
+            "--to-galaxy",
+            "analytics",
+            "--yes",
+        ],
+        &[
+            "admin",
+            "galaxies",
+            "bounds",
+            "analytics",
+            "--max-spaces",
+            "5",
+        ],
+        &["deploy", "--galaxy", "analytics"],
+    ] {
+        let mut command = home.signed_in(&mock);
+        let ran = run(command.args(args).current_dir(dir.path()), "").expect(1);
+        for word in [
+            "galaxy.turned_off",
+            "Galaxies are turned off on this Hub.",
+            "`galaxies.enabled`",
+        ] {
+            assert!(ran.stderr.contains(word), "{args:?}, {word}: {ran:#?}");
+        }
+    }
+    let asked = mock.requests();
+    assert!(asked.iter().all(|r| r.path == "/api/v1/meta"), "{asked:#?}");
+}
+
 #[test]
 fn the_galaxies_are_listed_page_by_page() {
     let mock = galaxy_mock();

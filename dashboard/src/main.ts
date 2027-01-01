@@ -77,7 +77,7 @@ function frame(user: string): void {
       "nav",
       { "aria-label": "The dashboard" },
       sideLink(route(), "grid", "Spaces"),
-      sideLink(route("galaxies"), "galaxy", "Galaxies"),
+      hasGalaxies ? sideLink(route("galaxies"), "galaxy", "Galaxies") : null,
       sideLink(route("tokens"), "link", "Tokens"),
       // The parts of the administration the person may read: no link to another.
       admin[0] ? h("p", { class: "label" }, "Administration") : null,
@@ -166,6 +166,9 @@ async function start(): Promise<void> {
   let me: Me;
   try {
     me = await call<Me>("/api/v1/users/me");
+    // Only then: the Hub answers this one whatever the token is, and an answer
+    // ends the guard against a loop of sign-ins.
+    hasGalaxies = (await call<{ galaxies?: boolean }>("/api/v1/meta")).galaxies !== false;
   } catch (e) {
     if ((e as Partial<ApiFailure>).status !== 401) {
       problem(failureText(e), true);

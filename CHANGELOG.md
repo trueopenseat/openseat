@@ -9,6 +9,22 @@ evaluation and development on a machine where every publisher is trusted.
 See the status in [docs/status.md](./docs/status.md) and the known
 limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
+### Galaxies can be turned off
+
+- `galaxies.enabled = false` in the Hub's configuration turns galaxies off. The
+  default is `true`, and nothing changes without the key. Everything about
+  galaxies, their volumes and the offers of their spaces is then refused with
+  the new code `galaxy.turned_off` (HTTP 403), for everybody and whatever name
+  is given; spaces of people work as before.
+- A Hub that still has a galaxy refuses to start so, and names the galaxies and
+  the deleted volumes that are held. `openseat-hub check` reports the same.
+- `GET /api/v1/meta` has the new field `galaxies`, which a client takes as
+  `true` when it is absent. The dashboard then shows nothing of galaxies, and
+  the CLI says that they are turned off.
+- In a cluster every node needs the same value. No galaxy is made while a node
+  with galaxies turned off is active or drains (`galaxy.cluster_mixed`). See
+  [docs/galaxies.md](./docs/galaxies.md#turning-galaxies-off).
+
 ### A value the Hub makes for a space
 
 - A space of the type `elixir` gets a `SECRET_KEY_BASE` that the Hub makes when

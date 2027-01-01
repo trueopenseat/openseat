@@ -177,6 +177,7 @@ impl Client {
                 features: Vec::new(),
                 limits: None,
                 providers: Vec::new(),
+                galaxies: true,
             },
         };
         let reply = client.send(
@@ -205,6 +206,16 @@ impl Client {
         Ok(client)
     }
 
+    /// Refuses, in the words of the Hub, what is about galaxies on a Hub that
+    /// has them turned off. The Hub refuses it too, but a command may look for
+    /// a space or a galaxy first, and would then say what to do about that.
+    pub fn require_galaxies(&self) -> Result<()> {
+        if self.meta.galaxies {
+            return Ok(());
+        }
+        Err(openseat_types::galaxies::turned_off().into())
+    }
+
     /// Whether the client holds a token to send.
     pub fn has_token(&self) -> bool {
         self.token.is_some()
@@ -229,6 +240,7 @@ impl Client {
                 features: Vec::new(),
                 limits: None,
                 providers: Vec::new(),
+                galaxies: true,
             },
         }
     }

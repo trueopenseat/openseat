@@ -50,6 +50,7 @@ pub fn meta_of(app: &App) -> Meta {
                 kind: Some(p.kind),
             })
             .collect(),
+        galaxies: app.config.galaxies.enabled,
     }
 }
 

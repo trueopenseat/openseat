@@ -88,6 +88,7 @@ Each code has an entry in [Troubleshooting](../troubleshooting.md) that says wha
 | [`galaxy.cluster_mixed`](../troubleshooting.md#galaxycluster_mixed) | 409 | operator |
 | [`galaxy.owner_attachment`](../troubleshooting.md#galaxyowner_attachment) | 409 | caller |
 | [`galaxy.at_limit`](../troubleshooting.md#galaxyat_limit) | 409 | caller |
+| [`galaxy.turned_off`](../troubleshooting.md#galaxyturned_off) | 403 | operator |
 
 ## volume
 

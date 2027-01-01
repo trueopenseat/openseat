@@ -11,11 +11,12 @@ use crate::galaxy_roles::GalaxySets;
 use crate::permissions::may_give_space;
 use crate::{Auth, Principal, access, db};
 use openseat_store::model::{
-    AccessRule, Galaxy, GalaxyMember, OFFER_LASTS_MS, OfferEnd, Owner, Principal as RulePrincipal,
-    RoleRow, Space, SpaceOffer, SpaceRole, User,
+    AccessRule, Galaxy, GalaxyMember, MemberState, OFFER_LASTS_MS, OfferEnd, Owner,
+    Principal as RulePrincipal, RoleRow, Space, SpaceOffer, SpaceRole, User,
 };
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::galaxies::PutBounds;
+use openseat_types::config::GALAXIES_ENABLED;
 use openseat_types::galaxies::{
     GalaxyBounds, GalaxyName, GalaxySettings, MAX_GALAXY_DESCRIPTION, MAX_GALAXY_MEMBERS,
     MAX_GALAXY_TITLE, MAX_GALAXY_VOLUMES, reserved_prefix,
@@ -128,7 +129,26 @@ impl<S: Store + Clone + 'static> Auth<S> {
             "galaxies",
             ErrorCode::GalaxyClusterMixed,
         )
-        .await
+        .await?;
+        // A node that starts with galaxies turned off looks for galaxies once
+        // it is active. Likeness keeps it out while another node is active,
+        // but not beside one that drains and still answers: that one makes
+        // none from here on (GX-78). A node records the item only when it is
+        // off.
+        let members = self.inner.store.members().await.map_err(db)?;
+        let off = members.iter().any(|(member, _)| {
+            member.ended_at.is_none()
+                && matches!(member.state, MemberState::Active | MemberState::Draining)
+                && member.fingerprints.contains_key(GALAXIES_ENABLED)
+        });
+        if off {
+            return Err(Error::new(
+                ErrorCode::GalaxyClusterMixed,
+                "A node of the cluster is set to have no galaxies (`galaxies.enabled`), so none \
+                 is changed now. An operator gives every node the same value. Then try again.",
+            ));
+        }
+        Ok(())
     }
 
     /// Refuses a dashboard token whose person holds more after a fresh

@@ -373,6 +373,10 @@ and how many secrets, integrations and access rules come along. An
 administrator who signed in more than 15 minutes ago sees only the galaxies
 they are a member of; the screen says so and offers to sign in again.
 
+Where the operator [turned galaxies off](galaxies.md#turning-galaxies-off) the
+frame has no such link, the Roles screen leaves galaxy roles out, and an
+address below `#/galaxies` says that galaxies are turned off on this Hub.
+
 A galaxy's page (`#/galaxies/<name>`) has these parts:
 
 | Part | Shows | Changes, each by a strong review | Permission |

@@ -404,8 +404,15 @@ async fn a_node_with_another_volumes_directory_does_not_join() {
             Some("`isolation.volume_gids`"),
         ),
         (
+            "without",
+            "[galaxies]\nenabled = false\n".to_owned(),
+            Some("`galaxies.enabled`"),
+        ),
+        (
             "default",
-            format!("[storage]\nvolumes_dir = \"{root}/data/volumes\"\n"),
+            format!(
+                "[storage]\nvolumes_dir = \"{root}/data/volumes\"\n[galaxies]\nenabled = true\n"
+            ),
             None,
         ),
     ];

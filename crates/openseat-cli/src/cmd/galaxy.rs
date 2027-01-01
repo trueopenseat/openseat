@@ -450,6 +450,7 @@ pub(super) struct BoundsArg {
 pub(super) fn admin(ctx: &Ctx, command: AdminGalaxiesCommand) -> Result<()> {
     let AdminGalaxiesCommand::Bounds { name, bounds } = command;
     let client = ctx.client()?;
+    client.require_galaxies()?;
     let set = PutBounds {
         max_spaces: bounds.max_spaces,
         max_volumes: bounds.max_volumes,
@@ -470,5 +471,6 @@ pub(super) fn admin(ctx: &Ctx, command: AdminGalaxiesCommand) -> Result<()> {
 
 pub fn run(ctx: &Ctx, args: GalaxyArgs) -> Result<()> {
     let client = ctx.client()?;
+    client.require_galaxies()?;
     dispatch(ctx, &client, args.command).map_err(|failure| explain(&client, failure))
 }

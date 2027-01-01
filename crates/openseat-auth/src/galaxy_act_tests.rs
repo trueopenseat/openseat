@@ -796,6 +796,32 @@ async fn a_narrow_token_gives_no_galaxy_role() {
         .unwrap();
 }
 
+/// A node that has galaxies turned off looks for galaxies when it is active,
+/// and never again: none is made beside it (GX-78). One that is refused for
+/// the difference stays joining, and changes nothing here.
+#[tokio::test]
+async fn a_node_without_galaxies_stops_new_galaxies() {
+    use openseat_store::repo::MemberRepo;
+    let w = world().await;
+    let adm = w.hub.principal(&w.adm).await;
+    let node = w
+        .hub
+        .member_with(
+            openseat_types::release::GALAXIES_SERIAL,
+            &["galaxies.enabled"],
+        )
+        .await;
+    let auth = &w.hub.auth;
+    auth.create_galaxy(&adm, named("research")).await.unwrap();
+    w.hub.store.activate_member(&node).await.unwrap();
+    let error = auth.create_galaxy(&adm, named("sales")).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::GalaxyClusterMixed);
+    assert!(error.message.contains("`galaxies.enabled`"), "{error}");
+    assert_eq!(w.hub.store.list_galaxies().await.unwrap().len(), 3);
+    w.hub.store.leave_member(&node, false).await.unwrap();
+    auth.create_galaxy(&adm, named("sales")).await.unwrap();
+}
+
 #[tokio::test]
 async fn an_older_node_stops_new_galaxies() {
     let w = world().await;

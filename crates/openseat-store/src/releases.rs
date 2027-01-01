@@ -33,6 +33,9 @@ pub const MUST_KNOW: &[i64] = &[HUB_LOCK_MIGRATION];
 /// (stage 6, 6.4-D, C94).
 pub const HUB_LOCK_MIGRATION: i64 = 38;
 
+/// The migration that made the tables of galaxies and their volumes.
+pub const GALAXIES_MIGRATION: i64 = 40;
+
 /// The serial such a migration is recorded with: above any binary's own,
 /// so that every binary that does not know it refuses the database by the
 /// rule of [`too_new`], binaries that were built before this list was

@@ -109,6 +109,7 @@ pub fn meta() -> Meta {
         features: vec![],
         limits: None,
         providers: vec![],
+        galaxies: true,
     }
 }
 
