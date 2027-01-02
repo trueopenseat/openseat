@@ -98,6 +98,7 @@ codes! {
     GalaxyClusterMixed => "galaxy.cluster_mixed", Some(409), Operator;
     GalaxyOwnerAttachment => "galaxy.owner_attachment", Some(409), Caller;
     GalaxyAtLimit => "galaxy.at_limit", Some(409), Caller;
+    GalaxyTurnedOff => "galaxy.turned_off", Some(403), Operator;
     VolumeNotFound => "volume.not_found", Some(404), Caller;
     VolumeInUse => "volume.in_use", Some(409), Caller;
     VolumeBackendMismatch => "volume.backend_mismatch", Some(409), Caller;
@@ -473,7 +474,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 238);
+        assert_eq!(seen.len(), 239);
     }
 
     #[test]
@@ -609,6 +610,7 @@ mod tests {
                 Fault::Caller,
             ),
             (GalaxyAtLimit, "galaxy.at_limit", 409, Fault::Caller),
+            (GalaxyTurnedOff, "galaxy.turned_off", 403, Fault::Operator),
             (SpaceGalaxyOwned, "space.galaxy_owned", 409, Fault::Caller),
             (VolumeNotFound, "volume.not_found", 404, Fault::Caller),
             (VolumeInUse, "volume.in_use", 409, Fault::Caller),
@@ -638,7 +640,7 @@ mod tests {
             (OfferNotFound, "offer.not_found", 404, Fault::Caller),
             (OfferExpired, "offer.expired", 409, Fault::Caller),
         ];
-        assert_eq!(rows.len(), 20);
+        assert_eq!(rows.len(), 21);
         for (code, text, status, fault) in rows {
             assert_eq!(code.as_str(), text);
             assert_eq!(code.http_status(), Some(status), "{code}");

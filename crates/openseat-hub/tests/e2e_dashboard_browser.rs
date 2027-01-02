@@ -3371,6 +3371,53 @@ fn ready_for_volumes(hub: &PlainHub, gown: &str, in_part: bool) {
     }
 }
 
+/// With `galaxies.enabled = false` no screen offers anything of galaxies, an
+/// address of one says why, and nothing of them is asked of the Hub.
+#[test]
+fn a_hub_without_galaxies_shows_nothing_of_them_in_the_browser() {
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(&format!("{ON}[galaxies]\nenabled = false\n"));
+    hub.person("gown", "publisher");
+    hub.add_space("board", "gown", Visibility::Private, None, "static", 1);
+    let seen = drive(
+        "dashboard_galaxies_off.cjs",
+        &json!({
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "cookie": hub.cookie_of("admin"),
+        }),
+        String::new,
+    );
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    let screens = seen["screens"].as_object().unwrap();
+    assert_eq!(screens.len(), 8, "{seen:#}");
+    for (at, screen) in screens {
+        let links = screen["links"].as_array().unwrap();
+        assert!(links.iter().any(|l| l == "Spaces"), "{at}: {seen:#}");
+        for part in ["links", "text", "names"] {
+            let said = screen[part].to_string().to_lowercase();
+            // The screens that say why, and what the admin role holds.
+            let may = part == "text" && (at.contains("galaxies") || at.ends_with("server/admin"));
+            assert!(may || !said.contains("galax"), "{at}, {part}: {said}");
+        }
+        if at.starts_with("#/galaxies") {
+            let said = "Galaxies\n\nGalaxies are turned off on this Hub.";
+            assert_eq!(screen["text"], said, "{at}");
+        }
+    }
+    let roles = text_of(&screens["#/admin/roles"], "text");
+    assert!(roles.contains("Space roles"), "{roles}");
+    for path in seen["asked"].as_array().unwrap() {
+        let path = path.as_str().unwrap();
+        let of_them = path.contains("/galaxies") || path.contains("/offers");
+        assert!(!of_them, "{path}");
+    }
+    complaints_are(&seen, Vec::new());
+}
+
 #[test]
 fn a_volume_is_made_changed_connected_deleted_and_restored_in_the_browser() {
     if skipped() {

@@ -1553,6 +1553,8 @@ async function show(): Promise<void> {
     await adminScreen(mine, parts.slice(1));
   } else if (first === "tokens") {
     await tokensScreen(mine);
+  } else if (first === "galaxies" && !hasGalaxies) {
+    mount(root(), h("h1", null, "Galaxies"), h("p", null, "Galaxies are turned off on this Hub."));
   } else if (first === "galaxies") {
     await (name ? galaxyScreen(mine, name, tab) : galaxiesScreen(mine));
   } else if (first === "spaces" && name !== undefined) {

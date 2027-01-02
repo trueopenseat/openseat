@@ -6,6 +6,7 @@ takes no space along.
 
 Galaxies are optional. An upgrade makes none and changes no space. A space is
 in one galaxy or in none, and a galaxy holds spaces, never another galaxy.
+An operator can [turn galaxies off](#turning-galaxies-off).
 
 What works in this release: galaxies, their members and roles, and spaces that
 a galaxy owns. The command line makes galaxies and manages their members
@@ -562,6 +563,44 @@ its own tool.
 volume. Delete its spaces or move them out first, and delete its volumes; a
 deleted volume counts until its data is removed
 ([`galaxy.not_empty`](./troubleshooting.md#galaxynot_empty)).
+
+## Turning galaxies off
+
+A Hub whose operator does not want galaxies has none:
+
+```toml
+[galaxies]
+enabled = false
+```
+
+Then everything about galaxies, their volumes and the offers of their spaces
+is refused with
+[`galaxy.turned_off`](./troubleshooting.md#galaxyturned_off), whatever name is
+given and whoever asks; an administrator cannot do it either. `GET
+/api/v1/meta` says `"galaxies": false`, the dashboard shows nothing of
+galaxies, and `openseat galaxy` says that they are turned off. Spaces of
+people, their access and their deployments work as before. What was done with
+galaxies earlier stays in the event log, and galaxy roles stay in the database.
+
+A Hub that still has a galaxy refuses to start with `enabled = false`, because
+nobody could reach what the galaxy owns. The message names the galaxies, and
+the deleted volumes that are still held; `openseat-hub check` says the same
+before you restart. To turn galaxies off on such a Hub:
+
+1. Leave `enabled` out, or set it to `true`, and start the Hub.
+2. [Move the spaces of each galaxy out](#moving-a-space-out) or delete them,
+   and delete its volumes.
+3. Wait until the data of the deleted volumes is removed, which the Hub does
+   when `galaxies.volume_hold` is over.
+4. [Delete each galaxy](#deleting-a-galaxy).
+5. Set `enabled = false` and start the Hub again.
+
+In a cluster every node needs the same value, so stop every node before you
+change it ([cluster.md](./cluster.md#nodes-must-be-alike)). While a node with
+`enabled = false` runs beside one that has galaxies, no galaxy is made
+([`galaxy.cluster_mixed`](./troubleshooting.md#galaxycluster_mixed)).
+
+To have galaxies again, take the line out and restart the Hub.
 
 ## Events
 

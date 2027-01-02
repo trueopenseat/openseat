@@ -719,7 +719,10 @@ asks for your password again.
 
 A galaxy owns spaces for a team. Its members are accounts and groups, each
 with one galaxy role: `owner`, `admin`, `publisher`, `member` or one an
-administrator made (`openseat admin roles list --kind galaxy`).
+administrator made (`openseat admin roles list --kind galaxy`). On a server
+with [galaxies turned off](./galaxies.md#turning-galaxies-off) these commands,
+`openseat spaces` and `openseat deploy --galaxy` stop with
+`galaxy.turned_off`.
 
 | Command | Meaning |
 | --- | --- |

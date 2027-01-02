@@ -37,7 +37,7 @@ async function rolesScreen(mine: number, body: HTMLElement, rest: string[]): Pro
         server[0]?.holders ? null : h("p", { class: "note" }, "Sign in again to see who holds each role. ", freshSignInButton()),
         ...(role
           ? rolePage(role, { server, space, galaxy }, all)
-          : [rolesTable("Server roles", server), rolesTable("Space roles", space), rolesTable("Galaxy roles", galaxy), roleForm("space", null, space, all), roleForm("server", null, space, all), roleForm("galaxy", null, space, all)]),
+          : [rolesTable("Server roles", server), rolesTable("Space roles", space), hasGalaxies ? rolesTable("Galaxy roles", galaxy) : null, roleForm("space", null, space, all), roleForm("server", null, space, all), hasGalaxies ? roleForm("galaxy", null, space, all) : null]),
       );
     }
   } catch (e) {
@@ -165,7 +165,8 @@ function roleForm(kind: RoleKind, now: RoleData | null, spaceRoles: RoleData[], 
   const fields = [
     now?.seeded ? h("p", null, "A seeded role keeps its name.") : name.box,
     description.box,
-    ...byClass(all.filter((p) => p.kind === kind), own, box),
+    // Without galaxies a role only keeps what is for them.
+    ...byClass(all.filter((p) => p.kind === kind && (hasGalaxies || !p.name.startsWith("server.galaxies.") || from?.permissions.includes(p.name))), own, box),
   ];
   if (kind === "server") {
     wide.reach = from?.reach ?? "viewer";

@@ -14,7 +14,8 @@ use openseat_store::model::{AccessRule, Galaxy, Millis, Owner, Space, SpaceOffer
 use openseat_store::repo::{AccessRepo, GalaxyRepo, SpaceRepo};
 use openseat_types::api::Route;
 use openseat_types::api::tokens::{ScopeEntry, TokenScope};
-use openseat_types::galaxies::GalaxyName;
+use openseat_types::config::GalaxiesConfig;
+use openseat_types::galaxies::{GalaxyName, turned_off};
 use openseat_types::id::{GalaxyId, SpaceId, SpaceName};
 use openseat_types::permissions::{Class, Perm, PermSet, RoleKind, ScopeGrant, seeded};
 use openseat_types::{Error, ErrorCode};
@@ -427,6 +428,16 @@ pub async fn layer(
         .into_response();
     }
     answer
+}
+
+/// Refuses a row of galaxies while `galaxies.enabled` is off (GX-78). It is
+/// asked where a `Caller` is made, and nowhere else: the caller is known, and
+/// nothing about a galaxy was looked up.
+pub(crate) fn refuse_turned_off(galaxies: &GalaxiesConfig, row: &Row) -> ApiResult<()> {
+    if row.of_galaxies() && !galaxies.enabled {
+        return Err(turned_off().into());
+    }
+    Ok(())
 }
 
 /// The scopes a token of the `dashboard` form has at a route: what its row
@@ -1141,8 +1152,14 @@ impl Caller {
 
 /// A caller made for what the Hub does for a person after they agreed to
 /// it: the checks of the route, as its row says.
-pub(crate) fn of_person(p: Principal, ctx: Ctx, route: &Route) -> ApiResult<Caller> {
+pub(crate) fn of_person(
+    galaxies: &GalaxiesConfig,
+    p: Principal,
+    ctx: Ctx,
+    route: &Route,
+) -> ApiResult<Caller> {
     let row = row_for(route);
+    refuse_turned_off(galaxies, row)?;
     let caller = Caller {
         p,
         ctx,
@@ -1498,13 +1515,27 @@ mod tests {
             client: [127, 0, 0, 1].into(),
             https: false,
         };
-        let refused = of_person(session(ServerRole::Publisher), ctx(), &integrations::CREATE);
+        let refused = of_person(
+            &GalaxiesConfig::default(),
+            session(ServerRole::Publisher),
+            ctx(),
+            &integrations::CREATE,
+        );
         let Err(error) = refused else {
             panic!("a publisher was let make an integration")
         };
         assert_eq!(error.0.code, ErrorCode::AuthForbidden);
-        assert!(of_person(session(ServerRole::Admin), ctx(), &integrations::CREATE).is_ok());
+        assert!(
+            of_person(
+                &GalaxiesConfig::default(),
+                session(ServerRole::Admin),
+                ctx(),
+                &integrations::CREATE
+            )
+            .is_ok()
+        );
         let refused = of_person(
+            &GalaxiesConfig::default(),
             session(ServerRole::Publisher),
             ctx(),
             &integrations::DISCOVER,
@@ -1513,8 +1544,24 @@ mod tests {
             panic!("a publisher was let read a service's metadata")
         };
         assert_eq!(error.0.code, ErrorCode::AuthForbidden);
-        assert!(of_person(session(ServerRole::Admin), ctx(), &integrations::DISCOVER).is_ok());
-        assert!(of_person(session(ServerRole::Publisher), ctx(), &tokens::LIST).is_ok());
+        assert!(
+            of_person(
+                &GalaxiesConfig::default(),
+                session(ServerRole::Admin),
+                ctx(),
+                &integrations::DISCOVER
+            )
+            .is_ok()
+        );
+        assert!(
+            of_person(
+                &GalaxiesConfig::default(),
+                session(ServerRole::Publisher),
+                ctx(),
+                &tokens::LIST
+            )
+            .is_ok()
+        );
     }
 
     /// Facts that meet every need below, for a test to take from.

@@ -38,7 +38,7 @@ sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 starlark = "0.14"
 tempfile = "3"
-zbus = "5.19.2"
+zbus = "5.19.3"
 listenfd = "1"
 # Installs a seccomp filter on the arguments of calls, which systemd cannot
 # do, without `unsafe` here (openseat-helper, `project_filter`).

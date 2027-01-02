@@ -238,6 +238,11 @@ impl Hub {
     /// node that has joined and not ended. Its id is answered; end it with
     /// `leave_member`.
     pub async fn member_of_release(&self, serial: u32) -> openseat_store::model::NodeId {
+        self.member_with(serial, &[]).await
+    }
+
+    /// [`Hub::member_of_release`] with fingerprints of these items.
+    pub async fn member_with(&self, serial: u32, items: &[&str]) -> openseat_store::model::NodeId {
         use openseat_store::model::{HostMark, JoinRule, Joined, NewMember, NodeId, Release};
         use openseat_store::repo::MemberRepo;
         let id = NodeId("old-node-id".to_owned());
@@ -252,7 +257,10 @@ impl Hub {
                         serial,
                     },
                     platform: "test".to_owned(),
-                    fingerprints: std::collections::BTreeMap::new(),
+                    fingerprints: items
+                        .iter()
+                        .map(|item| ((*item).to_owned(), "test".to_owned()))
+                        .collect(),
                     host: HostMark {
                         boot_id: "test".to_owned(),
                         lock_dev: 0,

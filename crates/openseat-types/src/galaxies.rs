@@ -180,6 +180,15 @@ pub struct GalaxySettings {
     pub later: BTreeMap<String, serde_json::Value>,
 }
 
+/// The answer to whatever names or asks about galaxies on a Hub that has them
+/// turned off (GX-78). It is one text, so that it says nothing of a name.
+pub fn turned_off() -> crate::Error {
+    crate::Error::new(
+        crate::ErrorCode::GalaxyTurnedOff,
+        "Galaxies are turned off on this Hub. An operator turns them on with `galaxies.enabled`.",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

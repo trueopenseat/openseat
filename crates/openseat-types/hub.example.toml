@@ -394,6 +394,7 @@ follow_max_idle = "90d"
 
 # Galaxies: groups of spaces with members and volumes of their own.
 #   [galaxies]
+#   enabled = true                   # false: this Hub has no galaxies
 #   max = 1000
 #   reserved_names = []              # names no galaxy may take
 #   volume_scan_interval = "10m"     # how often measured volumes are counted
