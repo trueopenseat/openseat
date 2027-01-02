@@ -35,6 +35,11 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   the last lines of the output also when the deployment's log was full.
 - A Git dependency in `Cargo.lock` on another port than 443 is refused at plan,
   with `restore.repository_denied`, and no longer fails in the middle of the build.
+- The message of `restore.timeout` says when the whole phase took too long, that
+  the wait for a build's turn is part of it, and which keys count.
+  `openseat deploy --wait` now waits as long as the deployment before it may take
+  (40 minutes with the default limits). Before, the command gave up after one
+  minute, and with more than one node the Hub after 30.
 
 ### Maintenance containers on a slow disk
 

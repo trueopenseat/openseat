@@ -157,7 +157,7 @@ openseat deploy --galaxy analytics
 | Argument or option | Meaning |
 | --- | --- |
 | `[DIR]` | The project directory. Default `.`. |
-| `--wait` | Queue behind a deployment in progress instead of being refused with `deploy.in_progress`. |
+| `--wait` | Queue behind a deployment in progress instead of being refused with `deploy.in_progress`. The Hub waits as long as that one may take (40 minutes with the default limits, longer with a longer `builds.timeout`, `builds.rust.timeout` or `builds.elixir.timeout`), then refuses with that code. |
 | `--detach` | Start the deployment and return without following it. |
 | `--follow <ID>` | Follow a deployment that was started before, by its id. |
 | `--cancel <ID>` | Cancel a deployment, by its id, and return. Not with the other options. |

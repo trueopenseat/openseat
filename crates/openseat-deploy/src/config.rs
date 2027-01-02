@@ -128,7 +128,8 @@ impl AddressRule {
 /// The longest each step of a deployment may take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StepTimeouts {
-    /// Waiting for another deployment of the space, with `--wait`.
+    /// Waiting for another change of the space to end. For another
+    /// deployment see [`StepTimeouts::behind_another`].
     pub queue: Duration,
     pub plan: Duration,
     /// The whole restore; one build is also limited by `builds.timeout`, or
@@ -144,6 +145,19 @@ pub struct StepTimeouts {
     /// How long a change waits for its new instance, beyond
     /// `startup_timeout`.
     pub change_margin: Duration,
+}
+
+impl StepTimeouts {
+    /// How long a deployment waits for another of its space to end, with
+    /// `--wait` and in a rebuild: `queue`, and at least as long as the other
+    /// one may take with an ordinary `startup_timeout`, so that it does not
+    /// fail only because it waited.
+    pub fn behind_another(&self) -> Duration {
+        // The default of `startup_timeout`.
+        let startup = Duration::from_secs(2 * 60);
+        let longest = self.plan + self.restore + startup + self.start_margin + self.activate;
+        self.queue.max(longest)
+    }
 }
 
 impl Default for StepTimeouts {
@@ -670,6 +684,25 @@ mod tests {
                 base_path: String::new(),
             }
         );
+    }
+
+    #[test]
+    fn a_deployment_waits_for_another_as_long_as_that_may_take() {
+        let mut hub = HubConfig::default();
+        let waits = |hub: &HubConfig| {
+            let timeouts = DeployConfig::from_hub(hub, "node-1").timeouts;
+            let behind = timeouts.behind_another();
+            assert!(behind > timeouts.plan + timeouts.restore + timeouts.start_margin);
+            behind
+        };
+        // 35 minutes of a restore, and the other steps with two minutes for
+        // the start.
+        assert_eq!(waits(&hub), Duration::from_secs(40 * 60));
+        hub.builds.timeout = "4h".parse().unwrap();
+        assert!(waits(&hub) > Duration::from_secs(245 * 60));
+        // Never shorter than any other wait.
+        hub.builds.timeout = "1m".parse().unwrap();
+        assert_eq!(waits(&hub), Duration::from_secs(30 * 60));
     }
 
     #[test]

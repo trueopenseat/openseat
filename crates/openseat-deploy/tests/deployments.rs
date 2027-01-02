@@ -2722,8 +2722,22 @@ async fn a_step_that_takes_too_long_is_given_up() {
     );
     hub.clock.advance(Duration::from_secs(2));
     let ended = hub.finish(begun.id).await;
-    hub.assert_failed(&ended, ErrorCode::RestoreTimeout, Phase::Restore)
+    let error = hub
+        .assert_failed(&ended, ErrorCode::RestoreTimeout, Phase::Restore)
         .await;
+    // The wait for a build's turn is part of that time, and is said.
+    for part in [
+        "longer than 30s",
+        "the wait for a build's turn",
+        "`builds.concurrent`",
+        "`builds.timeout`",
+    ] {
+        assert!(
+            error.message.to_lowercase().contains(part),
+            "{}",
+            error.message
+        );
+    }
     hub.assert_serving(space.id, &first).await;
 }
 

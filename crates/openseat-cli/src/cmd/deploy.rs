@@ -661,8 +661,7 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
         }
     ));
 
-    let deployment: Deployment = client.call(
-        Method::Post,
+    let deployment: Deployment = client.create_deployment(
         &deployments_path(&file.space.name),
         &CreateDeployment {
             bundle_id: Some(uploaded.id),
@@ -672,7 +671,6 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
             keep_settings: args.keep_settings,
             clean_build: args.clean_build,
         },
-        None,
     )?;
     if args.detach {
         ctx.out.emit(&deployment, || {
@@ -793,8 +791,7 @@ fn deploy_from_source(ctx: &Ctx, args: &DeployArgs) -> Result<()> {
     ));
     // The Hub answers once it has fetched the repository, which may take
     // longer than an ordinary call.
-    let deployment: Deployment = client.call_fetching(
-        Method::Post,
+    let deployment: Deployment = client.create_deployment(
         &deployments_path(&space),
         &CreateDeployment {
             bundle_id: None,

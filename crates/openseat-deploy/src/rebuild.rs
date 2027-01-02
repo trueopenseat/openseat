@@ -1260,7 +1260,7 @@ impl<S: Store + 'static> Deployer<S> {
         let deadline = inner
             .clock
             .now()
-            .saturating_add(inner.config.timeouts.queue.as_millis() as u64);
+            .saturating_add(inner.config.timeouts.behind_another().as_millis() as u64);
         let mut marked = false;
         let made = loop {
             let step = inner.rebuilds.step.lock().await;

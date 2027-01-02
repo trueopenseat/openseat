@@ -270,6 +270,44 @@ fn build_time_key(environment: Option<&EnvironmentPlan>) -> &'static str {
     }
 }
 
+/// What a deployment says whose restore took too long. The time begins
+/// before the build has its turn, so that it can pass while other builds
+/// run; an uploaded program waits for no turn.
+fn restore_too_long(environment: Option<&EnvironmentPlan>, limit: Duration) -> String {
+    let limit = openseat_types::units::Duration::from_millis(
+        u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+    );
+    let (turns, time) = (build_turns_key(environment), build_time_key(environment));
+    match turns {
+        Some(turns) => format!(
+            "restoring the environment took longer than {limit} and was given up. The wait for \
+             a build's turn counts too: when other builds were running, deploy again once they \
+             have ended. The operator can raise {turns}, for more builds at once, or `{time}`"
+        ),
+        None => format!(
+            "restoring the environment took longer than {limit} and was given up. The operator \
+             can raise `{time}`"
+        ),
+    }
+}
+
+/// The keys that say how many builds of the plan's kind run at once. `None`
+/// for what is not built.
+fn build_turns_key(environment: Option<&EnvironmentPlan>) -> Option<&'static str> {
+    match environment {
+        Some(EnvironmentPlan::RustCargo { .. }) => {
+            Some("`builds.concurrent` and `builds.rust.concurrent`")
+        }
+        Some(EnvironmentPlan::ElixirMix { .. }) => {
+            Some("`builds.concurrent` and `builds.elixir.concurrent`")
+        }
+        Some(EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. }) => {
+            Some("`builds.concurrent`")
+        }
+        Some(EnvironmentPlan::PrebuiltBinary { .. }) | None => None,
+    }
+}
+
 /// The state of one running deployment, as its task sees it.
 pub(crate) struct Run {
     pub(crate) row: Deployment,
@@ -734,7 +772,7 @@ impl<S: Store + 'static> Deployer<S> {
         let deadline = inner
             .clock
             .now()
-            .saturating_add(inner.config.timeouts.queue.as_millis() as u64);
+            .saturating_add(inner.config.timeouts.behind_another().as_millis() as u64);
         // From before its lock is asked for until it runs, the deployment
         // is this process's to drive: the housekeeping leaves it alone.
         let mut locking = Locking::new(&inner.locking);
@@ -1587,11 +1625,7 @@ impl<S: Store + 'static> Deployer<S> {
             || {
                 Error::new(
                     ErrorCode::RestoreTimeout,
-                    format!(
-                        "restoring the environment took too long and was given up. The \
-                         operator can raise `{}`",
-                        build_time_key(planned.plan.environment())
-                    ),
+                    restore_too_long(planned.plan.environment(), timeouts.restore),
                 )
             },
             self.restore(&space, &planned, &bundle_dir, &run.log, &run.asked),

@@ -63,7 +63,7 @@ impl Reply {
 }
 
 /// How long a request may wait for its answer.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Wait {
     /// An ordinary call: a minute.
     Short,
@@ -74,15 +74,36 @@ enum Wait {
     /// repository: longer than the most `limits.source_download_time`
     /// allows, with the unpacking and storing after it.
     Fetch,
+    /// A deployment that queues behind another of its space: the Hub
+    /// answers once that one has ended, or once it has waited for as long as
+    /// one may take.
+    Queue,
 }
 
 /// How long the CLI waits for the answer to a deployment from a source.
 pub const FETCH_WAIT: Duration = Duration::from_secs(45 * 60);
 
+/// How long the CLI waits for the answer to a deployment that queues. The
+/// Hub's own limit follows its configuration, which the CLI does not know,
+/// and is shorter; this is for a connection that died unseen.
+pub const QUEUE_WAIT: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// How long the answer to a deployment's request may take.
+fn wait_for_deployment(request: &api::deployments::CreateDeployment) -> Wait {
+    if request.wait {
+        Wait::Queue
+    } else if request.from_source.is_some() {
+        Wait::Fetch
+    } else {
+        Wait::Short
+    }
+}
+
 pub struct Client {
     agent: ureq::Agent,
     long_agent: ureq::Agent,
     fetch_agent: ureq::Agent,
+    queue_agent: ureq::Agent,
     pub server: String,
     token: Option<String>,
     pub meta: Meta,
@@ -114,10 +135,14 @@ fn agent(wait: Wait) -> ureq::Agent {
             .timeout_per_write(Some(Duration::from_secs(120)))
             .timeout_recv_response(Some(Duration::from_secs(600)))
             .accept_encoding("identity"),
-        Wait::Fetch => builder
+        Wait::Fetch | Wait::Queue => builder
             .timeout_send_request(Some(Duration::from_secs(30)))
             .timeout_send_body(Some(Duration::from_secs(60)))
-            .timeout_recv_response(Some(FETCH_WAIT))
+            .timeout_recv_response(Some(if wait == Wait::Queue {
+                QUEUE_WAIT
+            } else {
+                FETCH_WAIT
+            }))
             .timeout_recv_body(Some(Duration::from_secs(60))),
         Wait::Short => builder
             .timeout_send_request(Some(Duration::from_secs(30)))
@@ -165,6 +190,7 @@ impl Client {
             agent: agent(Wait::Short),
             long_agent: agent(Wait::Long),
             fetch_agent: agent(Wait::Fetch),
+            queue_agent: agent(Wait::Queue),
             server: target.server.clone(),
             token: target.token.clone(),
             meta: Meta {
@@ -228,6 +254,7 @@ impl Client {
             agent: agent(Wait::Short),
             long_agent: agent(Wait::Long),
             fetch_agent: agent(Wait::Fetch),
+            queue_agent: agent(Wait::Queue),
             server: server.to_owned(),
             token: None,
             meta: Meta {
@@ -395,6 +422,7 @@ impl Client {
             Wait::Short => &self.agent,
             Wait::Long => &self.long_agent,
             Wait::Fetch => &self.fetch_agent,
+            Wait::Queue => &self.queue_agent,
         };
         let bad = |e: http::Error| Failure::usage(format!("the request could not be built: {e}"));
         let uploading = matches!(payload, Payload::Bundle(_));
@@ -580,17 +608,17 @@ impl Client {
         .parse()
     }
 
-    /// As [`Client::call`], waiting as long as a deployment from a Git
-    /// source may take to be answered ([`FETCH_WAIT`]).
-    pub fn call_fetching<T: DeserializeOwned>(
+    /// Asks for a deployment, and waits for the answer as long as it may
+    /// take: [`FETCH_WAIT`] for one from a Git source, [`QUEUE_WAIT`] for
+    /// one that queues behind another.
+    pub fn create_deployment(
         &self,
-        method: Method,
         path: &str,
-        body: &impl Serialize,
-    ) -> Result<T> {
+        body: &api::deployments::CreateDeployment,
+    ) -> Result<crate::answers::Deployment> {
         self.send_waiting(
-            Wait::Fetch,
-            method,
+            wait_for_deployment(body),
+            Method::Post,
             path,
             Payload::json(body)?,
             None,
@@ -741,6 +769,24 @@ mod tests {
     fn a_deployment_from_a_source_is_waited_for_longer_than_the_hub_may_fetch() {
         let most = openseat_types::config::SOURCE_DOWNLOAD_TIME_RANGE.1;
         assert!(FETCH_WAIT > Duration::from_secs(most + 10 * 60));
+    }
+
+    #[test]
+    fn a_deployment_that_queues_is_waited_for_longer_than_a_minute() {
+        let mut request = api::deployments::CreateDeployment {
+            bundle_id: None,
+            from_source: None,
+            wait: false,
+            foreign_bundle_id: None,
+            keep_settings: false,
+            clean_build: false,
+        };
+        assert_eq!(wait_for_deployment(&request), Wait::Short);
+        request.wait = true;
+        assert_eq!(wait_for_deployment(&request), Wait::Queue);
+        let limit = |wait| agent(wait).config().timeouts().recv_response;
+        assert_eq!(limit(Wait::Queue), Some(QUEUE_WAIT));
+        assert_eq!(limit(Wait::Fetch), Some(FETCH_WAIT));
     }
 
     #[test]

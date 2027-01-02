@@ -1252,6 +1252,13 @@ own limit, `builds.rust.timeout`, for the fetch and the compile together, and
 so has an Elixir build, `builds.elixir.timeout`; the message says which key to
 raise.
 
+The whole `restore` phase has five minutes more than the longest of the
+builds' limits. The wait for a build's turn is part of it, so a deployment can
+end with this code while other builds run and its own has hardly begun. The
+message then says that the restore took too long, and names
+`builds.concurrent`, which is how many builds run at once. Deploy again once
+the other builds have ended.
+
 ### `restore.build_note_unknown`
 
 HTTP none. Fault: operator.
