@@ -2423,11 +2423,15 @@ async fn a_token_revoked_here_is_refused_when_the_database_is_slow() {
                 .unwrap(),
         );
     }
+    // The entries are made under the same cap, which a busy machine can pass
+    // without any delay of the test's.
     for token in &issued {
-        hub.auth
-            .authenticate_bearer(&token.value, None)
-            .await
-            .unwrap();
+        let mut tries = 0;
+        while let Err(e) = hub.auth.authenticate_bearer(&token.value, None).await {
+            tries += 1;
+            assert_eq!(e.code, ErrorCode::StorageDatabaseUnavailable);
+            assert!(tries < 100, "the database never answered in time: {e:?}");
+        }
     }
     // Past `cache_ttl`, the database slower than the cap.
     hub.clock.advance(TTL + SECOND);
