@@ -571,11 +571,21 @@ Hub kept for later ones, of everybody who deploys there. The next build compiles
 everything again. Takes `-s`, `--space`, and asks nothing. It needs
 `space.deploy`.
 
-It stops no build and no instance. A build that runs while you clear keeps
-nothing for later ones. A version that was built with the cache goes on serving:
-the command says so, and a new deployment builds it anew. The Hub knows only that
-a Rust version *may* have been built with the cache, so it says this of every one
-while the cache is on.
+It stops no build and no instance, so what was built with the cache can still
+serve. The command says what applies:
+
+*   **The version that serves** may have been built with the cache. A new
+    deployment builds it anew. The Hub knows only that it *may* have been, so it
+    says this of every Rust version on a backend that can have a cache, also when
+    the cache is off now.
+*   **A deployment that is under way** may have taken something from the cache
+    already. It keeps nothing for later builds, but it goes live when it succeeds.
+    Deploy again after it, or stop it with `openseat deploy --cancel <ID>`.
+*   **Rolling back** to an earlier version brings back what was built with the
+    cache.
+
+With `--json` the first two are `serving_from_cache` and `deploying_from_cache`.
+Both are true when the Hub could not find out.
 
 ```bash
 openseat cache clear --space sales

@@ -2063,6 +2063,7 @@ fn the_words_of_the_command_line_for_the_cache() {
         generation: 3,
         freed_bytes: 5 << 20,
         serving_from_cache: true,
+        deploying_from_cache: false,
     };
     let answer = cleared.clone();
     let mock = Mock::start(move |r| {

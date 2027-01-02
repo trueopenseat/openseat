@@ -161,6 +161,14 @@ async fn an_unattended_deployment_uses_no_ones_cache() {
     let spec = built(&hub, space, "1", Asked::by_the_hub()).await.unwrap();
     assert_eq!(cache_of(&spec), nobodys());
     assert!(!cache_of(&spec).unwrap().keep_target);
+    // And the log says why everything is compiled.
+    let why = "no signed-in person asked for this build, so it compiles everything";
+    let of = async |source: &str, asked: Asked| {
+        let ended = deploy(&hub, space, source, asked).await;
+        log_of(&hub, &ended).contains(why)
+    };
+    assert!(of("2", Asked::by_the_hub()).await);
+    assert!(!of("2", by(hub.user)).await);
     // So a person has another environment for the same source.
     let mine = built(&hub, space, "1", by(hub.user)).await.unwrap();
     assert_eq!(cache_of(&mine), scope(hub.user, 0));
@@ -234,6 +242,7 @@ async fn a_clearing_raises_the_generation_and_removes_what_was_kept() {
     assert!(cleared.freed_bytes >= 2 * MIB, "{cleared:?}");
     assert!(cleared.serving_from_cache);
     assert!(!gone.exists() && stays.exists());
+    assert!(!cleared.deploying_from_cache);
     // What the backend asks before it keeps a directory.
     assert!(!still(space, 0).await && still(space, 1).await && still(other, 0).await);
     let event = hub.events.last("cache.cleared").unwrap();
@@ -259,6 +268,87 @@ async fn a_clearing_raises_the_generation_and_removes_what_was_kept() {
     refused.unwrap_err();
     assert!(kept.exists());
     assert!(!still(space, 1).await, "no answer is no");
+}
+
+/// The operator turns the cache off because of a bad version, and then
+/// somebody clears: the version that serves is still the bad one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clearing_after_the_cache_was_turned_off_still_warns_of_what_serves() {
+    let hub = Hub::with(curated("1GiB")).await;
+    let space = rust_space(&hub, "sales").await;
+    built(&hub, space, "1", by(hub.user)).await.unwrap();
+    let off = Hub::on(hub.host.clone(), config());
+    let cleared = (off.deployer)
+        .clear_cache(&hub.reload(space).await, hub.user, None)
+        .await
+        .unwrap();
+    assert!(cleared.serving_from_cache, "{cleared:?}");
+}
+
+/// Questions that fail after the clearing do not make it a failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_cannot_be_told_after_a_clearing_is_a_warning_and_no_error() {
+    let hub = Hub::with(curated("1GiB")).await;
+    let space = rust_space(&hub, "sales").await;
+    built(&hub, space, "1", by(hub.user)).await.unwrap();
+    let kept = slot(&hub.layout, space, 0, 1, 1);
+    let row = hub.reload(space).await;
+    hub.on_the_database("ALTER TABLE environments RENAME TO gone")
+        .await;
+    let cleared = hub.deployer.clear_cache(&row, hub.user, None).await;
+    let cleared = cleared.unwrap();
+    assert_eq!(cleared.generation, 1);
+    assert!(cleared.serving_from_cache && cleared.deploying_from_cache);
+    assert!(!kept.exists());
+}
+
+/// A build that runs during a clearing is not stopped and goes live: the answer
+/// says so, also when nothing served before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clearing_says_that_a_running_build_may_still_go_live() {
+    let hub = Hub::with(curated("1GiB")).await;
+    let sales = rust_space(&hub, "sales").await;
+    let other = rust_space(&hub, "other").await;
+    let python = hub.space("python").await.id;
+    let answer = async |space: SpaceId| {
+        let row = hub.reload(space).await;
+        let cleared = hub.deployer.clear_cache(&row, hub.user, None).await;
+        let cleared = cleared.unwrap();
+        (cleared.serving_from_cache, cleared.deploying_from_cache)
+    };
+    let (begun, waits) = (
+        Arc::new(tokio::sync::Semaphore::new(0)),
+        Arc::new(tokio::sync::Semaphore::new(0)),
+    );
+    let (tell, wait) = (begun.clone(), waits.clone());
+    hub.fake.prepare_with(Some(Arc::new(move |spec, _| {
+        let (tell, wait) = (tell.clone(), wait.clone());
+        Box::pin(async move {
+            tell.add_permits(1);
+            wait.acquire().await.unwrap().forget();
+            Ok(EnvironmentRef {
+                path: PathBuf::from("/nowhere"),
+                key: spec.key,
+                reused: false,
+            })
+        })
+    })));
+    assert_eq!(answer(sales).await, (false, false));
+    let deploying = async {
+        let project = project("python", "");
+        let python = hub.begin(python, &fastapi_files(&project, "app = 1")).await;
+        let (ended, ()) = tokio::join!(deploy(&hub, sales, "1", by(hub.user)), async {
+            begun.acquire_many(2).await.unwrap().forget();
+            assert_eq!(answer(sales).await, (false, true));
+            assert_eq!(answer(other).await, (false, false));
+            assert_eq!(answer(python.space_id).await, (false, false));
+            waits.add_permits(2);
+        });
+        assert_eq!(ended.state, DeploymentState::Succeeded);
+        hub.finish(python.id).await;
+    };
+    deploying.await;
+    assert_eq!(answer(sales).await, (true, false));
 }
 
 #[test]

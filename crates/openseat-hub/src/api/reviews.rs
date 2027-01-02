@@ -4312,7 +4312,9 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
             )),
             Stored::CacheClear {} => lines.push(
                 "What earlier Rust builds of the space compiled is removed, for everybody. The \
-                 next build compiles everything again. What serves goes on."
+                 next build compiles everything again. What serves goes on. A deployment that is \
+                 under way is not stopped, and what it builds may still go live. Rolling back \
+                 to an earlier version brings back what was built with the cache."
                     .to_owned(),
             ),
             Stored::SourceUnfollow { was } => lines.push(format!(

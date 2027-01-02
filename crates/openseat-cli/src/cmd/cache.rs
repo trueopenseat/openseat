@@ -45,6 +45,13 @@ fn said(name: &str, cleared: &CacheCleared) -> String {
         text += " The version that serves may have been built with it: deploy again to build it \
                  anew.";
     }
+    if cleared.deploying_from_cache {
+        text += " A deployment that is under way may have used it too, and goes live when it \
+                 succeeds: deploy again after it, or stop it with `openseat deploy --cancel <ID>`.";
+    }
+    if cleared.serving_from_cache || cleared.deploying_from_cache {
+        text += " Rolling back to an earlier version brings back what was built with the cache.";
+    }
     text
 }
 
@@ -58,6 +65,7 @@ mod tests {
             generation: 1,
             freed_bytes: 3 << 20,
             serving_from_cache: false,
+            deploying_from_cache: false,
         };
         let text = said("sales", &cleared);
         assert!(
@@ -68,5 +76,12 @@ mod tests {
         cleared.serving_from_cache = true;
         let text = said("sales", &cleared);
         assert!(text.contains("deploy again to build it anew"), "{text}");
+        assert!(text.contains("Rolling back"), "{text}");
+        assert!(!text.contains("under way"), "{text}");
+        cleared.serving_from_cache = false;
+        cleared.deploying_from_cache = true;
+        let text = said("sales", &cleared);
+        assert!(text.contains("is under way may have used it"), "{text}");
+        assert!(text.contains("Rolling back"), "{text}");
     }
 }

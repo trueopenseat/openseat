@@ -1911,13 +1911,16 @@ directory of the project one time that is later than all of them and than now.
 
 ### Whose builds, clearing, and what is removed
 
-*   The person is the account of a request with a session or with the token of a
-    sign-in. A token made for a program, following a Git source and a rebuild are
+*   The person is the account of a request with a session or with a token of
+    `openseat login`, also one that a browser approved whose own sign-in proved no
+    time. That mark of a token (`interactive`) gives no right: what needs a fresh
+    sign-in asks for its time, which such a token has not. A token made for a program, following a Git source and a rebuild are
     nobody, and so is `--clean-build`. A member of a space never gets what
     another member compiled, whatever their roles, also in a galaxy.
 *   Clearing (`POST /api/v1/spaces/{name}/cache/clear`) needs `space.deploy` in the
     space. It raises the generation first and removes the directories after that;
-    when the first fails, nothing is removed. The event `cache.cleared` has the
+    when the first fails, nothing is removed. A build that runs is not stopped, and
+    its version may go live: the answer, the command and the review say so. The event `cache.cleared` has the
     generation and the bytes, and no path.
 *   The way out of a `target/` that fails every build is the same. A build that
     had taken one and failed says so in its log and in its error, with the two

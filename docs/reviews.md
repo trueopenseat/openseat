@@ -49,7 +49,7 @@ dashboard's token, and no review can be made for it.
 | `source_unfollow` | That the space stops following its source, which stays for deployments by hand | Confirm |
 | `mail_set` | Whom a run that succeeds and a run that fails are mailed to, each list as old and new | Confirm |
 | `notify_clear` | The space and the host its notification posts to (never the address), that the Hub stops telling that host of the ends of the space's runs and deployments, and that the calls waiting are deleted | Confirm |
-| `cache_clear` | That what earlier Rust builds of the space compiled is removed, for everybody, that the next build compiles everything again, and that what serves goes on | Confirm |
+| `cache_clear` | That what earlier Rust builds of the space compiled is removed, for everybody, that the next build compiles everything again, that what serves goes on, that a build that is running may still go live, and that rolling back brings back what was built with the cache | Confirm |
 
 Settings of the first strength are `capacity.*`, `retention.*`,
 `session.session_idle_timeout`, `session.session_confirm_timeout`,

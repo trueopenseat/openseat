@@ -3433,6 +3433,43 @@ async fn a_device_token_is_recent_only_when_its_approval_proved_a_recent_sign_in
         .await
         .unwrap();
     assert_eq!(p.signed_in_at, None);
+    // It is the person's own all the same (RS9), which says whose work a
+    // request is and opens nothing that needs a fresh sign-in.
+    assert!(p.login_token);
+    assert!(p.require_recent_sign_in(hub.now()).is_err());
+    let plain = crate::Principal {
+        login_token: false,
+        ..p.clone()
+    };
+    for (marked, unmarked) in [
+        (
+            p.require_fresh_session_proof(hub.now()),
+            plain.require_fresh_session_proof(hub.now()),
+        ),
+        (
+            p.require_recent_sign_in(hub.now()),
+            plain.require_recent_sign_in(hub.now()),
+        ),
+    ] {
+        assert_eq!(marked.map_err(|e| e.code), unmarked.map_err(|e| e.code));
+    }
+    // A token that this one makes for a program is nobody's.
+    let made = hub
+        .auth
+        .create_token(
+            &p,
+            NewToken {
+                label: "ci".into(),
+                scopes: vec![TokenScope::Read.into()],
+                expires_at: None,
+                user: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!made.token.interactive);
+    let ci = hub.auth.authenticate_bearer(&made.value, None).await;
+    assert!(!ci.unwrap().login_token);
     // So the token is not recent, and cannot make a Connect-form token.
     let err = p.require_recent_sign_in(hub.now()).unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthRecentSigninRequired);

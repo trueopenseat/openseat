@@ -350,7 +350,7 @@ pub fn asked(caller: &Caller, space: &openseat_store::model::Space) -> openseat_
 }
 
 fn person_of(p: &Principal) -> Option<UserId> {
-    let in_person = p.session.is_some() || p.dashboard.is_some() || p.signed_in_at.is_some();
+    let in_person = p.session.is_some() || p.dashboard.is_some() || p.login_token;
     in_person.then_some(p.user.id)
 }
 
@@ -961,6 +961,7 @@ mod tests {
             session: None,
             token: None,
             signed_in_at: None,
+            login_token: false,
             session_signed_in_at: None,
             session_started_at: None,
             dashboard: signed_in_at.map(|_| openseat_auth::DashboardSession {
@@ -980,7 +981,7 @@ mod tests {
         let made = principal(Publisher, Some(Vec::new()), None);
         assert_eq!(person_of(&made), None);
         let mut login = made.clone();
-        login.signed_in_at = Some(1);
+        login.login_token = true;
         assert_eq!(person_of(&login), Some(login.user.id));
         let mut session = made.clone();
         session.session = Some(openseat_types::id::SessionId::new());

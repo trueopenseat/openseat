@@ -8,10 +8,11 @@
 
 use crate::util::{internal, remove_tree};
 use crate::{Asked, DeployLog, Deployer};
+use openseat_content::Origin;
 use openseat_exec::env::crate_store::UNFINISHED;
 use openseat_exec::env::rust_cargo::slot_generation;
 use openseat_exec::env::{BuildCache, CacheScope, disk_is_low, noted_builds};
-use openseat_store::model::{Millis, Space};
+use openseat_store::model::{DeploymentState, EnvironmentKind, Millis, Space};
 use openseat_store::repo::Store;
 use openseat_types::api::caches::CacheCleared;
 use openseat_types::config::CacheStrategy;
@@ -45,8 +46,11 @@ pub struct Pruned {
     /// Archives of crates that were removed.
     pub archives: u64,
     pub freed_bytes: u64,
-    /// What is left.
+    /// What is left for later builds.
     pub kept_bytes: u64,
+    /// What was taken from the cache and could not be removed yet. It takes
+    /// room too, and removing what is of use would not free it.
+    pub stuck_bytes: u64,
     /// The spaces that had a directory larger than the limit by itself, and its
     /// size.
     pub too_large: Vec<(SpaceId, u64)>,
@@ -62,14 +66,26 @@ struct Kept {
 
 /// Removes slots, then archives, least recently used first, until the store is
 /// within `max` bytes. A slot that is larger than `max` by itself goes first:
-/// otherwise everything else would go before it.
+/// otherwise everything else would go before it. What an earlier removal left is
+/// removed before anything else.
 pub fn prune_cargo_cache(layout: &Layout, max: u64) -> io::Result<Pruned> {
-    prune(layout, max, &|| false)
+    prune(layout, max, &|| false, &remove_twice)
 }
 
 /// [`prune_cargo_cache`], which goes on for as long as `short` says that the
-/// disk is.
-fn prune(layout: &Layout, max: u64, short: &dyn Fn() -> bool) -> io::Result<Pruned> {
+/// disk is, and removes trees with `remove`.
+fn prune(
+    layout: &Layout,
+    max: u64,
+    short: &dyn Fn() -> bool,
+    remove: &dyn Fn(&Path) -> io::Result<()>,
+) -> io::Result<Pruned> {
+    let mut failed = None;
+    for path in names(&layout.cargo_removing())? {
+        if let Err(e) = remove(&path) {
+            failed = Some(e);
+        }
+    }
     let mut slots = Vec::new();
     for dir in names(&layout.cargo_all_targets())? {
         for path in names(&dir)? {
@@ -100,19 +116,30 @@ fn prune(layout: &Layout, max: u64, short: &dyn Fn() -> bool) -> io::Result<Prun
     };
     let slots = slots.into_iter().map(|kept| (kept, true));
     let archives = archives.into_iter().map(|kept| (kept, false));
-    let mut failed = None;
+    // What is left of the slots that this pass took out.
+    let mut left = 0;
     for (kept, slot) in slots.chain(archives) {
         if pruned.kept_bytes <= max && !short() {
             break;
         }
         let gone = if slot {
-            retire(layout, &kept.path)
+            set_aside(layout, &kept.path)
         } else {
-            remove_tree(&kept.path)
+            remove_tree(&kept.path).map(|()| None)
         };
-        if let Err(e) = gone {
-            failed = Some(e);
-            continue;
+        match gone {
+            // It is no longer in the cache, whatever becomes of its files.
+            Ok(Some(aside)) => {
+                if let Err(e) = remove(&aside) {
+                    failed = Some(e);
+                    left += size_of(&aside);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                failed = Some(e);
+                continue;
+            }
         }
         pruned.kept_bytes -= kept.size;
         pruned.freed_bytes += kept.size;
@@ -125,10 +152,18 @@ fn prune(layout: &Layout, max: u64, short: &dyn Fn() -> bool) -> io::Result<Prun
             pruned.archives += 1;
         }
     }
-    match failed {
-        Some(e) => Err(e),
-        None => Ok(pruned),
+    for path in names(&layout.cargo_removing())? {
+        pruned.stuck_bytes += size_of(&path);
     }
+    pruned.freed_bytes = pruned.freed_bytes.saturating_sub(left);
+    if let Some(e) = failed {
+        tracing::warn!(
+            stuck_bytes = pruned.stuck_bytes,
+            "a part of the cache of Rust builds could not be removed: {e}; the next build or the \
+             hourly clean-up tries again"
+        );
+    }
+    Ok(pruned)
 }
 
 /// Removes every slot of a space. How many bytes they took.
@@ -146,6 +181,15 @@ fn clear_slots(layout: &Layout, space: SpaceId) -> io::Result<u64> {
 /// Removes a directory that a build may take at any time: a build finds the
 /// whole of it or nothing. Succeeds when nothing is there.
 fn retire(layout: &Layout, path: &Path) -> io::Result<()> {
+    match set_aside(layout, path)? {
+        Some(aside) => remove_twice(&aside),
+        None => Ok(()),
+    }
+}
+
+/// Takes a directory out of the cache. Where it is now, or `None` when nothing
+/// was there.
+fn set_aside(layout: &Layout, path: &Path) -> io::Result<Option<PathBuf>> {
     let away = layout.cargo_removing();
     DirBuilder::new()
         .recursive(true)
@@ -153,10 +197,9 @@ fn retire(layout: &Layout, path: &Path) -> io::Result<()> {
         .create(&away)?;
     let away = away.join(BuildId::new().to_string());
     match std::fs::rename(path, &away) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        other => other?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        other => other.map(|()| Some(away)),
     }
-    remove_twice(&away)
 }
 
 /// Removes a tree into which the helper may just have moved one more slot, for
@@ -232,6 +275,10 @@ fn kept_slot(path: PathBuf, space: Option<SpaceId>) -> Option<Kept> {
         used,
         size,
     })
+}
+
+fn size_of(path: &Path) -> u64 {
+    std::fs::symlink_metadata(path).map_or(0, |meta| measure(path, &meta))
 }
 
 /// What a tree takes on the disk. Links are not followed. Hostile code made the
@@ -333,6 +380,12 @@ impl<S: Store + 'static> Deployer<S> {
         let person = asked.person.filter(|_| !asked.clean_build);
         if asked.clean_build {
             log.hub("a clean build: nothing that an earlier build compiled is used");
+        } else if person.is_none() {
+            log.hub(
+                "no signed-in person asked for this build, so it compiles everything: what was \
+                 compiled is kept for the person who signs in with `openseat login` or in a \
+                 browser, not for a token made for a program, a followed Git source or a rebuild",
+            );
         }
         let generation = self.inner.store.cargo_cache_generation(space.id).await?;
         Ok(BuildCache::of(CacheScope::of(strategy, person, generation)))
@@ -345,7 +398,7 @@ impl<S: Store + 'static> Deployer<S> {
         let max = self.inner.config.cache.max_size.as_bytes();
         let pruned = aside("the cache of Rust builds", move || {
             let data = layout.data_dir().to_path_buf();
-            prune(&layout, max, &|| disk_is_low(&data))
+            prune(&layout, max, &|| disk_is_low(&data), &remove_twice)
         })
         .await;
         match pruned {
@@ -384,39 +437,67 @@ impl<S: Store + 'static> Deployer<S> {
                 .actor(user, client)
                 .detail(json!({ "generation": generation, "freed_bytes": freed_bytes })),
         );
-        let serving_from_cache = self.serves_from_cache(space).await?;
+        // The cache is cleared whatever becomes of these questions.
+        let (serving_from_cache, deploying_from_cache) =
+            self.still_from_cache(space.id).await.unwrap_or_else(|e| {
+                tracing::warn!(
+                    space = %space.id,
+                    "what of a cleared cache may still serve is not known: {}",
+                    e.message
+                );
+                (true, true)
+            });
         Ok(CacheCleared {
             generation,
             freed_bytes,
             serving_from_cache,
+            deploying_from_cache,
         })
     }
 
-    /// Whether the serving version may have been built with the cache. No record
-    /// says it of an environment, so it is "yes" for every Rust build on a
-    /// backend that has one.
-    async fn serves_from_cache(&self, space: &Space) -> Result<bool> {
+    /// Whether the serving version may have been built with the cache, and
+    /// whether a deployment under way may put such a one into service. No record
+    /// says it of an environment, so the first is "yes" for every Rust build on a
+    /// backend that can have a cache, also when the cache is off now: the
+    /// version may be from before.
+    async fn still_from_cache(&self, space: SpaceId) -> Result<(bool, bool)> {
         let inner = &self.inner;
-        if inner.config.cache.strategy == CacheStrategy::None {
-            return Ok(false);
-        }
-        let Some(id) = space.active_version_id else {
-            return Ok(false);
+        // Asked before the version: one that ends in between is then active. One
+        // that waits for the space's lock has not begun and uses nothing of
+        // before the clearing.
+        let under_way = (inner.store.list_unfinished_deployments().await?.iter())
+            .any(|row| row.space_id == space && row.state != DeploymentState::Queued);
+        let Some(space) = inner.store.space(space).await? else {
+            return Ok((false, false));
         };
-        let Some(version) = inner.store.version(id).await? else {
-            return Ok(false);
+        let caches = |name: &str| {
+            let named = inner.backends.get(name);
+            named.is_some_and(|named| named.backend.caches_rust())
         };
-        let of_rust =
-            match version.environment_id {
-                Some(id) => inner.store.environment(id).await?.is_some_and(|row| {
-                    row.kind == openseat_store::model::EnvironmentKind::RustCargo
-                }),
-                None => false,
-            };
-        let caches = (version.backend.as_deref())
-            .and_then(|name| inner.backends.get(name))
-            .is_some_and(|named| named.backend.caches_rust());
-        Ok(of_rust && caches)
+        let version = match space.active_version_id {
+            Some(id) => inner.store.version(id).await?,
+            None => None,
+        };
+        let kind = match version.as_ref().and_then(|version| version.environment_id) {
+            Some(id) => inner.store.environment(id).await?.map(|row| row.kind),
+            None => None,
+        };
+        let serves = kind == Some(EnvironmentKind::RustCargo)
+            && (version.and_then(|version| version.backend)).is_some_and(|name| caches(&name));
+        let builds_rust = match kind {
+            Some(kind) => kind == EnvironmentKind::RustCargo,
+            None => self.may_build_rust(&space.content_type),
+        };
+        // It may be on its way to another backend.
+        let deploys = under_way && builds_rust && inner.backends.names().into_iter().any(caches);
+        Ok((serves, deploys))
+    }
+
+    /// Whether a space of the type may have Rust builds, as far as its type says.
+    fn may_build_rust(&self, content_type: &str) -> bool {
+        matches!(content_type, "rust" | "script-rust")
+            || (self.inner.registry.get(content_type))
+                .is_none_or(|defined| defined.origin != Origin::Builtin)
     }
 
     /// Removes the slots of a space, as far as that is possible now: the
@@ -489,7 +570,7 @@ impl<S: Store + 'static> Deployer<S> {
                 }
             }
             let data = layout.data_dir().to_path_buf();
-            let pruned = prune(&layout, max, &|| disk_is_low(&data))?;
+            let pruned = prune(&layout, max, &|| disk_is_low(&data), &remove_twice)?;
             match failed {
                 Some(e) => Err(e),
                 None => Ok(removed + pruned.slots + pruned.archives),
@@ -507,4 +588,48 @@ pub(crate) fn kept_target_hint(space: &str) -> String {
          failed, `openseat deploy --clean-build` builds without it, and `openseat cache clear \
          --space {space}` removes it"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A slot that was taken from the cache and whose files cannot be removed is
+    /// gone for the limit: no other goes in its place, now or the next time. The
+    /// next pass tries it first.
+    #[test]
+    fn a_slot_that_cannot_be_wholly_removed_costs_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        let slots: Vec<PathBuf> = (1..=3)
+            .map(|n| {
+                let dir = (layout.cargo_targets(SpaceId::new())).join(format!("{n:064x}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("x"), vec![1; 1 << 20]).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+                dir
+            })
+            .collect();
+        let there = || slots.iter().map(|slot| slot.exists()).collect::<Vec<_>>();
+        let limit = 5 << 19;
+        for _ in 0..2 {
+            let refuses = |_: &Path| Err(io::Error::other("no"));
+            let pruned = prune(&layout, limit, &|| false, &refuses).unwrap();
+            assert_eq!(there(), [false, true, true], "{pruned:?}");
+            assert!(pruned.kept_bytes <= limit, "{pruned:?}");
+            assert!(pruned.stuck_bytes >= 1 << 20, "{pruned:?}");
+            assert_eq!(pruned.freed_bytes, 0);
+        }
+        let asked = Mutex::new(Vec::new());
+        let removes = |path: &Path| {
+            asked.lock().unwrap().push(path.to_owned());
+            remove_tree(path)
+        };
+        let pruned = prune(&layout, 3 << 19, &|| false, &removes).unwrap();
+        assert_eq!(there(), [false, false, true]);
+        assert_eq!(pruned.stuck_bytes, 0);
+        let asked = asked.into_inner().unwrap();
+        assert_eq!(asked.len(), 2, "what was left, then the second: {asked:?}");
+        assert!(names(&layout.cargo_removing()).unwrap().is_empty());
+    }
 }

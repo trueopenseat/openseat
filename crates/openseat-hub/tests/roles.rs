@@ -2027,7 +2027,10 @@ async fn clearing_a_cache_needs_deploy_in_the_space() {
     assert_eq!(cleared.status, 200);
     assert_eq!(
         cleared.json(),
-        serde_json::json!({"generation": 1, "freed_bytes": 0, "serving_from_cache": false})
+        serde_json::json!({
+            "generation": 1, "freed_bytes": 0,
+            "serving_from_cache": false, "deploying_from_cache": false
+        })
     );
     assert_eq!(clear(&ci, "other").await.json()["generation"], 1);
     let events = events_of(&f, "cache.cleared", 2).await;

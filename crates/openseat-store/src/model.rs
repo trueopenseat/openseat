@@ -1924,9 +1924,13 @@ pub struct Token {
     pub expires_at: Millis,
     pub last_used_at: Option<Millis>,
     pub label: String,
-    /// Issued by `openseat login`, to a person who signed in (stage 2b).
+    /// Issued by `openseat login`, to a person who signed in (stage 2b). It
+    /// gives no right by itself. Releases before the cache of Rust builds
+    /// stored it only where `signed_in_at` is set.
     pub interactive: bool,
-    /// When that person signed in. Set for an interactive token only.
+    /// When that person proved who they are. Set for an interactive token
+    /// only, and not for every one: a browser's session that came from a
+    /// provider proves no time.
     pub signed_in_at: Option<Millis>,
     /// The form of its value (stage 3b): `hub`, or `connect` for Posit
     /// Connect's clients.

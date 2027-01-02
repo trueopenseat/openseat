@@ -519,8 +519,15 @@ The person is the one who deploys in a browser or with the token of
 `openseat login`. A token made with `openseat tokens create`, a deployment by
 following a Git source, and a rebuild by the operator are nobody's builds: they
 use the crates and compile everything. So do your own with
-`openseat deploy --clean-build`. `openseat cache clear` removes what is kept for
-a space, of everybody. See [cli.md](./cli.md#openseat-cache).
+`openseat deploy --clean-build`. The log of a deployment that nobody is the
+person of says so. A token of `openseat login` from before this release may not
+say that a person signed in; sign in again to use the cache.
+
+`openseat cache clear` removes what is kept for a space, of everybody. It stops
+nothing: a build that is running may still go live with what it took from the
+cache, and rolling back to an earlier version brings back what was built with the
+cache. The same holds after `strategy` was set to `none`. See
+[cli.md](./cli.md#openseat-cache).
 
 ### The size
 
@@ -530,6 +537,9 @@ of each the longest unused first. When what one build compiled is larger than
 `max_size` by itself, it is removed and the deployment's log says so; nothing
 else goes in its place, and the next build compiles everything.
 
+*   What was taken out of the cache and could not be removed from the disk yet
+    takes room besides. Nothing else is removed for it; each of the three tries it
+    again first, and the Hub's log says how much it is.
 *   One deployment can go over `max_size` while it runs. What it uses is counted
     only when it is kept: until then its disk is limited by
     [`[builds.rust] disk`](#buildsrust).

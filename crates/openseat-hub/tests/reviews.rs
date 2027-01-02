@@ -2048,7 +2048,13 @@ fn a_source_is_set_by_a_strong_review_and_ended_by_reviews_of_the_first_strength
     assert_eq!(reply.json()["strength"], "confirm");
     let id = reply.json()["id"].as_str().unwrap().to_owned();
     let page = w.page(&id).text();
-    assert!(page.contains("compiles everything again"), "{page}");
+    for says in [
+        "compiles everything again",
+        "may still go live",
+        "Rolling back",
+    ] {
+        assert!(page.contains(says), "{says}: {page}");
+    }
     assert_eq!(agree(&w.hub, &w.alice.cookie, &id).status, 303);
     let route = "/api/v1/spaces/nightly/cache/clear";
     let next = w.api_of("POST", route, None).json();
