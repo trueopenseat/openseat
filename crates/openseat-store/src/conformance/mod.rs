@@ -6,6 +6,7 @@
 //! Failures are panics, as in any test.
 
 pub mod backends;
+pub mod cargo_caches;
 pub mod claims;
 pub mod concurrency;
 pub mod crud;
@@ -205,6 +206,16 @@ where
     boxed(crud::secrets_changed_together, &open().await).await;
     boxed(generated::a_generated_value_is_stored_once, &open().await).await;
     boxed(generated::a_value_made_at_once_is_one, &open().await).await;
+    boxed(
+        cargo_caches::a_generation_starts_at_zero_and_only_grows,
+        &open().await,
+    )
+    .await;
+    boxed(
+        races::two_clearings_at_once_give_two_generations,
+        &open().await,
+    )
+    .await;
 }
 
 /// Runs every case, each on a store of its own.

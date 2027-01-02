@@ -9,6 +9,37 @@ evaluation and development on a machine where every publisher is trusted.
 See the status in [docs/status.md](./docs/status.md) and the known
 limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
+### Rust in the dashboard and the documents
+
+- The dashboard shows an uploaded program in the list of versions with the
+  beginning of its SHA-256, and says on the Overview of a space when the program
+  that serves, or runs, was uploaded. See
+  [docs/dashboard.md](./docs/dashboard.md#versions-and-rolling-back).
+- The documents have a first example for `rust` and for `script-rust`, how to
+  install a toolchain, what a build may reach, and which C library an uploaded
+  program needs on which server.
+
+- The Overview of a space counts only the instances that run. It names the
+  others by their state, for example "1 running, 1 exited".
+- In a low window the dashboard's sidebar scrolls. Its name no longer lies over
+  the first link.
+- The log of a deployment names the uploaded program of an environment, and the
+  version of Erlang/OTP beside that of Elixir.
+
+### Groundwork for a cache of Rust builds
+
+- The configuration has the optional table `[cache]` with `strategy` and
+  `max_size`. The only strategy in this release is `none`, the default, and
+  nothing changes: any other is refused at start. `openseat-hub check` shows the
+  strategy on a Hub that lists a Rust toolchain. See
+  [docs/configuration.md](./docs/configuration.md#cache).
+- The builder can keep the crates that Rust builds download, by checksum, and
+  compile later builds from them without asking the registry. No deployment
+  uses it yet: builds run as before.
+- Migration 43 adds the table `cargo_cache_generations`, which stays empty for
+  now. See
+  [docs/upgrade.md](./docs/upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-52e2).
+
 ### Galaxies can be turned off
 
 - `galaxies.enabled = false` in the Hub's configuration turns galaxies off. The

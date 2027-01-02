@@ -4,6 +4,7 @@
 //! can fetch from, and every host it needs must be allowed. A build never
 //! changes the lockfile.
 
+use super::crate_store::Wanted;
 use super::lock_hosts::{self, MAX_LOCKFILE_BYTES};
 use openseat_types::config::{
     CRATES_IO_HOSTS, DEFAULT_CARGO_REPOSITORY, cargo_registry_host, https_url_host,
@@ -436,6 +437,48 @@ impl CargoLock {
                 })
             })
             .collect()
+    }
+
+    /// The crates the lockfile takes from a registry, each once: also those
+    /// of other platforms, because Cargo asks a directory of crates for
+    /// every one.
+    pub fn wanted_archives(&self, listed: &[CargoRegistry]) -> Vec<Wanted> {
+        let wanted: BTreeSet<Wanted> = self
+            .packages
+            .iter()
+            .filter_map(|p| {
+                let registry = match &p.source {
+                    Some(LockSource::CratesIo) => "crates-io",
+                    // `check` has refused one that is not listed; its empty
+                    // name is one that the store does not take.
+                    Some(LockSource::Registry { url }) => listed
+                        .iter()
+                        .find(|r| bare_index(&r.index) == bare_index(url))
+                        .map_or("", |r| r.name.as_str()),
+                    _ => return None,
+                };
+                Some(Wanted {
+                    name: p.name.clone(),
+                    version: p.version.clone(),
+                    sha256: p.checksum.clone().unwrap_or_default(),
+                    registry: registry.to_owned(),
+                })
+            })
+            .collect();
+        wanted.into_iter().collect()
+    }
+
+    /// The hosts of the git sources, sorted, each once.
+    pub fn git_hosts(&self) -> Vec<String> {
+        let hosts: BTreeSet<&String> = self
+            .packages
+            .iter()
+            .filter_map(|p| match &p.source {
+                Some(LockSource::Git { host, .. }) => Some(host),
+                _ => None,
+            })
+            .collect();
+        hosts.into_iter().cloned().collect()
     }
 
     /// The number of packages from a registry, for the log.

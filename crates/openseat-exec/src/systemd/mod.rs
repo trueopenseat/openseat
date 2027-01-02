@@ -3221,6 +3221,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             disk_limit: None,
             watch: None,
+            cache: None,
             rust: None,
             elixir: None,
         }

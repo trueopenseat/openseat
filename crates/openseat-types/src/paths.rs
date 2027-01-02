@@ -215,6 +215,47 @@ impl Layout {
         self.data_dir.join("builds").join(build.to_string())
     }
 
+    /// Where what Rust builds keep for later ones is (RS-22). It and all
+    /// below it are the Hub's own, mode 0700.
+    fn cargo_cache(&self) -> PathBuf {
+        self.data_dir.join("cache/cargo")
+    }
+
+    /// The crates that builds downloaded: `<sha256>.crate` each. They are
+    /// source and are checked at each use, so that they have no part for a
+    /// backend or a platform.
+    pub fn cargo_archives(&self) -> PathBuf {
+        self.cargo_cache().join("archives")
+    }
+
+    /// Where the crates that one build downloaded are put before the Hub has
+    /// looked at them. Removed afterwards.
+    pub fn cargo_incoming(&self, build: BuildId) -> PathBuf {
+        self.cargo_all_incoming().join(build.to_string())
+    }
+
+    /// Where the directories of [`Layout::cargo_incoming`] are.
+    pub fn cargo_all_incoming(&self) -> PathBuf {
+        self.cargo_cache().join("incoming")
+    }
+
+    /// The crates that were unpacked for one build, which the build reads and
+    /// does not write. They are beside its scratch directory and not in it: by
+    /// then that is another user's. Removed after the build.
+    pub fn cargo_crates(&self, build: BuildId) -> PathBuf {
+        self.cargo_all_crates().join(build.to_string())
+    }
+
+    /// Where the directories of [`Layout::cargo_crates`] are.
+    pub fn cargo_all_crates(&self) -> PathBuf {
+        self.cargo_cache().join("crates")
+    }
+
+    /// The `target` directories kept for a space, `<slot>` each.
+    pub fn cargo_targets(&self, space: SpaceId) -> PathBuf {
+        self.cargo_cache().join("targets").join(space.to_string())
+    }
+
     /// A space's writable data directory, kept across versions.
     pub fn space_data(&self, space: SpaceId) -> PathBuf {
         self.data_dir
@@ -825,6 +866,18 @@ mod tests {
         assert_eq!(
             l.instance_logs(),
             Path::new("/var/lib/openseat/logs/instances")
+        );
+        let cargo = Path::new("/var/lib/openseat/cache/cargo");
+        let build = BuildId::new();
+        assert_eq!(l.cargo_archives(), cargo.join("archives"));
+        assert_eq!(
+            l.cargo_incoming(build),
+            cargo.join(format!("incoming/{build}"))
+        );
+        assert_eq!(l.cargo_crates(build), cargo.join(format!("crates/{build}")));
+        assert_eq!(
+            l.cargo_targets(space),
+            cargo.join(format!("targets/{space}"))
         );
     }
 

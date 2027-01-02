@@ -849,7 +849,8 @@ The bundle has no lockfile. A Python type needs `uv.lock` or `pylock.toml`
 at the root. Run `uv lock` in a project with a `pyproject.toml`. For a
 project with only a `requirements.txt`, `openseat init` offers to write
 `pylock.toml`. An Elixir project needs `mix.lock` at the root: run
-`mix deps.get`. Check that `.gitignore` or `.openseatignore` does not leave
+`mix deps.get`. A Rust project needs `Cargo.lock` at the root: run
+`cargo generate-lockfile`. Check that `.gitignore` or `.openseatignore` does not leave
 the lockfile out.
 
 ### `plan.missing_package`

@@ -852,6 +852,80 @@ impl RustConfig {
     }
 }
 
+/// What the builds of a Hub may reuse of one another (RS-22). Only Rust
+/// builds have a cache in this release.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub enum CacheStrategy {
+    /// Nothing but a finished environment.
+    #[default]
+    None,
+    /// The crates that were downloaded, checked at each use; and what earlier
+    /// builds of the same person in the same space compiled.
+    Curated,
+}
+
+impl CacheStrategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CacheStrategy::None => "none",
+            CacheStrategy::Curated => "curated",
+        }
+    }
+}
+
+impl From<CacheStrategy> for String {
+    fn from(strategy: CacheStrategy) -> String {
+        strategy.as_str().to_owned()
+    }
+}
+
+impl TryFrom<String> for CacheStrategy {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        match text.as_str() {
+            "none" => Ok(CacheStrategy::None),
+            "curated" => Ok(CacheStrategy::Curated),
+            "grouped" | "shared" => Err(format!(
+                "cache.strategy: `{text}` is not in this release; use `none`"
+            )),
+            _ => Err(format!(
+                "cache.strategy: `{text}` is not a cache strategy; use `none`"
+            )),
+        }
+    }
+}
+
+/// The `[cache]` table: what Rust builds keep for later ones.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CacheConfig {
+    pub strategy: CacheStrategy,
+    /// The most that everything kept takes on the disk. Without a meaning
+    /// under the strategy `none`.
+    pub max_size: ByteSize,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            strategy: CacheStrategy::None,
+            max_size: ByteSize::from_mib(20 * 1024),
+        }
+    }
+}
+
+impl CacheConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The name of the item by which the nodes of a cluster compare
+/// `cache.strategy`. A node records it only when it is not `none`.
+pub const CACHE_STRATEGY: &str = "cache.strategy";
+
 /// The `[elixir]` table: what the operator sets for Elixir applications
 /// besides the toolchains and the limits of a build.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3352,6 +3426,9 @@ pub struct HubConfig {
     #[serde(skip_serializing_if = "RustConfig::is_default")]
     pub rust: RustConfig,
     /// Not written out at its defaults.
+    #[serde(skip_serializing_if = "CacheConfig::is_default")]
+    pub cache: CacheConfig,
+    /// Not written out at its defaults.
     #[serde(skip_serializing_if = "ElixirConfig::is_default")]
     pub elixir: ElixirConfig,
     pub repositories: RepositoriesConfig,
@@ -3419,6 +3496,7 @@ impl Default for HubConfig {
             defaults: DefaultsConfig::default(),
             builds: BuildsConfig::default(),
             rust: RustConfig::default(),
+            cache: CacheConfig::default(),
             elixir: ElixirConfig::default(),
             repositories: RepositoriesConfig::default(),
             interpreters: InterpretersConfig::default(),
@@ -3854,6 +3932,7 @@ impl HubConfig {
         self.validate_isolation()?;
         self.validate_limits()?;
         self.validate_builds_and_tools()?;
+        self.validate_cache()?;
         self.validate_interpreters()?;
         self.validate_rest()?;
         self.validate_auth()?;
@@ -4039,6 +4118,19 @@ impl HubConfig {
             )?;
         }
         Ok(())
+    }
+
+    fn validate_cache(&self) -> Check {
+        // Builds can use the store of crates, but no deployment asks for it
+        // yet, and no helper shows it to a build. What is missing (RS9): the
+        // helper's part (V4), the reuse of `target` (V5), and the scope of a
+        // deployment with its clearing (V6). The piece that ends V6 removes
+        // this function and its call.
+        ensure(
+            self.cache.strategy != CacheStrategy::Curated,
+            CACHE_STRATEGY,
+            "`curated` is not in this release yet; use `none`",
+        )
     }
 
     fn validate_galaxies(&self) -> Check {
@@ -7954,6 +8046,53 @@ path = "/usr/bin/python3.12"
     }
 
     #[test]
+    fn the_cache_strategies_of_this_release() {
+        // `none` without the table, which is then not written out.
+        for text in [MINIMAL, EXAMPLE] {
+            let config = HubConfig::parse(text).unwrap();
+            assert_eq!(config.cache, CacheConfig::default());
+            assert_eq!(config.cache.strategy, CacheStrategy::None);
+            assert_eq!(config.cache.max_size, "20GiB".parse().unwrap());
+            let written = toml::to_string(&config).unwrap();
+            assert!(!written.contains("[cache]"), "{written}");
+        }
+        let set = HubConfig::parse(&with("cache", "strategy = \"none\"\nmax_size = \"5GiB\""));
+        let set = set.unwrap();
+        assert_eq!(set.cache.max_size, "5GiB".parse().unwrap());
+        let written = toml::to_string(&set).unwrap();
+        assert_eq!(HubConfig::parse(&written).unwrap().cache, set.cache);
+
+        // `curated` is read, and the Hub refuses it until it does something.
+        let read: CacheConfig = toml::from_str("strategy = \"curated\"").unwrap();
+        assert_eq!(read.strategy, CacheStrategy::Curated);
+        assert_eq!(read.strategy.as_str(), "curated");
+        assert!(
+            toml::to_string(&read)
+                .unwrap()
+                .contains("strategy = \"curated\"")
+        );
+        refused(
+            &with("cache", "strategy = \"curated\""),
+            "cache.strategy",
+            "`curated` is not in this release yet; use `none`",
+        );
+
+        for later in ["grouped", "shared"] {
+            refused(
+                &with("cache", &format!("strategy = \"{later}\"")),
+                "cache.strategy",
+                &format!("`{later}` is not in this release; use `none`"),
+            );
+        }
+        refused(
+            &with("cache", "strategy = \"fast\""),
+            "cache.strategy",
+            "`fast` is not a cache strategy; use `none`",
+        );
+        refused(&with("cache", "size = \"1GiB\""), "size", "unknown field");
+    }
+
+    #[test]
     fn the_switch_is_off_and_the_size_is_bounded() {
         let config = HubConfig::parse(MINIMAL).unwrap();
         assert_eq!(
@@ -10915,15 +11054,15 @@ path = "/usr/bin/python3.12"
             "images",
             "add at least one [[images]] entry",
         );
-        // This release has no build cache strategy but `none`: a key that
-        // names another is not a key of the file.
-        for strategy in [
-            format!("{}\n[cache]\nstrategy = \"shared\"\n", podman("")),
-            podman_with("cache_strategy = \"shared\""),
-        ] {
-            let err = error_of(&strategy);
-            assert!(err.contains("unknown field"), "{err}");
-        }
+        // No build cache strategy is a backend's: it is the whole Hub's
+        // (`the_cache_strategies_of_this_release`).
+        let err = error_of(&podman_with("cache_strategy = \"shared\""));
+        assert!(err.contains("unknown field"), "{err}");
+        refused(
+            &format!("{}\n[cache]\nstrategy = \"shared\"\n", podman("")),
+            "`shared`",
+            "is not in this release",
+        );
     }
 
     #[test]

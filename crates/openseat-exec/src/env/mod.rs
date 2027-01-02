@@ -9,6 +9,7 @@
 //! of the same key removes and replaces.
 
 pub mod cargo_lock;
+pub mod crate_store;
 pub mod elf;
 pub mod elixir_mix;
 pub mod elixir_toolchain;
@@ -28,9 +29,9 @@ use crate::backend::{
 use crate::build_proxy::{BuildProxy, ProxyReport};
 use crate::logs;
 use crate::proc::KillGroupOnDrop;
-use openseat_types::config::{ElixirInterpreter, ElixirTool};
+use openseat_types::config::{CacheStrategy, ElixirInterpreter, ElixirTool};
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::id::{BuildId, SpaceId};
+use openseat_types::id::{BuildId, SpaceId, UserId};
 use openseat_types::paths::Layout;
 use openseat_types::plan::EnvironmentPlan;
 use openseat_types::plan::PlanStep;
@@ -41,7 +42,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -113,9 +114,8 @@ impl Platform {
     }
 }
 
-/// Which caches a build could read. Under the strategy `none`, the only
-/// one this release has, every build has a private cache and the scope is
-/// always `private`, generation 0.
+/// Which caches a build could read. Under the strategy `none` every build has
+/// a private cache and the scope is always `private`, generation 0.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheScope {
     pub strategy: String,
@@ -128,9 +128,50 @@ impl CacheScope {
     pub fn none() -> Self {
         Self {
             strategy: "none".to_owned(),
-            scope: "private".to_owned(),
+            scope: PRIVATE.to_owned(),
             generation: 0,
         }
+    }
+
+    /// The scope of a build on a backend whose builds have caches. `person`
+    /// is the one who asked for it and is signed in: what the build compiles
+    /// is for the later builds of the same person. Without one it is for no
+    /// other build (`private`), and a clearing, which raises `generation`, is
+    /// nothing to it.
+    pub fn of(strategy: CacheStrategy, person: Option<UserId>, generation: u64) -> Self {
+        let (scope, generation) = match (strategy, person) {
+            (CacheStrategy::None, _) => return Self::none(),
+            (CacheStrategy::Curated, Some(person)) => (format!("user:{person}"), generation),
+            (CacheStrategy::Curated, None) => (PRIVATE.to_owned(), 0),
+        };
+        Self {
+            strategy: strategy.as_str().to_owned(),
+            scope,
+            generation,
+        }
+    }
+}
+
+const PRIVATE: &str = "private";
+
+/// What a Rust build may use of earlier builds, and leave for later ones. A
+/// build without one is as under the strategy `none`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildCache {
+    /// It is part of the environment's key.
+    pub scope: CacheScope,
+    /// Whether the `target` directory may be kept. Never for the scope
+    /// `private`.
+    pub keep_target: bool,
+}
+
+impl BuildCache {
+    /// None for the strategy `none`.
+    pub fn of(scope: CacheScope) -> Option<BuildCache> {
+        (scope != CacheScope::none()).then(|| BuildCache {
+            keep_target: scope.scope != PRIVATE,
+            scope,
+        })
     }
 }
 
@@ -560,12 +601,62 @@ pub struct BuildJob {
     /// What the `process` backend measures besides the scratch directory,
     /// and where it leaves the largest figure it saw.
     pub watch: Option<DiskWatch>,
+    /// What a Rust build with a cache needs of its runner. `None` for every
+    /// other build.
+    pub cache: Option<JobCache>,
     /// What a sandbox that holds the commands needs of a Rust build: the
     /// phase, the toolchain and the selection. `None` for every other kind.
     pub rust: Option<openseat_types::helper_protocol::RustStart>,
     /// What a phase of an Elixir build needs besides, for a runner whose own
     /// helper starts it. `None` for every other kind.
     pub elixir: Option<openseat_types::helper_protocol::ElixirStart>,
+}
+
+/// What a job of a Rust build with a cache needs of a runner that has one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobCache {
+    /// The directory of the crates unpacked for this build, the Hub's own.
+    /// Every phase sees it read-only at [`CachePlaces::crates`] and is given
+    /// `--config <there>/config.toml`, and the fetch has no `--target`. The
+    /// Hub writes the file again between the phases. What is in the directory
+    /// counts for the build's limit of the disk. `None` for a vendored build.
+    pub crates: Option<PathBuf>,
+    /// Whether the `target` directory may be kept after the build. Ask it when
+    /// the compile has succeeded: it is decided right before the compile.
+    pub target_lasts: Flag,
+}
+
+/// Something found out during a build, which starts as `false`.
+#[derive(Clone, Debug, Default)]
+pub struct Flag(Arc<AtomicBool>);
+
+impl Flag {
+    pub fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn get(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl PartialEq for Flag {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Flag {}
+
+/// Where the commands of a Rust build with a cache see its directories. Cargo
+/// compiles everything again when one of the two paths is another one than in
+/// the build before, so a runner gives the same two to every build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachePlaces {
+    /// The scratch directory.
+    pub scratch: PathBuf,
+    /// The directory of the unpacked crates.
+    pub crates: PathBuf,
 }
 
 /// The largest size a build's directories had at one of the measures.
@@ -1023,6 +1114,22 @@ pub trait BuildRunner: Send + Sync {
         None
     }
 
+    /// Where a Rust build with a cache sees its directories, in both phases.
+    /// `None`, the default: this runner's builds have no cache, and one that
+    /// was asked for is left out. An error is the same, and its message goes
+    /// into the build's log.
+    fn cache_places(&self, _build: BuildId) -> BoxFuture<'_, Result<Option<CachePlaces>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Copies the archives that the fetch phase of `build` downloaded to
+    /// [`Layout::cargo_incoming`], under any names. Called between the two
+    /// phases, before code of the project runs. The Hub looks at what is there
+    /// and removes the directory; an error is a line of the build's log.
+    fn collect_crates(&self, _build: BuildId) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Discards what a build of `key` left at the key's place that is
     /// still the build's own: stops the build `build` if it still runs,
     /// then removes the tree it wrote. The Hub removes the rest itself
@@ -1283,8 +1390,12 @@ impl BuildRunner for LocalRunner {
                             let limit = job.disk_limit.unwrap_or(u64::MAX);
                             let scratch = scratch_of(&job.workdir).to_path_buf();
                             let watch = job.watch.clone();
+                            let crates = job.cache.as_ref().and_then(|c| c.crates.clone());
                             let (size, low) = tokio::task::spawn_blocking(move || {
                                 let mut size = measure_tree(&scratch);
+                                if let Some(crates) = &crates {
+                                    size = size.saturating_add(measure_tree(crates));
+                                }
                                 let mut low = disk_is_low(&scratch);
                                 if let Some(watch) = &watch {
                                     size = size.saturating_add(measure_tree(&watch.environment));
@@ -1692,7 +1803,20 @@ impl EnvBuilder {
         bundle_dir: &Path,
         space_id: SpaceId,
     ) -> Result<EnvironmentSpec> {
-        self.plan_for(plan, bundle_dir, space_id, None)
+        self.plan_for(plan, bundle_dir, space_id, None, None)
+    }
+
+    /// [`EnvBuilder::plan`] for a build that may use a cache. Only a Rust
+    /// build has one, and only it has the scope in its key. Without a cache
+    /// it is `plan`.
+    pub fn plan_with_cache(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space_id: SpaceId,
+        cache: Option<BuildCache>,
+    ) -> Result<EnvironmentSpec> {
+        self.plan_for(plan, bundle_dir, space_id, None, cache)
     }
 
     /// [`EnvBuilder::plan`] for an environment built inside the image
@@ -1706,7 +1830,7 @@ impl EnvBuilder {
         space_id: SpaceId,
         image_id: &str,
     ) -> Result<EnvironmentSpec> {
-        self.plan_for(plan, bundle_dir, space_id, Some(image_id))
+        self.plan_for(plan, bundle_dir, space_id, Some(image_id), None)
     }
 
     fn plan_for(
@@ -1715,6 +1839,7 @@ impl EnvBuilder {
         bundle_dir: &Path,
         space_id: SpaceId,
         image: Option<&str>,
+        cache: Option<BuildCache>,
     ) -> Result<EnvironmentSpec> {
         let (lockfile_name, wanted, expect_r) = match plan {
             EnvironmentPlan::PythonUv { lockfile, python } => (lockfile, python, false),
@@ -1728,7 +1853,7 @@ impl EnvBuilder {
                         "a Rust environment is not built in an image in this release. Deploy it on a `systemd` or `process` backend",
                     ));
                 }
-                return self.plan_rust(plan, bundle_dir, space_id);
+                return self.plan_rust(plan, bundle_dir, space_id, cache);
             }
             // Nor is an uploaded program: it is copied from the bundle.
             EnvironmentPlan::PrebuiltBinary { .. } => {
@@ -2125,10 +2250,15 @@ impl EnvBuilder {
         // finished until the Hub has finished it.
         let note = building_path(&env_dir, &spec.key);
         let build_dir = self.layout.build(spec.build_id);
+        let mut scratch = vec![build_dir.clone()];
+        if spec.rust.as_ref().is_some_and(|rust| rust.cache.is_some()) {
+            scratch.push(self.layout.cargo_crates(spec.build_id));
+            scratch.push(self.layout.cargo_incoming(spec.build_id));
+        }
         let mut cut_off = CutOff {
             key: spec.key.clone(),
             env_dir: env_dir.clone(),
-            build_dir: build_dir.clone(),
+            scratch: scratch.clone(),
             aside: aside.clone(),
             build: spec.build_id,
             discard: Some(discard(spec.build_id)),
@@ -2146,8 +2276,14 @@ impl EnvBuilder {
         self.builds_run.fetch_add(1, Ordering::Relaxed);
         // The scratch directory and its private cache never outlive a build;
         // removed off the runtime's threads, under the key's lock.
-        let scratch = build_dir.clone();
-        let _ = off_runtime(Some(&lease), move || remove_tree(&scratch)).await;
+        let _ = off_runtime(Some(&lease), move || {
+            // Each is tried, also after one that failed.
+            for dir in &scratch {
+                let _ = remove_tree(dir);
+            }
+            Ok(())
+        })
+        .await;
         match &result {
             Ok(()) => {
                 cut_off.done = true;
@@ -2311,6 +2447,7 @@ impl EnvBuilder {
             bundle: None,
             disk_limit: None,
             watch: None,
+            cache: None,
             rust: None,
             elixir: None,
         };
@@ -3288,8 +3425,9 @@ async fn small<T: Send + 'static>(
 struct CutOff {
     key: String,
     env_dir: PathBuf,
-    /// The scratch directory.
-    build_dir: PathBuf,
+    /// The scratch directory, and what a Rust build with a cache has beside
+    /// it.
+    scratch: Vec<PathBuf>,
     aside: PathBuf,
     build: BuildId,
     /// The runner's discard of this build: it stops the build first.
@@ -3474,7 +3612,7 @@ impl Drop for CutOff {
             }
             // Under the key's lock, which this build and what it still has
             // in other threads hold until they have ended.
-            let (lock, scratch) = (Arc::clone(&self.lock), std::mem::take(&mut self.build_dir));
+            let (lock, scratch) = (Arc::clone(&self.lock), std::mem::take(&mut self.scratch));
             runtime.spawn(async move {
                 let lease = Lease::take(&lock).await;
                 remove_scratch(&scratch, &lease).await;
@@ -3484,7 +3622,7 @@ impl Drop for CutOff {
         let mut cut_off = CutOff {
             key: std::mem::take(&mut self.key),
             env_dir: std::mem::take(&mut self.env_dir),
-            build_dir: std::mem::take(&mut self.build_dir),
+            scratch: std::mem::take(&mut self.scratch),
             aside: std::mem::take(&mut self.aside),
             build: self.build,
             discard: self.discard.take(),
@@ -3520,30 +3658,35 @@ impl Drop for CutOff {
                 }
             }
             // Last: the runner's discard has stopped the build.
-            remove_scratch(&cut_off.build_dir, &lease).await;
+            remove_scratch(&cut_off.scratch, &lease).await;
         });
     }
 }
 
-/// Removes the scratch directory of a build that was dropped. Its processes
+/// Removes the scratch directories of a build that was dropped. Its processes
 /// were killed and nobody waited for them, so one may still end a write: it
 /// is tried again for a short time. What stays is removed when the Hub
 /// starts.
-async fn remove_scratch(scratch: &Path, lease: &Lease) {
-    let mut last = None;
-    for wait in [0, 50, 250, 1000, 3000] {
-        tokio::time::sleep(Duration::from_millis(wait)).await;
-        let doomed = scratch.to_path_buf();
-        match off_runtime(Some(lease), move || remove_tree(&doomed)).await {
-            Ok(()) => return,
-            Err(e) => last = Some(e),
+async fn remove_scratch(scratch: &[PathBuf], lease: &Lease) {
+    for dir in scratch {
+        let mut last = None;
+        for wait in [0, 50, 250, 1000, 3000] {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            let doomed = dir.clone();
+            match off_runtime(Some(lease), move || remove_tree(&doomed)).await {
+                Ok(()) => {
+                    last = None;
+                    break;
+                }
+                Err(e) => last = Some(e),
+            }
         }
-    }
-    if let Some(e) = last {
-        tracing::warn!(
-            "the scratch directory {} of a build that was cut off could not be removed: {e}",
-            scratch.display()
-        );
+        if let Some(e) = last {
+            tracing::warn!(
+                "the scratch directory {} of a build that was cut off could not be removed: {e}",
+                dir.display()
+            );
+        }
     }
 }
 
@@ -4040,6 +4183,7 @@ mod tests {
             bundle: None,
             disk_limit: limit,
             watch: None,
+            cache: None,
             rust: None,
             elixir: None,
         };
@@ -4068,6 +4212,7 @@ mod tests {
         std::fs::write(&log, "").unwrap();
         let peak = Peak::default();
         let job = BuildJob {
+            cache: None,
             build_id: BuildId::new(),
             kind: EnvKind::RustCargo,
             environment_key: "a".repeat(64),
@@ -4126,6 +4271,7 @@ mod tests {
             bundle: Some(dir.path().to_path_buf()),
             disk_limit: None,
             watch: None,
+            cache: None,
             rust: None,
             elixir: None,
         };
@@ -5521,7 +5667,7 @@ mod tests {
         let cut_off = CutOff {
             key: key.clone(),
             env_dir: env.clone(),
-            build_dir: dir.path().join("scratch"),
+            scratch: vec![dir.path().join("scratch")],
             aside: replaced_path(&env, &key),
             build: BuildId::new(),
             discard: Some(Box::pin(std::future::pending())),
@@ -6612,6 +6758,7 @@ mod tests {
         let envs = dir.path().join("tmp-env-disk");
         watch.environment = envs.join("env");
         let job = BuildJob {
+            cache: None,
             build_id: BuildId::new(),
             kind: EnvKind::RustCargo,
             environment_key: "a".repeat(64),

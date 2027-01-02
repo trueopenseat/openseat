@@ -485,6 +485,19 @@ limit.
 The helper reads this table when it starts, so a change takes effect when the
 helper is restarted.
 
+## `[cache]`
+
+What one build may reuse of another. The table is optional and is for Rust
+builds alone: those of Python, R and Elixir, and every build on a `process`
+backend, use `none`.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `strategy` | `"none"` | `"none"` | `none`: a build reuses nothing that another one downloaded or compiled. A finished environment is used again when nothing it was built from has changed. No other strategy is in this release, and any other value is refused at start. |
+| `max_size` | size | `"20GiB"` | The most a cache may take on the disk. It has no effect with `none`. |
+
+`openseat-hub check` shows the strategy that is in effect.
+
 ## `[builds.elixir]`
 
 The limits of an Elixir build, which has two steps: fetching the packages,
@@ -594,7 +607,7 @@ openseat-hub detect-interpreters
 ## `[[interpreters.rust]]`
 
 One entry for each installed Rust toolchain. Entries are optional: a Hub
-without them builds no Rust.
+without them builds no Rust. Only a `systemd` or `process` backend builds it.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -607,8 +620,23 @@ version = "1.97.0"
 path = "/opt/rust/1.97.0/bin/cargo"
 ```
 
+The operator installs the toolchains, and the C compiler a Rust build links
+with. A build sees `/usr` and the toolchain's own directory, so a crate that
+binds a C library needs that library's development package. On Ubuntu, as root,
+with [rustup](https://rustup.rs):
+
+```bash
+apt-get install -y gcc libc6-dev
+export RUSTUP_HOME=/opt/rust
+rustup toolchain install 1.97.0 --profile minimal --no-self-update
+openseat-hub detect-interpreters
+```
+
+The last command prints the entry. Install a toolchain where every user can read
+it, and not below `/home` or `/root`.
+
 `openseat-hub check` runs each toolchain, compares the release it reports,
-and looks for the C linker (`cc`) that a Rust build links with.
+looks for the C linker (`cc`), and names the version of the C library.
 
 ## `[[interpreters.elixir]]`
 

@@ -49,6 +49,9 @@ pub(super) struct TwoPhase<'a> {
     /// The scratch directory.
     pub build_dir: &'a Path,
     pub log_path: &'a Path,
+    /// Where this build begins in the log: behind what an earlier try wrote,
+    /// which the sink has heard.
+    pub log_from: u64,
     pub sink: &'a LogSink,
     /// The key's lock, which this build holds.
     pub lease: &'a Lease,
@@ -59,7 +62,8 @@ pub(super) struct Ended {
     pub outcome: BuildOutcome,
     /// What the proxy saw. Nothing, when the compile failed: it had none.
     pub report: ProxyReport,
-    /// Where the log of the compile begins.
+    /// Where the log of the compile begins, or that of the build when its
+    /// fetch failed.
     mark: u64,
     /// When the compile began.
     since: Instant,
@@ -208,9 +212,9 @@ impl TwoPhase<'_> {
         );
 
         // The build writes to its log file; the sink hears it from there.
-        let forwarded = Arc::new(AtomicU64::new(0));
+        let forwarded = Arc::new(AtomicU64::new(self.log_from));
         let follower = {
-            let mut stream = logs::read(log_path, 0, true);
+            let mut stream = logs::read(log_path, self.log_from, true);
             let sink = self.sink.clone();
             let forwarded = Arc::clone(&forwarded);
             super::AbortOnDrop::spawn(async move {
@@ -225,7 +229,7 @@ impl TwoPhase<'_> {
         let proxy_cell = Arc::new(tokio::sync::Mutex::new(proxy));
         let report_cell: Arc<std::sync::Mutex<Option<ProxyReport>>> = Arc::default();
         // When the compile began, and where in the log.
-        let compile_cell: Arc<std::sync::Mutex<(Option<Instant>, u64)>> = Arc::default();
+        let compile_cell = Arc::new(std::sync::Mutex::new((None, self.log_from)));
         let network = if runner.sandboxed() {
             "compile  network closed"
         } else {

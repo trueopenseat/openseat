@@ -1508,8 +1508,37 @@ it.
     alive whose release does not know them. The table `[rust]` must be alike on
     every node, unless it is the default.
 
-Not run here: the tests of an uploaded program on the `systemd` backend
-(`tests/e2e_systemd_rust.rs`) need a host with systemd and the helper.
+The tests on the `systemd` backend (`host_rust.rs`, `e2e_systemd_rust.rs`) run
+in CI on Ubuntu 24.04, and in containers of Debian 13 and Rocky Linux 9.
+
+## A Rust build: what it may reach
+
+A build runs code of the publisher and of every crate: build scripts and
+procedural macros. On a `systemd` backend a build is two units of the
+helper's, one after the other. The commands are the helper's.
+
+| | Fetch | Compile |
+| --- | --- | --- |
+| Command | `cargo fetch --locked` | `cargo build --frozen`, then a copy of the program into the environment |
+| Code of the project or of a crate | None | Yes |
+| Network | The build's proxy only, which allows the hosts of `repositories.allowed_hosts` | None: an empty namespace, no relay, no proxy variable |
+| Token of a private registry | Yes, as a systemd credential | None |
+
+*   **The compile may read** the copied source, the crates, the toolchain and
+    `/usr`, and may write its own scratch directory and environment, within
+    `[builds.rust]`. It finds nothing of the Hub's directories, of `/etc/openseat`,
+    of the space's secrets and data, or of another build.
+*   **Cargo's configuration is the Hub's.** A `.cargo/` directory of the bundle
+    is not copied, and the variables that change what Cargo or the compiler runs
+    are removed from both units.
+*   **This protects the server, not the program.** What a hostile crate puts
+    into the program runs later, with the secrets and the data of the space.
+*   **On the `process` backend none of this holds.** Both steps run as the
+    Hub's user with the network of the host. The compile is only told
+    `--frozen`, so that Cargo itself fetches nothing.
+
+The test `rust_hostile_finds_nothing_of_the_hub_and_reaches_nothing` tries
+these from a build script and from a macro.
 
 ## Galaxies: who may give what (galaxies, GX1)
 
@@ -1855,7 +1884,7 @@ failed, with `SIGTERM` as with `SIGKILL` (both tried), and no later command
 starts.
 
 Builds of the other kinds have no such reaper. Rust's second command,
-`openseat-cargo install`, can therefore still run beside a process that a
+the copy of the program, can therefore still run beside a process that a
 build script left.
 
 ### Not tested

@@ -73,7 +73,7 @@ function run(hosts, body, extraArgs = []) {
       for (const context of browser.contexts()) {
         for (const page of context.pages()) {
           const text = await page.evaluate(() => document.body.innerText).catch(() => '');
-          out.pages.push({ url: page.url(), text: text.slice(0, 600) });
+          out.pages.push({ url: page.url(), text: text.slice(0, 4000) });
         }
       }
     } finally {

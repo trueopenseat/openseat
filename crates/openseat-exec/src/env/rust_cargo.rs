@@ -6,11 +6,15 @@
 //! not here yet.
 
 use super::cargo_lock::{self, CargoRegistry, CargoRepositories, GitRef, GitSource, LockSource};
+use super::crate_store::{self, CrateStore, Unpacked, Wanted};
 use super::toolchain::{self, Toolchain};
 use super::two_phase::{self, Kind, Limits, TwoPhase, blocking, last_lines, mib};
 #[cfg(test)]
 use super::two_phase::{arm_disk_watch, gib, reported_peak};
-use super::{CacheScope, EnvBuilder, KeyInput, PROCEDURE_VERSION, RustKey, environment_key, hex};
+use super::{
+    BuildCache, CacheScope, EnvBuilder, Flag, JobCache, KeyInput, PROCEDURE_VERSION, RustKey,
+    environment_key, hex,
+};
 use crate::backend::{EnvKind, EnvironmentSpec, Interpreter, LogSink};
 use crate::build_proxy::BuildProxy;
 use openseat_types::error::{Error, ErrorCode, Result};
@@ -72,6 +76,12 @@ pub struct RustSpec {
     pub lock_version: u32,
     /// What the plan asked for (`[runtime] rust`), for the log.
     pub asked: Option<String>,
+    /// What the build may use of earlier ones: for Rust alone in this release.
+    pub cache: Option<BuildCache>,
+    /// The digest of the vendored files, for a build with a cache. Cargo takes
+    /// a vendored crate for unchanged when only its bytes changed: a `target`
+    /// directory is good for the same digest alone (D22).
+    pub vendor_digest: Option<String>,
 }
 
 /// A file of the bundle that a build copies.
@@ -255,6 +265,7 @@ impl EnvBuilder {
         plan: &EnvironmentPlan,
         bundle_dir: &Path,
         space_id: SpaceId,
+        cache: Option<BuildCache>,
     ) -> Result<EnvironmentSpec> {
         let EnvironmentPlan::RustCargo {
             lockfile: lockfile_name,
@@ -355,6 +366,17 @@ impl EnvBuilder {
 
         let files = walk_source(bundle_dir, &RUST_LEFT_OUT)?;
         let source = source_digest(&files);
+        let vendor_digest = match (&cache, vendor) {
+            (Some(_), Some(vendor)) => {
+                let vendored: Vec<SourceFile> = files
+                    .iter()
+                    .filter(|file| Path::new(&file.path).starts_with(vendor))
+                    .cloned()
+                    .collect();
+                Some(source_digest(&vendored))
+            }
+            _ => None,
+        };
         let selection = Selection {
             package: package.clone(),
             bin: bin.clone(),
@@ -391,7 +413,9 @@ impl EnvBuilder {
             interpreter_path: &listed.path.to_string_lossy(),
             platform: &self.platform,
             backend: &self.settings.backend,
-            cache: &CacheScope::none(),
+            cache: &cache
+                .as_ref()
+                .map_or_else(CacheScope::none, |cache| cache.scope.clone()),
             repositories: &registries,
             tool_version: &toolchain.verbose,
             private_space_id: Some(space_id),
@@ -427,6 +451,8 @@ impl EnvBuilder {
                 hosts,
                 lock_version: lock.version,
                 asked: rust.clone(),
+                cache,
+                vendor_digest,
             }),
             prebuilt: None,
             elixir: None,
@@ -693,6 +719,47 @@ pub fn cargo_config(c: &CargoConfig<'_>) -> String {
     toml::to_string(&root).unwrap_or_default()
 }
 
+/// The name of the file beside the unpacked crates that Cargo is given with
+/// `--config`, and of the directory of each registry's crates.
+const CRATES_CONFIG: &str = "config.toml";
+const CRATES_BY_REGISTRY: &str = "registry";
+
+/// The text of the configuration that replaces each registry with the
+/// directory of its crates (RS-45). `store` has the name and the directory of
+/// each; `registries` are the listed ones that the lockfile uses.
+///
+/// It is a file of its own, which Cargo is given with `--config` and prefers
+/// to the one in its home: in a sandbox that one is no longer the Hub's to
+/// write when the crates are there. An empty file changes nothing.
+pub fn crates_config(store: &[(String, PathBuf)], registries: &[CargoRegistry]) -> String {
+    use toml::{Table, Value};
+    let text = |t: &str| Value::String(t.to_owned());
+    let mut source = Table::new();
+    for (name, dir) in store {
+        let crates = format!("{name}-store");
+        let mut replaced = Table::new();
+        let key = match registries.iter().find(|r| r.name == *name) {
+            // As a vendored registry is named: by the lockfile's own text.
+            Some(registry) => {
+                replaced.insert("registry".into(), text(&registry.index));
+                format!("{name}-hub")
+            }
+            None => name.clone(),
+        };
+        replaced.insert("replace-with".into(), text(&crates));
+        source.insert(key, Value::Table(replaced));
+        let mut directory = Table::new();
+        directory.insert("directory".into(), text(&dir.to_string_lossy()));
+        source.insert(crates, Value::Table(directory));
+    }
+    if source.is_empty() {
+        return String::new();
+    }
+    let mut root = Table::new();
+    root.insert("source".into(), Value::Table(source));
+    toml::to_string(&root).unwrap_or_default()
+}
+
 /// The names of the proxy variables a build has, and the compile phase has
 /// not.
 const PROXY_VARIABLES: [&str; 8] = [
@@ -775,6 +842,7 @@ fn job_of(
         bundle: None,
         disk_limit: None,
         watch: None,
+        cache: None,
         rust: Some(rust_start(rust, phase)),
         elixir: None,
     }
@@ -876,6 +944,24 @@ pub fn compile_job(
         args,
         env,
     ))
+}
+
+/// The job of a build with a cache. With unpacked crates Cargo is given their
+/// configuration, where the build sees it, and the fetch is of the whole
+/// lockfile: Cargo asks a directory of crates for those of other platforms
+/// too, so that the store is of use only when it has them.
+fn with_cache(mut job: super::BuildJob, cache: &JobCache, seen: &Path) -> super::BuildJob {
+    if cache.crates.is_some() {
+        let config = seen.join(CRATES_CONFIG).to_string_lossy().into_owned();
+        for step in &mut job.steps {
+            if let Some(at) = step.args.iter().position(|arg| arg == "--target") {
+                step.args.drain(at..at + 2);
+            }
+            step.args.extend(["--config".to_owned(), config.clone()]);
+        }
+    }
+    job.cache = Some(cache.clone());
+    job
 }
 
 /// The error of a failed phase. `step` 0 is the fetch and 1 the compile.
@@ -1041,9 +1127,9 @@ fn stop_error(outcome: &super::BuildOutcome, limits: &super::RustLimits) -> Erro
     )
 }
 
-/// Builds a Rust environment on a runner: the copy, the configuration, the
-/// fetch with the build's proxy, the compile with no network, and the
-/// hand-over of the one program.
+/// Builds a Rust environment on a runner. A build that was stopped or whose
+/// fetch failed, and that would perhaps have succeeded without the store of
+/// crates, is made once more without it, in what is left of its time.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn build(
     builder: &EnvBuilder,
@@ -1055,6 +1141,170 @@ pub(super) async fn build(
     runner: &impl super::BuildRunner,
     lease: &super::Lease,
 ) -> Result<()> {
+    let place = Place {
+        env_dir,
+        build_dir,
+        log_path,
+    };
+    let limit = builder.settings.rust_limits.timeout;
+    let started = Instant::now();
+    let first = Try {
+        cached: true,
+        timeout: limit,
+        log_from: 0,
+    };
+    let error = match build_once(builder, spec, place, sink, runner, lease, first).await {
+        Ok(()) => return Ok(()),
+        Err(stopped) if stopped.by_the_store => stopped.error,
+        Err(stopped) => return Err(stopped.error),
+    };
+    let left = limit.saturating_sub(started.elapsed());
+    if left.is_zero() {
+        return Err(error);
+    }
+    // The room the crates take is part of what this is for.
+    let left_over = [
+        builder.layout.cargo_crates(spec.build_id),
+        builder.layout.cargo_incoming(spec.build_id),
+    ];
+    let _ = two_phase::long(lease, move || {
+        left_over.map(|dir| super::remove_tree(&dir).is_ok())
+    })
+    .await;
+    let line = format!(
+        "store    the build ended with `{}`; it is made once more without the store",
+        error.code.as_str()
+    );
+    let again = Try {
+        cached: false,
+        timeout: left,
+        log_from: std::fs::metadata(log_path).map_or(0, |m| m.len()),
+    };
+    crate::logs::append_line(log_path, &line)
+        .map_err(|e| super::io_error("cannot write the build log", &e))?;
+    build_once(builder, spec, place, sink, runner, lease, again)
+        .await
+        .map_err(|stopped| stopped.error)
+}
+
+/// One try of a build.
+#[derive(Clone, Copy)]
+struct Try {
+    /// Whether it may use the build's cache.
+    cached: bool,
+    timeout: std::time::Duration,
+    /// Where it begins in the log.
+    log_from: u64,
+}
+
+/// Where a build works.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    env_dir: &'a Path,
+    build_dir: &'a Path,
+    log_path: &'a Path,
+}
+
+/// The end of a build that failed.
+struct Stopped {
+    error: Error,
+    /// Whether the store of crates may be why: it fetches more than a build
+    /// needs, and its crates take room on the disk.
+    by_the_store: bool,
+}
+
+impl From<Error> for Stopped {
+    fn from(error: Error) -> Stopped {
+        Stopped {
+            error,
+            by_the_store: false,
+        }
+    }
+}
+
+/// The crates of the lockfile for one build: unpacked from the store, or to
+/// be taken in once Cargo has downloaded them.
+#[derive(Clone)]
+struct Crates {
+    store: CrateStore,
+    wanted: Vec<Wanted>,
+    /// The Hub's directory, and where the build sees it.
+    dir: PathBuf,
+    seen: PathBuf,
+    incoming: PathBuf,
+    registries: Vec<CargoRegistry>,
+    max_bytes: u64,
+}
+
+impl Crates {
+    /// Makes the directory, with a configuration that changes nothing.
+    fn begin(&self) -> std::io::Result<()> {
+        super::remove_tree(&self.dir)?;
+        super::remove_tree(&self.incoming)?;
+        crate_store::new_crates_dir(&self.dir)?;
+        crate_store::put_shared(&self.dir.join(CRATES_CONFIG), "")
+    }
+
+    /// Unpacks the crates when the store has every one, and has Cargo use
+    /// them.
+    fn unpack(&self) -> std::result::Result<Option<Unpacked>, String> {
+        let into = self.dir.join(CRATES_BY_REGISTRY);
+        let Some(unpacked) = self
+            .store
+            .unpack(&self.wanted, &into, self.max_bytes)
+            .map_err(|e| e.0)?
+        else {
+            return Ok(None);
+        };
+        let seen: Vec<(String, PathBuf)> = unpacked
+            .registries
+            .iter()
+            .map(|(name, _)| {
+                let dir = self.seen.join(CRATES_BY_REGISTRY).join(name);
+                (name.clone(), dir)
+            })
+            .collect();
+        let config = crates_config(&seen, &self.registries);
+        crate_store::put_shared(&self.dir.join(CRATES_CONFIG), &config)
+            .map_err(|e| format!("its configuration cannot be written ({})", e.kind()))?;
+        Ok(Some(unpacked))
+    }
+
+    /// Takes in what Cargo downloaded, and unpacks.
+    fn take_in(&self) -> std::result::Result<u64, String> {
+        let new = self
+            .store
+            .take_in(&self.incoming, &self.wanted)
+            .map_err(|e| format!("what was downloaded cannot be kept ({})", e.kind()))?;
+        match self.unpack()? {
+            Some(_) => Ok(new),
+            None => Err("not every crate of the lockfile was among what was downloaded".into()),
+        }
+    }
+}
+
+/// One build: the copy, the configuration, the fetch with the build's proxy,
+/// the compile with no network, and the hand-over of the one program.
+/// Without `cached` it is as without a cache.
+async fn build_once(
+    builder: &EnvBuilder,
+    spec: &EnvironmentSpec,
+    place: Place<'_>,
+    sink: &LogSink,
+    runner: &impl super::BuildRunner,
+    lease: &super::Lease,
+    this: Try,
+) -> std::result::Result<(), Stopped> {
+    let Place {
+        env_dir,
+        build_dir,
+        log_path,
+    } = place;
+    let Try {
+        cached,
+        timeout,
+        log_from,
+    } = this;
     let fs_error = |what: &str, e: std::io::Error| super::io_error(what, &e);
     let rust = spec.rust.as_ref().ok_or_else(|| {
         Error::new(
@@ -1094,6 +1344,7 @@ pub(super) async fn build(
         env_dir,
         build_dir,
         log_path,
+        log_from,
         sink,
         lease,
     };
@@ -1130,7 +1381,8 @@ pub(super) async fn build(
                 "Cargo would read the configuration file `{}` above the build's directory, and it would change the build. Move the Hub's data directory, or remove that file",
                 file.display()
             ),
-        ));
+        )
+        .into());
     }
     let probe = bundle.to_path_buf();
     let (asks_more, dot_cargo) = two_phase::long(lease, move || {
@@ -1154,8 +1406,95 @@ pub(super) async fn build(
         .await?;
 
     phases.check_proxy_ports()?;
-    // The proxy is for the fetch alone; a vendored build has none.
-    let proxy = if rust.vendor.is_none() {
+    let cache = rust.cache.as_ref().filter(|_| cached);
+    let not_used = |why: &str| log(&format!("store    not used: {why}"));
+    let places = match cache {
+        None => None,
+        Some(_) => match runner.cache_places(spec.build_id).await {
+            Ok(places) => places,
+            Err(e) => {
+                not_used(&e.message)?;
+                None
+            }
+        },
+    };
+    // The crates of a build with a cache. Whatever fails here is a line of
+    // the log, and the build goes on as one without a cache.
+    let mut crates = None;
+    let mut found = 0;
+    let mut keep_target = cache.is_some_and(|cache| cache.keep_target);
+    let places = match (cache, places) {
+        (Some(_), Some(places)) if rust.vendor.is_some() => {
+            // The digest of these files is known, so they may keep one time:
+            // Cargo then compiles them once.
+            if keep_target && let (Some(vendor), Some(_)) = (&rust.vendor, &rust.vendor_digest) {
+                let vendored = dirs.project.join(vendor);
+                let fixed = two_phase::long(lease, move || crate_store::fix_times(&vendored));
+                if let Err(e) = fixed.await? {
+                    tracing::warn!("the times of vendored files cannot be set: {e}");
+                    keep_target = false;
+                }
+            }
+            Some(places)
+        }
+        (Some(_), Some(places)) => {
+            let prepared = Crates {
+                store: CrateStore::new(&builder.layout),
+                wanted: lock.wanted_archives(&settings.cargo_registries),
+                dir: builder.layout.cargo_crates(spec.build_id),
+                seen: places.crates.clone(),
+                incoming: builder.layout.cargo_incoming(spec.build_id),
+                registries: used_registries.clone(),
+                max_bytes: settings.rust_limits.disk,
+            };
+            let begun = if takes_config(&rust.toolchain.release) {
+                let begin = prepared.clone();
+                two_phase::long(lease, move || {
+                    begin
+                        .begin()
+                        .map_err(|e| format!("its directory cannot be made ({})", e.kind()))?;
+                    begin.unpack()
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.message))
+            } else {
+                Err("Cargo takes its configuration from Rust 1.63 on".to_owned())
+            };
+            match begun {
+                Ok(unpacked) => {
+                    found = unpacked.as_ref().map_or(0, |u| u.crates);
+                    crates = Some((prepared, unpacked.is_some()));
+                    Some(places)
+                }
+                Err(why) => {
+                    not_used(&why)?;
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    let job_cache = places.as_ref().map(|_| JobCache {
+        crates: crates.as_ref().map(|(crates, _)| crates.dir.clone()),
+        target_lasts: Flag::default(),
+    });
+    let complete = crates.as_ref().is_some_and(|(_, complete)| *complete);
+    if let Some(job_cache) = &job_cache
+        && keep_target
+        && (complete || rust.vendor.is_some())
+    {
+        job_cache.target_lasts.set();
+    }
+    // What the build sees, which for a build without a cache is what is there.
+    let seen = places
+        .as_ref()
+        .map_or_else(|| dirs.clone(), |places| Scratch::of(&places.scratch));
+    // The registries are not asked when the store has all of their crates.
+    let hosts = if complete { lock.git_hosts() } else { hosts };
+    let fetches = rust.vendor.is_none() && !(complete && git_sources.is_empty());
+
+    // The proxy is for the fetch alone; a build that fetches nothing has none.
+    let proxy = if fetches {
         Some(phases.start_proxy(runner).await?)
     } else {
         None
@@ -1164,7 +1503,7 @@ pub(super) async fn build(
     let vendor_dir = rust
         .vendor
         .as_ref()
-        .map(|v| dirs.project.join(v).to_string_lossy().into_owned());
+        .map(|v| seen.project.join(v).to_string_lossy().into_owned());
     let cainfo = settings.extra_env.get("SSL_CERT_FILE").cloned();
     let config = cargo_config(&CargoConfig {
         cargo_repository: &settings.cargo_repository,
@@ -1180,17 +1519,20 @@ pub(super) async fn build(
         if let Some(proxy) = proxy {
             let _ = proxy.stop().await;
         }
-        return Err(fs_error("cannot write the Cargo configuration", e));
+        return Err(fs_error("cannot write the Cargo configuration", e).into());
     }
 
     let jobs = settings.rust_limits.jobs();
     let fetch = proxy
         .as_ref()
-        .and_then(|_| fetch_job(spec, &dirs, proxy_port, settings, log_path));
+        .and_then(|_| fetch_job(spec, &seen, proxy_port, settings, log_path));
     // The fetch step alone is given the tokens, by name; the helper finds
     // each file in its own configuration.
     let fetch = fetch.map(|mut job| {
-        if let Some(start) = job.rust.as_mut() {
+        job.timeout = timeout;
+        if let Some(start) = job.rust.as_mut()
+            && !complete
+        {
             start.registry_credentials = used_registries
                 .iter()
                 .filter(|r| r.token)
@@ -1199,7 +1541,16 @@ pub(super) async fn build(
         }
         job
     });
-    let compile = compile_job(spec, &dirs, settings, log_path, jobs).ok_or_else(not_built_yet)?;
+    let mut compile =
+        compile_job(spec, &seen, settings, log_path, jobs).ok_or_else(not_built_yet)?;
+    compile.timeout = timeout;
+    let (fetch, compile) = match (&job_cache, &places) {
+        (Some(cache), Some(places)) => (
+            fetch.map(|job| with_cache(job, cache, &places.crates)),
+            with_cache(compile, cache, &places.crates),
+        ),
+        _ => (fetch, compile),
+    };
     let sandboxed = runner.sandboxed();
     let fetched = |fetch_started: Instant| {
         let (log_path, cargo_home, hosts) = (
@@ -1216,6 +1567,11 @@ pub(super) async fn build(
         let (git_sources, used_registries) = (git_sources.clone(), used_registries.clone());
         let vendored = rust.vendor.is_some();
         let lease = lease.clone();
+        let crates = crates.clone();
+        let target_lasts = job_cache
+            .as_ref()
+            .filter(|_| keep_target)
+            .map(|cache| cache.target_lasts.clone());
         Box::pin(async move {
             // The compile has no proxy and no network: the configuration is
             // written again without the one and with the other closed.
@@ -1272,6 +1628,8 @@ pub(super) async fn build(
             }
             let line = if vendored {
                 "fetch    none: vendored".to_owned()
+            } else if !fetches {
+                "fetch    0 crates".to_owned()
             } else {
                 let from = if hosts.is_empty() {
                     String::new()
@@ -1291,7 +1649,31 @@ pub(super) async fn build(
                     Err(_) => format!("fetch    done{from}, {secs} s"),
                 }
             };
-            Ok(line)
+            let Some((crates, complete)) = crates else {
+                return Ok(line);
+            };
+            let line = format!("{line}; {found} from the store");
+            if complete {
+                return Ok(line);
+            }
+            // Before any code of the project runs: what a build script then
+            // does to Cargo's own copy is too late.
+            let taken = match runner.collect_crates(spec.build_id).await {
+                Err(e) => Err(e.message),
+                Ok(()) => two_phase::long(&lease, move || crates.take_in())
+                    .await
+                    .unwrap_or_else(|e| Err(e.message)),
+            };
+            Ok(match taken {
+                Ok(new) => {
+                    if let Some(flag) = target_lasts {
+                        flag.set();
+                    }
+                    format!("{line}\nstore    {new} crates added")
+                }
+                // Cargo's own copy of the crates is still there.
+                Err(why) => format!("{line}\nstore    not used: {why}"),
+            })
         }) as crate::backend::BoxFuture<'_, Result<String>>
     };
     let limits = &settings.rust_limits;
@@ -1304,11 +1686,25 @@ pub(super) async fn build(
         | super::BuildOutcome::OutOfMemory { .. }
         | super::BuildOutcome::DiskLimit { .. }
         | super::BuildOutcome::DiskLow { .. }) => {
-            return Err(stop_error(stopped, limits));
+            let time_or_memory = matches!(
+                stopped,
+                super::BuildOutcome::TimedOut | super::BuildOutcome::OutOfMemory { .. }
+            );
+            return Err(Stopped {
+                error: stop_error(stopped, limits),
+                by_the_store: crates.is_some() && !time_or_memory,
+            });
         }
         super::BuildOutcome::Failed { step, code } => {
-            let tail = super::log_tail(log_path, 4096);
-            return Err(rust_failure(*step, *code, &tail, &ended.report));
+            let len = std::fs::metadata(log_path).map_or(0, |m| m.len());
+            let tail = super::log_tail(log_path, 4096.min(len.saturating_sub(log_from)));
+            let error = rust_failure(*step, *code, &tail, &ended.report);
+            return Err(Stopped {
+                by_the_store: crates.is_some()
+                    && *step == 0
+                    && error.code != ErrorCode::RestoreLockfileOutdated,
+                error,
+            });
         }
     }
 
@@ -1343,7 +1739,8 @@ pub(super) async fn build(
                 "the build ended but made no program `{}`; check `[runtime] bin`",
                 selection.bin
             ),
-        ));
+        )
+        .into());
     }
     // An environment holds the program and nothing else (RS-12).
     let (checked, bin_name) = (env_dir.to_path_buf(), selection.bin.clone());
@@ -1354,7 +1751,8 @@ pub(super) async fn build(
                 "the finished environment must hold `bin/{}` and nothing else, but it has {extra}",
                 selection.bin
             ),
-        ));
+        )
+        .into());
     }
     let facts = crate::env::elf::read_file(&program, 4 << 30);
     let binary_line = match facts {
@@ -1379,7 +1777,12 @@ pub(super) async fn build(
     };
     phases.say(&binary_line)?;
 
-    phases.finish(&builder.platform)
+    Ok(phases.finish(&builder.platform)?)
+}
+
+/// Whether the Cargo of a toolchain takes a file with `--config`.
+fn takes_config(release: &str) -> bool {
+    major_minor(release).is_some_and(|v| v >= (1, 63))
 }
 
 /// What an environment holds besides `bin/<bin>`, said as a short text, or
@@ -2382,6 +2785,7 @@ mod tests {
             bundle: None,
             disk_limit: None,
             watch: None,
+            cache: None,
             rust: None,
             elixir: None,
         }
@@ -2854,6 +3258,127 @@ mod tests {
             Some("t1")
         );
         assert!(source["https://h.example.test/c"].get("rev").is_none());
+    }
+
+    #[test]
+    fn the_configuration_names_a_directory_for_each_registry() {
+        let lock = cargo_lock::read(VENDOR_LOCK).unwrap();
+        let used = lock.used_registries(&corp());
+        let hostile = "/c\"]\n[build]\nrustc-wrapper = \"/bin/sh\"\n[x";
+        let store = [
+            ("corp".to_owned(), PathBuf::from(hostile)),
+            ("crates-io".to_owned(), PathBuf::from("/c/crates-io")),
+        ];
+        let parsed: toml::Table = crates_config(&store, &used).parse().unwrap();
+        assert_eq!(parsed.keys().collect::<Vec<_>>(), ["source"]);
+        let source = parsed["source"].as_table().unwrap();
+        assert_eq!(source.len(), 4);
+        let of = |name: &str, key: &str| source[name][key].as_str().unwrap().to_owned();
+        assert_eq!(of("crates-io", "replace-with"), "crates-io-store");
+        assert_eq!(of("crates-io-store", "directory"), "/c/crates-io");
+        assert_eq!(
+            of("corp-hub", "registry"),
+            "sparse+https://cargo.example.test/index/"
+        );
+        assert_eq!(of("corp-hub", "replace-with"), "corp-store");
+        assert_eq!(of("corp-store", "directory"), hostile);
+        // A lockfile with no crate of a registry replaces nothing.
+        assert_eq!(crates_config(&[], &used), "");
+    }
+
+    #[test]
+    fn only_a_build_with_a_cache_has_another_key_and_other_jobs() {
+        use openseat_types::config::CacheStrategy;
+        use openseat_types::id::UserId;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        std::fs::create_dir_all(root.join("vendor/a")).unwrap();
+        std::fs::write(root.join("vendor/a/lib.rs"), "1").unwrap();
+        let b = builder(tmp.path(), &[("1.97.0", "1.97.0")], "2.39");
+        let with_scope = |plan: &EnvironmentPlan, scope: CacheScope| {
+            b.plan_with_cache(plan, &root, space(), BuildCache::of(scope))
+                .unwrap()
+        };
+        let person = UserId::new();
+        let curated = |person, n| CacheScope::of(CacheStrategy::Curated, person, n);
+        let today = b.plan(&plan(), &root, space()).unwrap();
+        let none = with_scope(
+            &plan(),
+            CacheScope::of(CacheStrategy::None, Some(person), 4),
+        );
+        assert_eq!(none.key, today.key);
+        assert_eq!(none.rust.as_ref().unwrap().cache, None);
+        let keys: std::collections::BTreeSet<String> = [
+            today.key.clone(),
+            with_scope(&plan(), curated(None, 1)).key,
+            with_scope(&plan(), curated(Some(person), 1)).key,
+            with_scope(&plan(), curated(Some(person), 2)).key,
+            with_scope(&plan(), curated(Some(UserId::new()), 1)).key,
+        ]
+        .into();
+        assert_eq!(keys.len(), 5);
+        // A clearing is nothing to a build that leaves nothing.
+        assert_eq!(
+            with_scope(&plan(), curated(None, 1)).key,
+            with_scope(&plan(), curated(None, 2)).key
+        );
+
+        // The digest of the vendored files follows their bytes, and is found
+        // for a build with a cache alone.
+        let vendored = with(|p| set_vendor(p, "vendor"));
+        let digest = || {
+            let spec = with_scope(&vendored, curated(Some(person), 1));
+            spec.rust.unwrap().vendor_digest.unwrap()
+        };
+        let first = digest();
+        std::fs::write(root.join("src/main.rs"), "fn main() { }\n").unwrap();
+        assert_eq!(digest(), first);
+        std::fs::write(root.join("vendor/a/lib.rs"), "2").unwrap();
+        assert_ne!(digest(), first);
+        let plain = b.plan(&vendored, &root, space()).unwrap();
+        assert_eq!(plain.rust.unwrap().vendor_digest, None);
+
+        // The jobs of a build without a cache name no configuration.
+        let dirs = Scratch::of(&tmp.path().join("scratch"));
+        let (settings, log) = (b.settings(), tmp.path().join("log"));
+        let fetch = fetch_job(&today, &dirs, 1, settings, &log).unwrap();
+        let compile = compile_job(&today, &dirs, settings, &log, 1).unwrap();
+        assert_eq!((&fetch.cache, &compile.cache), (&None, &None));
+        let cache = JobCache {
+            crates: Some("/real".into()),
+            target_lasts: Flag::default(),
+        };
+        let fetch = with_cache(fetch, &cache, Path::new("/seen"));
+        assert_eq!(
+            fetch.steps[0].args,
+            ["fetch", "--locked", "--config", "/seen/config.toml"]
+        );
+        let compile = with_cache(compile, &cache, Path::new("/seen"));
+        assert!(
+            compile.steps[0]
+                .args
+                .ends_with(&["--config".to_owned(), "/seen/config.toml".to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_scope_is_a_persons_only_when_the_person_is_there() {
+        use openseat_types::config::CacheStrategy;
+        use openseat_types::id::UserId;
+        let person = UserId::new();
+        let none = CacheScope::of(CacheStrategy::None, Some(person), 3);
+        assert_eq!(none, CacheScope::none());
+        assert_eq!(BuildCache::of(none), None);
+        let own = CacheScope::of(CacheStrategy::Curated, Some(person), 3);
+        assert_eq!(
+            (own.scope.as_str(), own.generation),
+            (format!("user:{person}").as_str(), 3)
+        );
+        assert!(BuildCache::of(own).unwrap().keep_target);
+        let private = CacheScope::of(CacheStrategy::Curated, None, 3);
+        assert_eq!((private.scope.as_str(), private.generation), ("private", 0));
+        assert_eq!(private.strategy, "curated");
+        assert!(!BuildCache::of(private).unwrap().keep_target);
     }
 
     #[test]

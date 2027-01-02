@@ -137,7 +137,8 @@ function cancelQuestion(state: string, migrated: boolean): string {
   return migrated ? question + " The migration of this deployment succeeded, and its changes stay in the database." : question;
 }
 
-// The program of a version, in words: what it runs with, or was built with.
+// The program of a version, in words: what it runs with, or was built with. Of
+// one that was uploaded, `uploadedHash` has the hash.
 function programWords(program: ProgramData | null | undefined, interpreter: string | null): string {
   switch (program?.kind) {
     case "built":
@@ -145,7 +146,7 @@ function programWords(program: ProgramData | null | undefined, interpreter: stri
     case "elixir":
       return "Elixir " + (program.elixir ?? "of a version that is not known") + (program.otp ? ", Erlang/OTP " + program.otp : "");
     case "uploaded":
-      return "An uploaded program";
+      return "Uploaded program";
     default:
       return interpreter ?? "";
   }
@@ -156,6 +157,12 @@ interface ProgramData {
   toolchain?: string | null;
   elixir?: string | null;
   otp?: string | null;
+  sha256?: string;
+}
+
+// The hash of an uploaded program, whole, or nothing for another program.
+function uploadedHash(program: ProgramData | null | undefined): string {
+  return program?.kind === "uploaded" ? visible(cut(program.sha256 ?? "", 64)) : "";
 }
 
 // The page of the documentation that explains the Hub's error codes. Each

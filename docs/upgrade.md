@@ -1153,6 +1153,13 @@ can delete a space that has such a value, and the value goes too. Its
 `rotate-keys` leaves these values under the older key, and its `db copy`
 refuses the database: do these two with this release.
 
+Migration 43 adds the table `cargo_cache_generations`: for each space, how
+often its cache of Rust builds was emptied. This release has no such cache yet,
+so the table stays empty. It changes no row of another table. `db copy` and a
+backup carry it, and a row goes with its space. A build without this migration
+runs beside this one and can delete a space that has a row, but its `db copy`
+refuses the database: do that with this release.
+
 A build of serial 1 can run beside this release only if it knows that a
 space may have an owner other than an account. The first builds of serial 1
 do not. What to do about them, and what the other builds of serial 1 do with

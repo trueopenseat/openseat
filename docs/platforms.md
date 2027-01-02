@@ -220,6 +220,36 @@ only, as the release binaries are.
 
 Not tried: aarch64, Podman, Kubernetes, a host directory as the volume.
 
+## The C library of a finished program
+
+A program that the Hub builds from source fits the server it is built on. One
+that its publisher built elsewhere, and uploads, must fit the server's C
+library. It needs the glibc of the machine it was built on, or an older one: the
+Hub reads which, and refuses a program that needs a newer one than the server
+has ([`binary.glibc_too_new`](./troubleshooting.md#binaryglibc_too_new)).
+
+| Server | glibc |
+| --- | --- |
+| Rocky Linux 9, RHEL 9 | 2.34 |
+| Ubuntu 24.04 | 2.39 |
+| Debian 13 | 2.41 |
+
+For another server, `openseat-hub check` prints it in the line `C library`, once
+a Rust toolchain is listed.
+
+A static program needs no C library of the server, so one file runs on all of
+them, on the architecture it was built for:
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl
+```
+
+A program for musl that is not static is refused
+([`binary.libc_unsupported`](./troubleshooting.md#binarylibc_unsupported)). A
+crate that compiles C code needs a C compiler for musl, such as `musl-gcc` of
+the package `musl-tools`.
+
 ## Differences found, and what the helper does
 
 *   **systemd 252 and 253 do not know `MemoryPressureWatch`**, and systemd

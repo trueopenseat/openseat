@@ -700,6 +700,51 @@ mod on_postgres {
         analytics
     }
 
+    /// The generations of the spaces' Cargo caches go to PostgreSQL and back,
+    /// and the next one is counted from there: a copy never makes an emptied
+    /// cache current again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_copy_of_a_database_takes_the_generations() {
+        use openseat_store::conformance::{space, user};
+        use openseat_store::repo::{CargoCacheRepo, SpaceRepo, UserRepo};
+        let Some(server) = server("the_copy_of_a_database_takes_the_generations").await else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.db");
+        let store = SqliteStore::open(&source, NOW).await.unwrap();
+        let ada = user("ada");
+        store.insert_user(&ada).await.unwrap();
+        let (sales, api) = (space("sales", &ada), space("api-1", &ada));
+        for made in [&sales, &api] {
+            store.insert_space(made).await.unwrap();
+        }
+        for want in [1, 2, 3] {
+            assert_eq!(store.next_cargo_cache_generation(sales.id).await, Ok(want));
+        }
+        store.close().await;
+        drop(store);
+
+        let (made, target) = fresh(server).await;
+        copy_into(&source, &target).await.unwrap();
+        target.close().await;
+        // The copy's own handle gave its lease back, and writes no more: the
+        // Hub that starts on the copy is another.
+        let target = PgStore::open(&made.settings(), NOW).await.unwrap();
+        assert_eq!(target.cargo_cache_generation(sales.id).await, Ok(3));
+        assert_eq!(target.cargo_cache_generation(api.id).await, Ok(0));
+        assert_eq!(target.next_cargo_cache_generation(sales.id).await, Ok(4));
+
+        let place = dir.path().join("back.db");
+        copy_back(&target, &place).await.unwrap();
+        target.close().await;
+        let back = SqliteStore::open(&place, NOW).await.unwrap();
+        assert_eq!(back.cargo_cache_generation(sales.id).await, Ok(4));
+        assert_eq!(back.cargo_cache_generation(api.id).await, Ok(0));
+        assert_eq!(back.next_cargo_cache_generation(sales.id).await, Ok(5));
+        back.close().await;
+    }
+
     /// The six tables of galaxies and the columns that migration 40 added
     /// go to PostgreSQL and come back with every value (§11).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

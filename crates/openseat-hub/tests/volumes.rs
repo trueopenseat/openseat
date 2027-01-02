@@ -1257,8 +1257,8 @@ async fn a_start_that_fails_after_its_join_leaves_what_ran_before() {
         ),
         // The last migration is made again, and its tables are there.
         (
-            "CREATE TABLE kept_record AS SELECT * FROM schema_migrations WHERE number = 42; \
-             DELETE FROM schema_migrations WHERE number = 42",
+            "CREATE TABLE kept_record AS SELECT * FROM schema_migrations WHERE number = 43; \
+             DELETE FROM schema_migrations WHERE number = 43",
             "INSERT INTO schema_migrations SELECT * FROM kept_record; DROP TABLE kept_record",
         ),
     ] {

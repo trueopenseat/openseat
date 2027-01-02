@@ -13,9 +13,9 @@ use openseat_store::model::{
 };
 use openseat_store::postgres::PgStore;
 use openseat_store::repo::{
-    AccessRepo, AddressRepo, BackendRepo, DeploymentRepo, ForeignBundleRepo, GeneratedRepo,
-    HookRepo, ImageRepo, IntegrationRepo, MailRepo, NotifyRepo, RebuildRepo, RemainsRepo, RunRepo,
-    ScheduleRepo, SpaceRepo, VariantRepo,
+    AccessRepo, AddressRepo, BackendRepo, CargoCacheRepo, DeploymentRepo, ForeignBundleRepo,
+    GeneratedRepo, HookRepo, ImageRepo, IntegrationRepo, MailRepo, NotifyRepo, RebuildRepo,
+    RemainsRepo, RunRepo, ScheduleRepo, SpaceRepo, VariantRepo,
 };
 use openseat_types::ErrorCode;
 use openseat_types::api::backends::BackendState;
@@ -595,6 +595,9 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
                 .await
                 .unwrap(),
         ),
+        "next_cargo_cache_generation" => {
+            assert_eq!(store.next_cargo_cache_generation(sp.id).await, Ok(1));
+        }
         "reseal_secret" => ignore(
             store
                 .reseal_secret(sp.id, "TOKEN", "k1", "k2", &[1])

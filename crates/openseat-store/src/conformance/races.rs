@@ -2588,3 +2588,26 @@ pub async fn a_mount_under_a_change_of_the_backend<S: Store + Clone + 'static>(s
         }
     }
 }
+
+/// Round after round, a space's Cargo cache is emptied many times at once:
+/// each answer is a generation of its own, and the last of them is stored.
+pub async fn two_clearings_at_once_give_two_generations<S: Store + Clone + 'static>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let sales = space("sales", &ada);
+    store.insert_space(&sales).await.unwrap();
+    let mut before = 0;
+    for round in Rounds::new() {
+        let mut answers = at_once(WRITERS, |_| {
+            let store = store.clone();
+            async move { store.next_cargo_cache_generation(sales.id).await.unwrap() }
+        })
+        .await;
+        answers.sort_unstable();
+        let after = before + WRITERS as u64;
+        let want: Vec<u64> = (before + 1..=after).collect();
+        assert_eq!(answers, want, "round {round}");
+        assert_eq!(store.cargo_cache_generation(sales.id).await.unwrap(), after);
+        before = after;
+    }
+}

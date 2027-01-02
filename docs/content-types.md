@@ -91,6 +91,7 @@ What was tried:
 | `shiny-r` | Works without being told the prefix: the page uses relative addresses. Tested in `host` mode with requests as a browser sends them, WebSocket included; not in a browser. |
 | `plumber` | Works: the router is asked without the prefix. Tested in `host` mode with plain requests. Plumber's documentation pages are not served. |
 | `elixir` | A Phoenix project works after four small changes, which are [below](#elixir) under "Under a path". Without them it loads none of its files. Tested in Chromium in same-origin mode over TLS, with LiveView over a WebSocket and by long polling; not tried in `host` mode. |
+| `rust` | The program is asked without the prefix, and builds its own links from `OPENSEAT_BASE_PATH`. Tested in `host` mode with plain requests. |
 | `quarto`, `rmarkdown` | The rendered files refer to each other with relative addresses. Tested in `host` mode with a Quarto document: every file the page names loads under the prefix. |
 
 Detection is used by `openseat init` only. A deployment always uses the type
@@ -319,7 +320,56 @@ are not allowed.
 
 ## `rust`
 
-A Rust web program, built by Cargo from `Cargo.lock`.
+A Rust web program, built by Cargo from `Cargo.lock`. It is built on a
+`systemd` or `process` backend; on another one a deployment ends with
+`plan.tool_unavailable`.
+
+**A first application.** The operator has listed a
+[Rust toolchain](./configuration.md#interpretersrust). Make a project:
+
+```bash
+cargo new hello && cd hello
+cargo add axum
+cargo add tokio --features macros,net,rt-multi-thread,signal
+```
+
+and write `src/main.rs`:
+
+```rust
+use axum::{Router, http::HeaderMap, routing::get};
+use tokio::net::UnixListener;
+use tokio::signal::unix::{SignalKind, signal};
+
+async fn hello(headers: HeaderMap) -> String {
+    let user = headers.get("x-openseat-user").and_then(|v| v.to_str().ok());
+    format!("Hello, {}!\n", user.unwrap_or("stranger"))
+}
+
+#[tokio::main]
+async fn main() -> std::io::Result<()> {
+    let socket = std::env::var("OPENSEAT_SOCKET").expect("OPENSEAT_SOCKET is not set");
+    let mut stop = signal(SignalKind::terminate())?;
+    let app = Router::new().route("/", get(hello));
+    axum::serve(UnixListener::bind(socket)?, app)
+        .with_graceful_shutdown(async move {
+            stop.recv().await;
+        })
+        .await
+}
+```
+
+The Hub names the socket, and sends `SIGTERM` before it stops an instance:
+the program then ends the requests it has, within `stop_grace`. Try it on your
+machine with `OPENSEAT_SOCKET=/tmp/hello.sock cargo run`, and in another
+terminal `curl --unix-socket /tmp/hello.sock http://localhost/`. Then:
+
+```bash
+openseat init      # detects rust, writes openseat.toml
+openseat deploy    # sends the source, builds it on the server, starts it
+```
+
+The first build compiles every crate. A later deployment of the same source,
+such as one that changes only `openseat.toml`, builds nothing.
 
 *   **Detects:** a `Cargo.toml` whose `[dependencies]` name `axum`,
     `actix-web`, `warp`, `poem`, `salvo` or `hyper`, by the name of the
@@ -339,6 +389,17 @@ A Rust web program, built by Cargo from `Cargo.lock`.
     `health`. Without `rust` the toolchain is the `channel` of
     `rust-toolchain.toml` or `rust-toolchain`, else the `rust-version` of
     the package, else the newest one listed.
+*   **The build:** `cargo fetch --locked`, then `cargo build --frozen`. Build
+    scripts and procedural macros run in the second step only, which has no
+    network on a `systemd` backend: one that downloads something fails there.
+    `target/` at the top, every `.cargo/` directory and `openseat.toml` are not
+    part of the build, so settings in `.cargo/config.toml` have no effect. A
+    symbolic link in the source is refused. What a build can reach is in
+    [security-review.md](./security-review.md#a-rust-build-what-it-may-reach).
+*   **Crates** come from crates.io, or the mirror the operator chose, from Git
+    over `https` and from the registries the operator lists. To build without
+    them, run `cargo vendor vendor` and set `vendor = "vendor"`.
+    The `.cargo/config.toml` that `cargo vendor` asks for is not needed.
 *   **A finished program:** `binary` names a program of the bundle, such as
     `dist/hello`, which is run as `{env}/bin/hello` instead of a build.
     `Cargo.toml` and `Cargo.lock` are then not needed. Of the other settings
@@ -353,7 +414,9 @@ A Rust web program, built by Cargo from `Cargo.lock`.
     own must begin with `{env}/bin/hello` too, and may add arguments. The Hub
     checks the program file only: libraries or other files that the program
     loads from its bundle, for example through `LD_PRELOAD` in
-    `[launch] env`, are not checked.
+    `[launch] env`, are not checked. A static program runs on every server of
+    its architecture; one linked to glibc needs a server whose glibc is not
+    older: see [platforms.md](./platforms.md#the-c-library-of-a-finished-program).
 *   **Readiness:** `GET /` every 500 milliseconds until the answer is 200,
     204, 301, 302, 303, 307, 308, 401, 403 or 404. With `health`, that path
     must answer 200, and is checked every 10 seconds while the instance
@@ -650,6 +713,30 @@ named `main.py`.
 *   **Parameters:** one variable each, `OPENSEAT_PARAM_<name>`.
 
 ### `script-rust`
+
+A Rust program that runs to its end, built as [`rust`](#rust) is and on the
+same backends. After `cargo new report`, `src/main.rs` may be:
+
+```rust
+fn main() {
+    let region = std::env::var("OPENSEAT_PARAM_region").unwrap_or_else(|_| "north".to_owned());
+    println!("report for {region}");
+}
+```
+
+`cargo run` tries it and writes `Cargo.lock`, which the Hub needs; `openseat
+init` then writes `openseat.toml`. For the parameter, add to it:
+
+```toml
+[params.region]
+type = "string"
+default = "north"
+```
+
+```bash
+openseat deploy                                # builds it, and runs nothing
+openseat run --param region=south --follow     # prints: report for south
+```
 
 *   **Detects:** a `Cargo.toml`. It is offered below the service types: a
     `Cargo.toml` that names a web framework says more.
