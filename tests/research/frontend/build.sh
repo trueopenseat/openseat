@@ -2,26 +2,28 @@
 # Builds the probe, as §2.1 of the frontend design builds the dashboard.
 #
 #   build.sh [--package app|reflect] [--features <list>] [--leptos <version>]
-#            [--no-remap] --out <dir>
+#            [--no-remap] [--cfg <name>] --out <dir>
 #
 # The features of `app` are `list` unless the option says others; an empty list
 # is the shell without a screen. The output of each step stays in <dir>/steps,
 # and the files that the page loads in <dir>/site. `--leptos` builds a copy of
 # the workspace with that version and a lock of its own. `--no-remap` leaves the
-# paths of the builder in, to see the check for them fail.
+# paths of the builder in, to see the check for them fail. `--cfg` sets one more
+# flag of the compiler, to compare with.
 #
 # The target directory is CARGO_TARGET_DIR, or `target` here.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../../.." && pwd)"
-package=app features=list leptos="" remap=1 out=""
+package=app features=list leptos="" remap=1 cfg="" out=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --package) package="$2"; shift 2 ;;
     --features) features="$2"; shift 2 ;;
     --leptos) leptos="$2"; shift 2 ;;
     --no-remap) remap=""; shift ;;
+    --cfg) cfg="$2"; shift 2 ;;
     --out) out="$2"; shift 2 ;;
     *) echo "build.sh: unknown argument $1" >&2; exit 2 ;;
   esac
@@ -102,6 +104,7 @@ if [ -n "$remap" ]; then
   flags="$flags --remap-path-prefix=$root=src"
   flags="$flags --remap-path-prefix=$target=target"
 fi
+if [ -n "$cfg" ]; then flags="$flags --cfg=$cfg"; fi
 RUSTFLAGS="$flags" cargo build --release $locked --target wasm32-unknown-unknown \
   -p "$package" --features "$([ "$package" = app ] && echo "$features")" >&2
 

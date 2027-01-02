@@ -33,5 +33,25 @@ out=$CARGO_TARGET_DIR/out
 ./build.sh --out "$out"                      # the shell and the list of spaces
 node checks/first.mjs --dir "$out"           # the page under the whole policy
 node checks/journey.mjs --dir "$out"         # the exchange, the list, `fetch`
+node --test checks/glue.test.mjs             # the check of the glue, over bad glue
+node checks/glue.mjs "$out/site/app.js"      # what the module may call
+checks/traces.sh "$out"                      # no path of the builder in it
+
+./build.sh --features c-for,c-show,c-suspense,c-error --out "$out-components"
+./build.sh --package reflect --out "$out-reflect"
+node checks/policy.mjs --browser chromium --dir "$out-components" --reflect "$out-reflect"
+
+./measure.sh "$out-sizes"                    # the sizes and the projection
+node checks/samples.mjs --dir "$out-sizes/all"     # the log, the forms
+node checks/startup.mjs --dir "$out-sizes/list"    # the start-up, ten runs
+
+./reproduce.sh build here "$out"             # the sums of each step
+./reproduce.sh compare one/sha.txt other/sha.txt
+
 cargo test -p app --target "$(rustc -vV | sed -n 's/^host: //p')"
 ```
+
+`build.sh --leptos <version>` and `measure.sh --leptos <version>` build a copy
+with another version of Leptos. The workflow "Research experiments" with the
+choice `frontend` builds on three images, compares the sums, and runs the policy
+in Chromium, Firefox and WebKit.

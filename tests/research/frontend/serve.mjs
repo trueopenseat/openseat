@@ -138,7 +138,7 @@ const SPACES = [
   url: `https://${name}.example.test/`, state, active_version: version, updated_at: time, created_at: time, revision: 1,
   my_role: "owner", my_permissions: PERMISSIONS,
 }));
-const INSTANCES = ["k3v7abcd2345", "m4w8bcde3456"].map((id, i) => ({
+const INSTANCES = ["k3v7abcd2345", "m4w6bcde3456"].map((id, i) => ({
   id, version: 4, state: i === 0 ? "ready" : "draining", slots_in_use: i, slots: 20, started_at: time, spec_current: i === 0,
 }));
 const ANSWERS = {
@@ -229,7 +229,7 @@ const hub = createServer(async (request, response) => {
   if (request.method === "POST" && url.pathname === "/api/v1/reviews") {
     const asked = JSON.parse(await bodyOf(request));
     return json(201, {
-      id: "r1", space: asked.space, state: "pending", created_at: time, expires_at: time, changes: [], page: "/auth/review/r1",
+      id: "r1", space: asked.space, state: "waiting", created_at: time, expires_at: time, page: "/auth/review/r1",
       strength: "strong",
     });
   }
