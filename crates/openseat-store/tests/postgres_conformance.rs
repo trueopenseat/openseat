@@ -2421,12 +2421,18 @@ async fn errors_hold_neither_the_password_nor_a_row_s_values() {
 
     // A password that cannot be used to sign in: sqlx's error names the
     // character it refuses.
-    let mut refused = case.settings();
-    refused.password = Some(Password::new("before\u{e000}after".to_owned()));
-    let e = PgStore::open(&refused, NOW).await.err().unwrap();
-    let text = format!("{e} {e:?}");
-    assert!(text.contains("the password holds a character"), "{text}");
-    holds_no_secret("such a password", &text, &["\u{e000}", "e000", "before"]);
+    for (password, character) in [
+        ("before\u{e000}after", ["\u{e000}", "e000"]),
+        ("before\u{1f600}after", ["\u{1f600}", "1f600"]),
+    ] {
+        let mut refused = case.settings();
+        refused.password = Some(Password::new(password.to_owned()));
+        let e = PgStore::open(&refused, NOW).await.err().unwrap();
+        let text = format!("{e} {e:?}");
+        assert!(text.contains("the password holds a character"), "{text}");
+        holds_no_secret("such a password", &text, &character);
+        holds_no_secret("such a password", &text, &["before"]);
+    }
 
     // A duplicate key.
     let store = case.open().await;

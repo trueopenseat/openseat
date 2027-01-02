@@ -60,8 +60,9 @@ printf '%s\n' '…' > /etc/openseat/database.password
 ```
 
 The file holds the password; one line end at its end is removed and
-nothing else. The Hub refuses a file that another user can read or write,
-or that belongs to another user than the Hub's or root. A symbolic link is
+nothing else. Characters that SCRAM's rules (SASLprep) refuse, such as
+control characters and emojis, cannot be used in it. The Hub refuses a
+file that another user can read or write, or that belongs to another user than the Hub's or root. A symbolic link is
 followed and the file it names is checked.
 
 ### Signing in: `pg_hba.conf`

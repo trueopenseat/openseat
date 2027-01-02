@@ -1242,7 +1242,7 @@ pub(crate) fn classify(e: &sqlx::Error) -> Failure {
             None if why.to_string().starts_with("Failed to saslprep password") => {
                 Failure::Store(StoreError::Unsupported(
                     "the password holds a character that cannot be used to sign in, such as a \
-                     control character"
+                     control character or an emoji"
                         .to_owned(),
                 ))
             }

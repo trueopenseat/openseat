@@ -20,8 +20,11 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   refuses a certificate for another name, and every new connection to
   PostgreSQL reads the CA file and the client's certificate and key again,
   so a renewed certificate needs no restart.
-- A database password with a character that cannot be used to sign in
-  refuses the start, with a message that does not name the character.
+- Changed: a password of the PostgreSQL role is prepared as SCRAM's rules
+  (SASLprep) say. One with a character they refuse, such as a control
+  character or an emoji, could be used before and refuses the start now;
+  the message does not name the character. Give the role another password
+  before the upgrade.
 
 ### Galaxies can be turned off
 
