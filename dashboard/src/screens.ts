@@ -774,6 +774,10 @@ async function latestLines(mine: number, holder: HTMLElement, name: string): Pro
 async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name: string): Promise<void> {
   // More than a space gives through its visibility: opening it and its runs.
   const more = space.my_permissions?.some((perm) => perm !== "space.open" && perm !== "space.runs.read");
+  const uploaded = h("div", null);
+  if (space.active_version !== null && can(space, "space.deployments.read")) {
+    void uploadedNote(mine, uploaded, space);
+  }
   const running = card(
     "Running now",
     null,
@@ -786,6 +790,7 @@ async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       ...fact("Title", space.title === null ? "None" : bdi(space.title)),
       ...fact("Last changed", whenShort(space.updated_at)),
     ),
+    uploaded,
   );
   const access = card(
     "Who can open it",
@@ -910,6 +915,36 @@ function podsTable(rows: InstanceRow[]): Kid {
   );
 }
 
+// The program of a version. Of the hash of an uploaded one the beginning is
+// shown; the whole is in the title, and read by a screen reader in its place.
+function programCell(v: VersionRow): HTMLElement {
+  const words = bdi(programWords(v.program, v.interpreter_version));
+  const hash = uploadedHash(v.program);
+  if (hash === "") {
+    return words;
+  }
+  const whole = "SHA-256 " + hash;
+  return h("span", { title: whole }, words, " ", h("span", { "aria-hidden": "true" }, h("code", null, cut(hash, 12))), h("span", { class: "visually-hidden" }, whole));
+}
+
+// Says on the Overview that the Hub did not build the program of the version
+// in service, when that is so or when it cannot be known.
+async function uploadedNote(mine: number, holder: HTMLElement, space: SpaceRow): Promise<void> {
+  let note = "Where the program of this version came from could not be read.";
+  try {
+    const answer = await call<Page<VersionRow>>("/api/v1/spaces/" + encodeURIComponent(space.name) + "/versions?limit=200");
+    const now = answer.items.find((v) => v.number === space.active_version);
+    if (now !== undefined) {
+      note = now.program?.kind === "uploaded" ? "The program that " + (space.kind === "job" ? "runs" : "serves") + " was uploaded. The Hub did not build it." : "";
+    }
+  } catch {
+    // The note says so.
+  }
+  if (!stale(mine) && note !== "") {
+    mount(holder, h("p", { class: "quiet" }, note));
+  }
+}
+
 async function versionsTab(mine: number, body: HTMLElement, space: SpaceRow, name: string): Promise<void> {
   const at = route("spaces", name, "versions");
   mount(body, h("h2", null, "Versions"), h("p", { "aria-busy": "true" }, "Loading."));
@@ -937,7 +972,7 @@ async function versionsTab(mine: number, body: HTMLElement, space: SpaceRow, nam
               when(v.created_at),
               words(v.trigger),
               v.source ? bdi(sourceText(v.source)) : "",
-              bdi(programWords(v.program, v.interpreter_version)),
+              programCell(v),
               change && !v.active && !v.not_understood
                 ? on(h("button", { type: "button", "aria-label": "Roll back to version " + String(v.number) }, "Roll back"), {
                     click: () => {

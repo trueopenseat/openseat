@@ -4,7 +4,7 @@ A job is content that runs to completion. A service keeps instances running
 and answers requests; a job is started, does its work, and ends. This
 release has three kinds of job:
 
-*   a **script** (Python, R or bash) that runs when someone asks for a run;
+*   a **script** (Python, R, bash or Rust) that runs when someone asks for a run;
 *   a **document** (Quarto or R Markdown) that is rendered when it is
     deployed and whenever someone asks for a run. The rendered files are
     served at the space's address, to whoever may open the space;
@@ -19,13 +19,14 @@ that has only the `run` scope.
 
 At the end of this page is a list of what was tested and what was not.
 
-## The six job types
+## The seven job types
 
 | Type | Detected by | What a run does | Output served |
 | --- | --- | --- | --- |
 | `script-python` | a Python lockfile and `main.py` | runs the script in its uv environment | no |
 | `script-r` | `renv.lock` and `main.R` | runs the script with its renv library | no |
 | `script-bash` | `main.sh` and no lockfile | runs the script with `/bin/bash` | no |
+| `script-rust` | a `Cargo.toml` that names no web framework | runs the program Cargo built | no |
 | `quarto` | `_quarto.yml`, or a `.qmd` file | `quarto render` to HTML | yes |
 | `rmarkdown` | `renv.lock` and a `.Rmd` file | `rmarkdown::render` to HTML | yes |
 | `static` | `index.html` and neither a lockfile nor code, below every other type | copies `directory` into the output | yes |
@@ -182,7 +183,7 @@ command line.
 
 | Type | How a run gets the values |
 | --- | --- |
-| `script-python`, `script-r`, `script-bash` | One variable per parameter, `OPENSEAT_PARAM_<name>`, the name as declared. A boolean is `true` or `false`, an integer is in decimal, a number is in its shortest form (`2`, `0.1`, `1e300`), and a date is `YYYY-MM-DD`. |
+| `script-python`, `script-r`, `script-bash`, `script-rust` | One variable per parameter, `OPENSEAT_PARAM_<name>`, the name as declared. A boolean is `true` or `false`, an integer is in decimal, a number is in its shortest form (`2`, `0.1`, `1e300`), and a date is `YYYY-MM-DD`. |
 | `quarto` | A JSON file, `.openseat-params.json`, at the top of the run's copy of the bundle, passed with `--execute-params`. |
 | `rmarkdown` | The same file, passed to `rmarkdown::render` as `params`. |
 | `static` | None: `[params]` is refused with `params.invalid`. |

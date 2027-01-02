@@ -545,7 +545,7 @@ async function deploymentPage(browser, out) {
     created_at: '2026-12-31T08:00:00.000Z', finished_at: null, error: null, ...more,
   });
   const ended = { finished_at: '2026-12-31T08:01:00.000Z' };
-  const now = { row: row('queued'), cancel: null, asked: 0, may: true, kind: 'service', record: null, hold: null };
+  const now = { row: row('queued'), cancel: null, asked: 0, may: true, kind: 'service', active: undefined, record: null, hold: null };
   const stub = (pattern, body) => page.route(pattern, async (route) => {
     if (route.request().method() === 'OPTIONS') return route.continue();
     return route.fulfill(await body(route));
@@ -561,6 +561,7 @@ async function deploymentPage(browser, out) {
     const response = await route.fetch();
     const body = await response.json();
     body.kind = now.kind;
+    if (now.active !== undefined) body.active_version = now.active;
     if (!now.may) body.my_permissions = body.my_permissions.filter((p) => p !== 'space.deploy');
     return route.fulfill({ response, json: body });
   });
@@ -879,6 +880,65 @@ async function deployment(browser, out, step) {
   normalised(out);
 }
 
+// RS7: where the program of a version came from, in the list of the versions
+// and on the Overview of the space.
+async function programs(browser, out, step) {
+  const { context, page, now, stub, see } = await deploymentPage(browser, out);
+  const sha = '0123456789ab' + 'c'.repeat(52);
+  const marked = '<b onclick="x">bold</b>';
+  const version = (number, interpreter_version, program) => ({ number, active: number === now.active, interpreter_version, program, trigger: 'request', created_at: '2026-12-31T08:00:00.000Z' });
+  const uploaded = (sha256) => ({ kind: 'uploaded', sha256, size: 6501171, arch: 'x86_64', linking: 'static', glibc: null });
+  const asked = [];
+  let list = () => answer(200, { next: null, items: [
+    version(5, null, uploaded(marked)),
+    version(4, null, uploaded(sha)),
+    version(3, '1.97.0', { kind: 'built', toolchain: '1.97.0' }),
+    version(2, '1.18.4 (Erlang/OTP 27.3.4)', { kind: 'elixir', elixir: '1.18.4', otp: '27.3.4' }),
+    version(1, '3.13.1'),
+  ] });
+  await stub('**/api/v1/spaces/' + input.space + '/versions*', (route) => { asked.push(route.request().url()); return list(); });
+  now.active = 4;
+  await see('versions');
+  await page.locator('#tab tbody tr').first().waitFor();
+  out.rows = await page.evaluate(() => Array.from(document.querySelectorAll('#tab tbody tr')).map((r) => {
+    const cell = r.cells[5];
+    return {
+      // What is seen, what a screen reader gets, and what hovering says.
+      seen: Array.from(cell.querySelectorAll('.visually-hidden')).reduce((t, e) => t.replace(e.textContent, ''), cell.textContent),
+      read: Array.from(cell.querySelectorAll('[aria-hidden="true"]')).reduce((t, e) => t.replace(e.textContent, ''), cell.textContent),
+      titles: Array.from(cell.querySelectorAll('[title]')).map((e) => e.title),
+      bold: cell.querySelectorAll('b').length,
+      controls: cell.querySelectorAll('button, a').length,
+    };
+  }));
+  step('the list of the versions');
+
+  // The Overview speaks of the version that serves, and of nothing else.
+  const overview = async (active, kind) => {
+    now.active = active;
+    now.kind = kind || 'service';
+    await see('settings');
+    await page.getByRole('heading', { name: 'Settings', level: 2 }).waitFor();
+    asked.length = 0;
+    await see('status');
+    await page.getByRole('heading', { name: 'Running now' }).waitFor();
+    for (let i = 0; i < 50 && active !== null && asked.length === 0; i += 1) await page.waitForTimeout(100);
+    await page.waitForFunction(() => document.querySelector('[aria-busy="true"]') === null);
+    await page.waitForTimeout(200);
+    return { text: await page.evaluate(() => document.querySelector('#tab').innerText), asked: asked.length };
+  };
+  out.serves_uploaded = await overview(4);
+  out.runs_uploaded = await overview(4, 'job');
+  out.serves_built = await overview(3);
+  out.serves_interpreter = await overview(1);
+  out.nothing = await overview(null);
+  list = () => answer(503, { code: 'server.unavailable', message: 'The Hub is resting.' });
+  out.unread = await overview(4);
+  step('the Overview');
+  await context.close();
+  normalised(out);
+}
+
 run([], async (browser, out, step) => {
   if (input.part === 'names') await names(browser, out, step);
   else if (input.part === 'regions') await regions(browser, out, step);
@@ -891,6 +951,7 @@ run([], async (browser, out, step) => {
   else if (input.part === 'long') await long(browser, out, step);
   else if (input.part === 'deployment') await deployment(browser, out, step);
   else if (input.part === 'deployment ends') await deploymentEnds(browser, out, step);
+  else if (input.part === 'programs') await programs(browser, out, step);
   else if (input.part === 'title') await service_title(browser, out, step);
   else throw new Error('unknown part ' + input.part);
 });

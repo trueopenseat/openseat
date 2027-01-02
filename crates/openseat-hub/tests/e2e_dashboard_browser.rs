@@ -2960,6 +2960,73 @@ fn a_deployment_shows_its_migration_and_is_cancelled_while_the_hub_would() {
     complaints_are(&seen, vec![refused("503 (Service Unavailable)"); 2]);
 }
 
+/// RS7: a version whose program its publisher uploaded says so, beside the ones
+/// that run with an interpreter or that the Hub built.
+#[test]
+fn a_version_shows_an_uploaded_program() {
+    if skipped() {
+        return;
+    }
+    let seen = shell("programs");
+    let sha = format!("0123456789ab{}", "c".repeat(52));
+    let marked = "<b onclick=\"x\">bold</b>";
+    let rows = seen["rows"].as_array().unwrap();
+    for (row, short, whole) in [(0, "<b onclick=\"", marked), (1, "0123456789ab", &*sha)] {
+        let row = &rows[row];
+        assert_eq!(
+            row["seen"],
+            format!("Uploaded program {short}…"),
+            "{seen:#}"
+        );
+        assert_eq!(
+            row["read"],
+            format!("Uploaded program SHA-256 {whole}"),
+            "{seen:#}"
+        );
+        assert_eq!(
+            row["titles"],
+            json!([format!("SHA-256 {whole}")]),
+            "{seen:#}"
+        );
+    }
+    for (row, says) in [
+        (2, "Rust 1.97.0"),
+        (3, "Elixir 1.18.4, Erlang/OTP 27.3.4"),
+        (4, "3.13.1"),
+    ] {
+        assert_eq!(rows[row]["seen"], says, "{seen:#}");
+        assert_eq!(rows[row]["read"], says, "{seen:#}");
+        assert_eq!(rows[row]["titles"], json!([]), "{seen:#}");
+    }
+    for row in rows {
+        // The hash is text, and the marker offers no action.
+        assert_eq!(row["bold"], 0, "{seen:#}");
+        assert_eq!(row["controls"], 0, "{seen:#}");
+    }
+
+    const BUILT_ELSEWHERE: &str = "was uploaded. The Hub did not build it.";
+    const UNREAD: &str = "Where the program of this version came from could not be read.";
+    let text = |key: &str| seen[key]["text"].as_str().unwrap().to_owned();
+    assert!(
+        text("serves_uploaded").contains(&format!("The program that serves {BUILT_ELSEWHERE}")),
+        "{seen:#}"
+    );
+    assert!(
+        text("runs_uploaded").contains(&format!("The program that runs {BUILT_ELSEWHERE}")),
+        "{seen:#}"
+    );
+    for key in ["serves_built", "serves_interpreter", "nothing", "unread"] {
+        assert!(!text(key).contains("uploaded"), "{key}: {seen:#}");
+        assert_eq!(
+            text(key).contains(UNREAD),
+            key == "unread",
+            "{key}: {seen:#}"
+        );
+    }
+    assert_eq!(seen["nothing"]["asked"], 0, "{seen:#}");
+    complaints_are(&seen, vec![refused("503 (Service Unavailable)")]);
+}
+
 #[test]
 fn a_deployments_end_is_shown_once_and_nothing_writes_over_it() {
     if skipped() {

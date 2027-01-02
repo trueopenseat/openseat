@@ -108,6 +108,10 @@ Content:
     which the operator installs; they were confirmed with Quarto 1.11.9 and
     pandoc 3.9 only. `openseat-hub backup` does not include rendered outputs.
     Rendered files are served without byte ranges.
+*   `rust` and `script-rust`: built and run on a `systemd` or `process`
+    backend, and not yet on `podman` or `kubernetes`. A private Cargo registry
+    that needs a token works on `systemd` only. Uploaded programs are for Linux
+    with glibc, or static.
 *   `elixir`: built on a `systemd` or `process` backend only, and tested with
     Elixir 1.18, Erlang/OTP 27 and Phoenix 1.8 on x86_64. Packages that use
     `rustler_precompiled` do not build on a `systemd` backend, and packages of
@@ -116,7 +120,7 @@ Content:
     `systemd` backend an application cannot reach a database on the machine
     of the Hub. See [phoenix.md](./phoenix.md).
 *   The Hub uses the interpreters listed in `hub.toml`. It does not install
-    Python, R, Elixir or Erlang.
+    Python, R, Rust, Elixir or Erlang.
 
 Accounts and storage:
 

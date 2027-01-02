@@ -203,8 +203,13 @@ still shown and Clear still works, and nothing is sent.
 
 The versions the space keeps, newest first: number, whether it serves, when
 it was made, how (a request, a followed source, a rebuild), its source and
-its program: the interpreter's version, or what it was built with ("Rust 1.97.0", "Elixir 1.18.4, Erlang/OTP
-27.3.4", "An uploaded program"). A person with `space.deploy` has **Roll back** on each version that
+its program: the interpreter's version, or what it was built with ("Rust
+1.97.0", "Elixir 1.18.4, Erlang/OTP 27.3.4"). A program that its publisher
+uploaded is "Uploaded program" with the first 12 characters of its SHA-256; the
+whole value is shown when the pointer rests on it, and is what a screen reader
+reads. When such a version is the active one, the Overview says so too: "The
+program that serves was uploaded. The Hub did not build it." (for a job, "that
+runs"). It is said to whoever may list the versions. A person with `space.deploy` has **Roll back** on each version that
 does not serve and that this release can read. A rollback is a review of
 the first strength ([reviews.md](reviews.md)) unless it brings back a strong
 setting: the Hub's page says which version the space goes back to, what that

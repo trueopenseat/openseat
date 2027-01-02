@@ -48,7 +48,10 @@ fn axe_finds_nothing_on_any_screen_in_both_schemes_at_320_and_1280_pixels() {
         };
         use openseat_types::api::runs::RunState;
         use openseat_types::id::SpaceId;
-        use openseat_types::plan::{JobMark, JobPlan, PLAN_VERSION, RunPlan, VersionPlan, Workdir};
+        use openseat_types::plan::{
+            CheckedBinary, EnvironmentPlan, JobMark, JobPlan, PLAN_VERSION, RunPlan, VersionPlan,
+            Workdir,
+        };
         use openseat_types::settings::SpaceSettings;
         let owner = hub.app.store.user_by_name("alice").await.unwrap().unwrap();
         // An integration, so that the Integrations screen has a row to manage.
@@ -68,6 +71,27 @@ fn axe_finds_nothing_on_any_screen_in_both_schemes_at_320_and_1280_pixels() {
             .insert_version(&version(&bundle_of))
             .await
             .unwrap();
+        // And one that serves, whose program was uploaded: its marker in the
+        // table of versions, and the words on the Overview (RS7).
+        let mut uploaded = version(&bundle_of);
+        uploaded.interpreter_version = Some(String::new());
+        let VersionPlan::Service(plan) = &mut uploaded.plan else {
+            panic!("not the plan of a service");
+        };
+        plan.environment = EnvironmentPlan::PrebuiltBinary {
+            path: "dist/hello".to_owned(),
+            checked: Some(CheckedBinary {
+                sha256: "0123456789abcdef".repeat(4),
+                size: 6_501_171,
+                arch: "x86_64".to_owned(),
+                linking: "static".to_owned(),
+                glibc: None,
+            }),
+        };
+        hub.app.store.insert_version(&uploaded).await.unwrap();
+        let mut service = hub.app.store.space(id).await.unwrap().unwrap();
+        service.active_version_id = Some(uploaded.id);
+        hub.app.store.update_space(&service).await.unwrap();
         hub.app
             .store
             .lock_space(&deployment(&bundle_of, &owner))
