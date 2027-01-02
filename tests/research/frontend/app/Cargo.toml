@@ -1,0 +1,75 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# With no feature: the shell, the session, the transport and the router, and
+# no screen. What the projection calls `base` has `types` as well.
+#
+# The answers and the error codes of `openseat-types`.
+types = ["dep:openseat-types", "dep:uuid"]
+# The three ported screens: a list, a stream, a form.
+list = ["types"]
+sample-log = ["types"]
+sample-form = ["types"]
+# What a schedule's checks link: the five fields alone, the fields and a zone,
+# and the look-up of a zone alone.
+cron = ["types"]
+zone = ["types"]
+zone-only = ["dep:jiff"]
+# One address for each component of FE-13's list; each can be built alone.
+components = ["c-for", "c-show", "c-suspense", "c-error"]
+c-for = []
+c-show = []
+c-suspense = []
+c-error = []
+
+[dependencies]
+futures = { version = "0.3", default-features = false, features = ["std"] }
+jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"], optional = true }
+js-sys.workspace = true
+leptos = { version = "=0.8.23", default-features = false, features = ["csr"] }
+openseat-types = { path = "../../../../crates/openseat-types", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# T1 of FE-16, done here so that `crates/` does not change.
+uuid = { version = "1", features = ["js"], optional = true }
+wasm-bindgen.workspace = true
+wasm-bindgen-futures = "0.4"
+
+[dependencies.web-sys]
+workspace = true
+features = [
+    "AbortController",
+    "AbortSignal",
+    "Crypto",
+    "Document",
+    "Element",
+    "Event",
+    "Headers",
+    "History",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlMetaElement",
+    "Location",
+    "Performance",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "ReadableStreamReadResult",
+    "RequestCredentials",
+    "RequestInit",
+    "Response",
+    "Storage",
+    "SubtleCrypto",
+    "Url",
+    "Window",
+]
+
+[lints]
+workspace = true

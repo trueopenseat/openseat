@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<meta name="openseat-hub" content="{{hub_origin}}">
+<meta name="openseat-wasm" content="{{app.wasm}}">
+<title>OpenSeat dashboard</title>
+<script src="{{theme-init.js}}"></script>
+<link rel="stylesheet" href="{{tokens.css}}">
+<link rel="stylesheet" href="{{app.css}}">
+<script type="module" src="{{app.js}}"></script>
+</head>
+<body>
+<div class="app">
+<aside id="top" class="side"></aside>
+<main id="main">
+<div id="note" role="status"></div>
+<div id="alert" class="visually-hidden" role="alert" aria-atomic="false"></div>
+<div id="view">
+<p id="loading">Loading. The dashboard needs JavaScript and WebAssembly.</p>
+</div>
+</main>
+</div>
+</body>
+</html>

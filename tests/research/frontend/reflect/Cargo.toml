@@ -1,0 +1,21 @@
+[package]
+name = "reflect"
+description = "A page that tries to write markup through `Reflect`, to see which engine stops it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+js-sys.workspace = true
+wasm-bindgen.workspace = true
+
+[dependencies.web-sys]
+workspace = true
+features = ["Document", "Element", "Window"]
+
+[lints]
+workspace = true
