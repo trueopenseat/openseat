@@ -200,6 +200,71 @@ pub mod status {
     pub const VOLUME_NOTHING: i32 = 16;
     pub const VOLUME_ELSE: i32 = 32;
     pub const VOLUME_UNCONFIRMED: i32 = 48;
+
+    /// Whether some operation of the shim answers `status`. Any other is
+    /// not its answer: a signal ended it (128 and the signal: 137 for
+    /// `KILL`), or it broke down (101).
+    pub fn is_the_shims(status: i32) -> bool {
+        matches!(status, 0..=7 | 16..=63)
+    }
+}
+
+/// How a maintenance container ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Finished {
+    /// Podman's answer to `wait`.
+    pub status: Option<i32>,
+    /// For a status that is not the shim's ([`status::is_the_shims`]): what
+    /// the runtime said of the kernel and memory. It is only for what is
+    /// shown; nothing is decided by it.
+    pub memory: Option<Memory>,
+}
+
+impl Finished {
+    /// What the runtime said of memory, to end a sentence about a status
+    /// with: nothing for one of the shim's own.
+    pub(crate) fn said_of_memory(&self) -> String {
+        self.memory.map(|m| format!(": {m}")).unwrap_or_default()
+    }
+}
+
+/// What the runtime said, asked before the container was deleted, of a
+/// container that ended with a status not the shim's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Memory {
+    /// The kernel killed it for the memory limit (`State.OOMKilled`), of
+    /// this many bytes.
+    Killed(u64),
+    /// No such kill is recorded. Podman can miss one.
+    NotRecorded,
+    /// The runtime did not answer, or not about this.
+    Unknown,
+}
+
+impl fmt::Display for Memory {
+    /// What happened and what the operator can do.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Memory::Killed(limit) => write!(
+                f,
+                "the kernel killed it for memory: a maintenance container may use {} MiB, the \
+                 pages of files not yet written to the disk among them. Try again when the \
+                 host's disk is less busy; `journalctl -k` on the host has the kernel's report",
+                limit >> 20
+            ),
+            Memory::NotRecorded => write!(
+                f,
+                "the runtime did not record a kill for memory, so something else may have ended \
+                 it; `journalctl -k` on the host shows whether the kernel did. It may be tried \
+                 again"
+            ),
+            Memory::Unknown => write!(
+                f,
+                "the runtime could not say whether it was for memory; `journalctl -k` on the \
+                 host shows whether the kernel ended it. It may be tried again"
+            ),
+        }
+    }
 }
 
 /// What the comparison of a maintenance container needs of the runtime:
@@ -754,10 +819,12 @@ pub enum MaintError {
         message: String,
     },
     /// The shim ended with a status the operation does not accept.
+    /// `memory`: see [`Finished::memory`].
     Failed {
         op: &'static str,
         tree: PathBuf,
         status: i32,
+        memory: Option<Memory>,
     },
     /// The Hub's side of a crossing failed (the operation directory or
     /// its archive).
@@ -783,6 +850,16 @@ pub enum MaintError {
 }
 
 impl MaintError {
+    /// [`MaintError::Failed`] for `op` on `tree`, which ended so.
+    pub(crate) fn failed(op: &'static str, tree: PathBuf, ended: Finished) -> MaintError {
+        MaintError::Failed {
+            op,
+            tree,
+            status: ended.status.unwrap_or(-1),
+            memory: ended.memory,
+        }
+    }
+
     /// Whether the same operation may succeed when tried again later,
     /// without anything changed by the caller: [`MaintError::Busy`].
     pub fn is_busy(&self) -> bool {
@@ -818,27 +895,38 @@ impl fmt::Display for MaintError {
                 "the maintenance container `{name}` may be left: {message}; it is removed by \
                  the housekeeping or at the Hub's next start"
             ),
-            MaintError::Failed { op, tree, status } => write!(
-                f,
-                "`shim maint {op}` on {} ended with status {status} ({})",
-                tree.display(),
-                match status {
-                    1 => "refused or failed",
-                    2 => "not understood, or the tree could not be opened",
-                    6 if *op == "pack" || *op == "measure" => {
-                        "reading the tree or writing the archive failed, not for the tree's \
+            MaintError::Failed {
+                op,
+                tree,
+                status,
+                memory,
+            } => {
+                write!(
+                    f,
+                    "`shim maint {op}` on {} ended with status {status} ({})",
+                    tree.display(),
+                    match status {
+                        1 => "refused or failed",
+                        2 => "not understood, or the tree could not be opened",
+                        6 if *op == "pack" || *op == "measure" => {
+                            "reading the tree or writing the archive failed, not for the tree's \
                          content; it may be tried again"
-                    }
-                    6 if *op == "unpack" => {
-                        "writing the tree or syncing it failed, not for the archive's content; \
+                        }
+                        6 if *op == "unpack" => {
+                            "writing the tree or syncing it failed, not for the archive's content; \
                          it may be tried again"
+                        }
+                        7 if *op == "pack" || *op == "measure" || *op == "unpack" => {
+                            "the disk or a quota was full"
+                        }
+                        _ => "not the shim's own status",
                     }
-                    7 if *op == "pack" || *op == "measure" || *op == "unpack" => {
-                        "the disk or a quota was full"
-                    }
-                    _ => "not the shim's own status",
+                )?;
+                match memory {
+                    Some(memory) => write!(f, ": {memory}"),
+                    None => Ok(()),
                 }
-            ),
+            }
             MaintError::Transfer(e) => write!(f, "{e}"),
             MaintError::NotOwned { tree, uid } => write!(
                 f,
@@ -1294,8 +1382,9 @@ impl Maint {
     /// long after `limit` (A1 of the review of 4.3-M). The container is compared with its plan before it starts
     /// (C120(1)) and deleted however it ends; what cannot be deleted is
     /// [`MaintError::LeftOver`] and counted. Returns how it ended: the
-    /// exit status from Podman's `wait`, and nothing else (the shim's
-    /// `maint` mode writes no record; see the module). The status is not
+    /// exit status from Podman's `wait` (the shim's `maint` mode writes no
+    /// record; see the module), and for a status that is not the shim's what
+    /// the runtime says of a kill for memory ([`Finished::memory`]). The status is not
     /// judged here: [`status`] holds the answers of the checks, and 1 is an
     /// answer for [`MaintOp::IsEmpty`]. [`MaintError::Busy`] creates nothing.
     ///
@@ -1311,7 +1400,7 @@ impl Maint {
         tree: &Tree,
         op_dir: Option<&OpDir>,
         limit: Duration,
-    ) -> Result<ExitRecord, MaintError> {
+    ) -> Result<Finished, MaintError> {
         let plan = self.plan(op, tree, op_dir)?;
         let targets = op.targets(tree);
         let mut busy = targets.clone();
@@ -1351,7 +1440,7 @@ impl Maint {
         tree: &[PathBuf],
         limit: Duration,
         end: Option<tokio::time::Instant>,
-    ) -> Result<ExitRecord, MaintError> {
+    ) -> Result<Finished, MaintError> {
         let name = plan.name.clone();
         let id = id.to_owned();
         let within = || Self::within(&self.client, end);
@@ -1412,10 +1501,15 @@ impl Maint {
                     .await);
             }
         };
+        let memory = if status::is_the_shims(status) {
+            None
+        } else {
+            Some(self.ask_memory(&id, plan, status, end).await)
+        };
         match self.client.delete(&id).await {
-            Ok(()) | Err(ApiError::Status { code: 404, .. }) => Ok(ExitRecord {
+            Ok(()) | Err(ApiError::Status { code: 404, .. }) => Ok(Finished {
                 status: Some(status),
-                ..ExitRecord::default()
+                memory,
             }),
             Err(e) => Err(self.left(
                 &name,
@@ -1425,9 +1519,44 @@ impl Maint {
                 // stopping nothing.
                 false,
                 tree,
-                format!("it ended with status {status}, but deleting it failed: {e}"),
+                format!(
+                    "it ended with status {status}{}, but deleting it failed: {e}",
+                    memory.map(|m| format!(" ({m})")).unwrap_or_default()
+                ),
             )),
         }
+    }
+
+    /// Asks the runtime, while the container `id` is still there, whether
+    /// the kernel killed it for memory, and says the answer in the log. An
+    /// inspect that fails is [`Memory::Unknown`], never an error: how the
+    /// operation ended is known without it. Within what is left until
+    /// `end`, like every call before the delete.
+    async fn ask_memory(
+        &self,
+        id: &str,
+        plan: &ContainerPlan,
+        status: i32,
+        end: Option<tokio::time::Instant>,
+    ) -> Memory {
+        let asked = Self::within(&self.client, end).inspect(id).await;
+        let memory = match &asked {
+            Ok(found) => match found.state.oom_killed {
+                Some(true) => Memory::Killed(plan.limits.memory_bytes),
+                Some(false) => Memory::NotRecorded,
+                None => Memory::Unknown,
+            },
+            Err(_) => Memory::Unknown,
+        };
+        let no_answer = asked.err().map(|e| format!(" ({e})")).unwrap_or_default();
+        tracing::warn!(
+            container = %plan.name,
+            status,
+            "the maintenance container of `shim {}` ended with a status that is not the shim's \
+             own: {memory}{no_answer}",
+            plan.shim_args.join(" ")
+        );
+        memory
     }
 
     /// The client with each call bounded by what is left until `end`
@@ -1507,11 +1636,7 @@ impl Maint {
         let ended = self.run(op, tree, op_dir, limit).await?;
         match ended.status {
             Some(0) => Ok(()),
-            status => Err(MaintError::Failed {
-                op: op.word(),
-                tree: tree.path(),
-                status: status.unwrap_or(-1),
-            }),
+            _ => Err(MaintError::failed(op.word(), tree.path(), ended)),
         }
     }
 
@@ -2003,12 +2128,14 @@ fn typed(op_dir: &OpDir, e: MaintError) -> MaintError {
             op,
             tree,
             status: 1,
+            memory,
         } => match op_dir.read_refusal() {
             Some(refusal) => MaintError::Transfer(TransferError::Refused(refusal)),
             None => MaintError::Failed {
                 op,
                 tree,
                 status: 1,
+                memory,
             },
         },
         MaintError::Failed { status, .. }

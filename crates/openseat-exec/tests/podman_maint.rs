@@ -81,6 +81,9 @@ struct Script {
     init_refused: Option<u16>,
     /// A status `start` answers with instead of starting.
     start_refused: Option<u16>,
+    /// What `inspect` says once `wait` answered (`State.OOMKilled`); `None`:
+    /// it answers 500 then.
+    oom_killed: Option<bool>,
     /// `wait` never answers in time.
     wait_hangs: bool,
     /// `wait` answers only after this long.
@@ -121,6 +124,7 @@ impl Default for Script {
             create_lost_unmade: false,
             init_refused: None,
             start_refused: None,
+            oom_killed: Some(false),
             wait_hangs: false,
             wait_delay: None,
             listed: Vec::new(),
@@ -141,6 +145,8 @@ struct World {
     made: usize,
     /// Create bodies by id.
     bodies: BTreeMap<String, Value>,
+    /// The containers whose `wait` answered.
+    ended: std::collections::BTreeSet<String>,
     /// The containers not deleted, as `list` gives them, by id.
     alive: BTreeMap<String, Value>,
     /// The operation directories a `maint clear` emptied, each with its
@@ -568,11 +574,22 @@ impl Fake {
                         (200, serde_json::to_vec(&listed).unwrap())
                     } else if path.ends_with("/json") && request.method == "GET" {
                         let id = id_of(&path);
-                        let body = world.lock().unwrap().bodies.get(&id).cloned();
+                        let (body, ended) = {
+                            let world = world.lock().unwrap();
+                            // Deleted: Podman knows it no more.
+                            let body = world.alive.get(&id).and(world.bodies.get(&id)).cloned();
+                            (body, world.ended.contains(&id))
+                        };
                         match body {
+                            Some(_) if ended && script.oom_killed.is_none() => {
+                                (500, br#"{"message":"no state from the fake"}"#.to_vec())
+                            }
                             Some(body) => {
                                 let mut answer =
                                     assumed_inspect::assumed_inspect(&inspected, &body, &id);
+                                if ended {
+                                    answer["State"]["OOMKilled"] = json!(script.oom_killed);
+                                }
                                 if let Some(change) = script.inspect_change {
                                     change(&mut answer);
                                 }
@@ -602,7 +619,11 @@ impl Fake {
                         if let Some(delay) = script.wait_delay {
                             tokio::time::sleep(delay).await;
                         }
-                        let n = world.lock().unwrap().made;
+                        let n = {
+                            let mut world = world.lock().unwrap();
+                            world.ended.insert(id_of(&path));
+                            world.made
+                        };
                         let code = script
                             .codes
                             .get(n.saturating_sub(1))
@@ -1227,7 +1248,7 @@ async fn remove_space_removes_its_runs_and_a_left_run_keeps_the_id() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, MaintError::Failed { op: "remove", status: 1, tree } if tree == Path::new(&data("runs"))),
+        matches!(&err, MaintError::Failed { op: "remove", status: 1, tree, .. } if tree == Path::new(&data("runs"))),
         "{err}"
     );
     assert_eq!(fake.creates().len(), 8, "every other tree was still tried");
@@ -1254,7 +1275,7 @@ async fn remove_space_fails_while_a_tree_is_left() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, MaintError::Failed { op: "remove", status: 1, tree } if tree == Path::new(&data("bundles"))),
+        matches!(&err, MaintError::Failed { op: "remove", status: 1, tree, .. } if tree == Path::new(&data("bundles"))),
         "{err}"
     );
 }
@@ -3437,6 +3458,84 @@ async fn each_operation_on_volumes_mounts_their_directory_alone() {
     );
     assert_eq!(bodies.len(), 6);
     assert!(op_dirs(&layout.trees).is_empty(), "removed after");
+}
+
+/// A status the shim never gives is explained by the runtime, asked before
+/// the container is deleted: whether the kernel killed it for memory. The
+/// answer changes only what is said: the failure, its status and what is
+/// deleted stay the same. A status of the shim's own asks nothing more.
+#[tokio::test]
+async fn a_status_not_the_shims_own_says_whether_memory_ended_it() {
+    let _limit = hard_limit();
+    let hub = tempfile::tempdir().unwrap();
+    let from = hub.path().join("bundle");
+    std::fs::create_dir(&from).unwrap();
+    std::fs::write(from.join("f"), b"x").unwrap();
+    let bundle = Tree::Bundle(space(), "b1".into());
+    let inspect = "GET /containers/{id}/json";
+    for (code, oom_killed, said, not_said) in [
+        (
+            137,
+            Some(true),
+            "the kernel killed it for memory",
+            "did not",
+        ),
+        (137, Some(true), "journalctl -k", "did not"),
+        (137, Some(true), "256 MiB", "did not"),
+        (
+            137,
+            Some(false),
+            "did not record a kill for memory",
+            "the kernel killed",
+        ),
+        (137, Some(false), "journalctl -k", "the kernel killed"),
+        (137, None, "could not say", "the kernel killed"),
+        (
+            101,
+            Some(false),
+            "did not record a kill for memory",
+            "the kernel killed",
+        ),
+    ] {
+        let layout = layout();
+        let fake = Fake::start(Script {
+            codes: vec![code],
+            oom_killed,
+            ..Script::default()
+        });
+        let m = maint(&fake, &layout);
+        let err = m
+            .cross_in(&from, &bundle, (0, 0), LIMITS, LIMIT)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, MaintError::Failed { op: "unpack", status, .. } if *status == i32::from(code)),
+            "{err}"
+        );
+        let text = err.to_string();
+        assert!(text.contains("not the shim's own status"), "{text}");
+        assert!(text.contains(said) && !text.contains(not_said), "{text}");
+        let calls = fake.calls();
+        let after = calls.iter().position(|c| c.ends_with("/wait")).unwrap() + 1;
+        assert_eq!(calls[after..], [inspect, "DELETE /containers/{id}"]);
+        assert_eq!((fake.alive(), m.left_over()), (0, 0));
+        assert!(op_dirs(&layout.trees).is_empty());
+    }
+    for code in [0, 1, 2, 6, 7] {
+        let layout = layout();
+        let fake = Fake::start(Script {
+            codes: vec![code],
+            oom_killed: Some(true),
+            ..Script::default()
+        });
+        let done = maint(&fake, &layout)
+            .cross_in(&from, &bundle, (0, 0), LIMITS, LIMIT)
+            .await;
+        let text = done.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(!text.contains("memory"), "{code}: {text}");
+        let calls = fake.calls();
+        assert_eq!(calls.iter().filter(|c| *c == inspect).count(), 1, "{code}");
+    }
 }
 
 /// What maintenance answers by its status, and a status it never gives.
