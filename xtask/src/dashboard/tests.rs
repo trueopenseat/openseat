@@ -259,6 +259,7 @@ fn the_childs_environment_has_only_the_names_listed() {
         "SOURCE_DATE_EPOCH",
         "TZ",
     ];
+    assert!(!NETWORK_NAMES.iter().any(|name| bad.contains(name)));
     let status = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "--quiet"])
         .arg("dashboard::tests::the_childs_environment_has_only_the_names_listed")
