@@ -663,7 +663,7 @@ fn former(
     raised: i64,
     now: Millis,
     why: MountEnd,
-) -> sqlx::query::Query<'static, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'static>> {
+) -> sqlx::query::Query<'static, sqlx::Sqlite, sqlx::sqlite::SqliteArguments> {
     sqlx::query(REMEMBER_FORMER_USER)
         .bind(space.to_owned())
         .bind(volume.map(|id| id.to_string()))

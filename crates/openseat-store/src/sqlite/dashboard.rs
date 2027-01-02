@@ -1,6 +1,6 @@
 //! `dashboard_codes` and `dashboard_tokens`: the dashboard's token.
 
-use super::{SqliteStore, execute, fetch_opt, get, map_error, parsed};
+use super::{SqliteStore, built, execute, fetch_opt, get, map_error, parsed};
 use crate::model::{DashboardBinding, DashboardCode, DashboardIssue, Millis, Token};
 use crate::repo::{DashboardRepo, MAX_UNUSED_DASHBOARD_CODES, StoreResult};
 use openseat_types::id::{SessionId, TokenId};
@@ -189,15 +189,20 @@ impl DashboardRepo for SqliteStore {
 /// how many tokens.
 pub(super) async fn end_in(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    condition: &str,
+    condition: &'static str,
     session: SessionId,
 ) -> StoreResult<u64> {
-    let sql = format!(
+    let condition = [("{condition}", condition)];
+    let sql = built(
         "DELETE FROM tokens WHERE id IN
-            (SELECT token_id FROM dashboard_tokens WHERE session_id {condition})"
+            (SELECT token_id FROM dashboard_tokens WHERE session_id {condition})",
+        &condition,
     );
-    let ended = execute(sqlx::query(&sql).bind(session.to_string()), &mut **tx).await?;
-    let sql = format!("DELETE FROM dashboard_tokens WHERE session_id {condition}");
-    execute(sqlx::query(&sql).bind(session.to_string()), &mut **tx).await?;
+    let ended = execute(sqlx::query(sql).bind(session.to_string()), &mut **tx).await?;
+    let sql = built(
+        "DELETE FROM dashboard_tokens WHERE session_id {condition}",
+        &condition,
+    );
+    execute(sqlx::query(sql).bind(session.to_string()), &mut **tx).await?;
     Ok(ended)
 }

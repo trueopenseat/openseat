@@ -732,10 +732,16 @@ fn sql(dir: &Path, statements: &str, select: Option<&str>) -> Vec<i64> {
             .await
             .unwrap();
         if !statements.is_empty() {
-            sqlx::raw_sql(statements).execute(&pool).await.unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(statements))
+                .execute(&pool)
+                .await
+                .unwrap();
         }
         let found = match select {
-            Some(select) => sqlx::query_scalar(select).fetch_all(&pool).await.unwrap(),
+            Some(select) => sqlx::query_scalar(sqlx::AssertSqlSafe(select))
+                .fetch_all(&pool)
+                .await
+                .unwrap(),
             None => Vec::new(),
         };
         openseat_store::sqlite::close_test_pool(&pool).await;
@@ -1004,7 +1010,10 @@ fn sql_text(dir: &Path, select: &str) -> Vec<String> {
             .connect_with(options)
             .await
             .unwrap();
-        let rows: Vec<String> = sqlx::query_scalar(select).fetch_all(&pool).await.unwrap();
+        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(select))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
         openseat_store::sqlite::close_test_pool(&pool).await;
         rows
     })

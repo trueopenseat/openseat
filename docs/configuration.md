@@ -607,7 +607,7 @@ openseat-hub detect-interpreters
 ## `[[interpreters.rust]]`
 
 One entry for each installed Rust toolchain. Entries are optional: a Hub
-without them builds no Rust.
+without them builds no Rust. Only a `systemd` or `process` backend builds it.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -620,8 +620,23 @@ version = "1.97.0"
 path = "/opt/rust/1.97.0/bin/cargo"
 ```
 
+The operator installs the toolchains, and the C compiler a Rust build links
+with. A build sees `/usr` and the toolchain's own directory, so a crate that
+binds a C library needs that library's development package. On Ubuntu, as root,
+with [rustup](https://rustup.rs):
+
+```bash
+apt-get install -y gcc libc6-dev
+export RUSTUP_HOME=/opt/rust
+rustup toolchain install 1.97.0 --profile minimal --no-self-update
+openseat-hub detect-interpreters
+```
+
+The last command prints the entry. Install a toolchain where every user can read
+it, and not below `/home` or `/root`.
+
 `openseat-hub check` runs each toolchain, compares the release it reports,
-and looks for the C linker (`cc`) that a Rust build links with.
+looks for the C linker (`cc`), and names the version of the C library.
 
 ## `[[interpreters.elixir]]`
 

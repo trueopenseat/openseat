@@ -1,8 +1,8 @@
 //! `bundles`, `deployments`, `changes` and `versions`.
 
 use super::{
-    SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, map_error, parsed, parsed_opt,
-    repeated_insert, unmatched, word,
+    SqliteStore, built, corrupt, execute, fetch_list, fetch_opt, get, map_error, parsed,
+    parsed_opt, repeated_insert, unmatched, word,
 };
 use crate::model::{
     Bundle, Change, ChangeKind, ChangeState, Deployment, DeploymentEnd, DeploymentState, Millis,
@@ -375,14 +375,15 @@ async fn prove_in(
                 // raised, its candidate was numbered with the old minimum
                 // (C150(5)).
                 execute(
-                    sqlx::query(&format!(
+                    sqlx::query(built(
                         "UPDATE space_placement SET wanted = wanted + 1, revision = revision + 1
                          WHERE space_id <> ?
                            AND space_id IN (SELECT space_id FROM versions
                                             WHERE environment_id = ?)
                            AND NOT EXISTS (SELECT 1 FROM deployments d
                                            WHERE d.space_id = space_placement.space_id
-                                             AND NOT d.{DEPLOYMENT_OVER})"
+                                             AND NOT d.{DEPLOYMENT_OVER})",
+                        &[("{DEPLOYMENT_OVER}", DEPLOYMENT_OVER)],
                     ))
                     .bind(deployment.space_id.to_string())
                     .bind(&environment),
@@ -522,7 +523,7 @@ impl DeploymentRepo for SqliteStore {
         // while the space still follows its source with the deployment's
         // user and has this commit as the one tried and not given up.
         self.refuse_elsewhere(deployment.space_id).await?;
-        let sql = format!(
+        let sql = built(
             "INSERT INTO deployments (id, created_at, updated_at, revision, space_id, bundle_id,
                 user_id, state, error_code, fault, version_id, finished_at, node_id,
                 source_repository, source_ref, source_commit, trigger, foreign_bundle_id,
@@ -535,10 +536,11 @@ impl DeploymentRepo for SqliteStore {
                 (SELECT 1 FROM sources WHERE space_id = ?5 AND follow = 1 AND set_by = ?7
                     AND tried_commit = ?16 AND tried_given_up = 0
                     AND repository = ?14 AND ref = ?15))
-             ON CONFLICT (id) DO NOTHING"
+             ON CONFLICT (id) DO NOTHING",
+            &[("{DEPLOYMENT_OVER}", DEPLOYMENT_OVER)],
         );
         let changed = execute(
-            sqlx::query(&sql)
+            sqlx::query(sql)
                 .bind(deployment.id.to_string())
                 .bind(deployment.created_at)
                 .bind(deployment.updated_at)
@@ -567,8 +569,9 @@ impl DeploymentRepo for SqliteStore {
             return match self.deployment_on(&self.writer, deployment.id).await? {
                 None if deployment.trigger == DeploymentTrigger::Follow => {
                     let busy = fetch_opt(
-                        sqlx::query(&format!(
-                            "SELECT 1 FROM deployments WHERE space_id = ? AND NOT {DEPLOYMENT_OVER}"
+                        sqlx::query(built(
+                            "SELECT 1 FROM deployments WHERE space_id = ? AND NOT {DEPLOYMENT_OVER}",
+                            &[("{DEPLOYMENT_OVER}", DEPLOYMENT_OVER)],
                         ))
                         .bind(deployment.space_id.to_string()),
                         &self.writer,
@@ -616,8 +619,11 @@ impl DeploymentRepo for SqliteStore {
     }
 
     async fn list_unfinished_deployments(&self) -> StoreResult<Vec<Deployment>> {
-        let sql = format!("SELECT * FROM deployments WHERE NOT {DEPLOYMENT_OVER} ORDER BY id");
-        fetch_list(sqlx::query(&sql), &self.readers, deployment_from).await
+        let sql = built(
+            "SELECT * FROM deployments WHERE NOT {DEPLOYMENT_OVER} ORDER BY id",
+            &[("{DEPLOYMENT_OVER}", DEPLOYMENT_OVER)],
+        );
+        fetch_list(sqlx::query(sql), &self.readers, deployment_from).await
     }
 
     async fn interrupted_deployments_of(
@@ -790,8 +796,11 @@ impl DeploymentRepo for SqliteStore {
     }
 
     async fn list_unfinished_changes(&self) -> StoreResult<Vec<Change>> {
-        let sql = format!("SELECT * FROM changes WHERE NOT {CHANGE_OVER} ORDER BY id");
-        fetch_list(sqlx::query(&sql), &self.readers, change_from).await
+        let sql = built(
+            "SELECT * FROM changes WHERE NOT {CHANGE_OVER} ORDER BY id",
+            &[("{CHANGE_OVER}", CHANGE_OVER)],
+        );
+        fetch_list(sqlx::query(sql), &self.readers, change_from).await
     }
 
     async fn update_change(&self, change: &Change, expected: ChangeState) -> StoreResult<Change> {

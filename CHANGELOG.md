@@ -9,6 +9,23 @@ evaluation and development on a machine where every publisher is trusted.
 See the status in [docs/status.md](./docs/status.md) and the known
 limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
+### Rust in the dashboard and the documents
+
+- The dashboard shows an uploaded program in the list of versions with the
+  beginning of its SHA-256, and says on the Overview of a space when the program
+  that serves, or runs, was uploaded. See
+  [docs/dashboard.md](./docs/dashboard.md#versions-and-rolling-back).
+- The documents have a first example for `rust` and for `script-rust`, how to
+  install a toolchain, what a build may reach, and which C library an uploaded
+  program needs on which server.
+
+- The Overview of a space counts only the instances that run. It names the
+  others by their state, for example "1 running, 1 exited".
+- In a low window the dashboard's sidebar scrolls. Its name no longer lies over
+  the first link.
+- The log of a deployment names the uploaded program of an environment, and the
+  version of Erlang/OTP beside that of Elixir.
+
 ### Groundwork for a cache of Rust builds
 
 - The configuration has the optional table `[cache]` with `strategy` and
@@ -34,6 +51,23 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 - Migration 43 adds the table `cargo_cache_generations`, which stays empty for
   now. See
   [docs/upgrade.md](./docs/upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-52e2).
+
+### The database library is a newer one
+
+- sqlx 0.9.1 takes the place of 0.8.6, and with it the SQLite that is
+  built in is 3.54.1, which has the fix of RUSTSEC-2026-0459. No security
+  advisory is accepted in `deny.toml` any more.
+- Nothing stored changes, and there is no migration: a database that one
+  build wrote opens with the other.
+- Kept as it was, where the new library does otherwise: `verify-ca` still
+  refuses a certificate for another name, and every new connection to
+  PostgreSQL reads the CA file and the client's certificate and key again,
+  so a renewed certificate needs no restart.
+- Changed: a password of the PostgreSQL role is prepared as SCRAM's rules
+  (SASLprep) say. One with a character they refuse, such as a control
+  character or an emoji, could be used before and refuses the start now;
+  the message does not name the character. Give the role another password
+  before the upgrade.
 
 ### Galaxies can be turned off
 

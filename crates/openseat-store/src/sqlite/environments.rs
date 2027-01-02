@@ -1,7 +1,7 @@
 //! `environments`.
 
 use super::{
-    SqliteStore, execute, fetch_list, fetch_opt, get, map_error, parsed, parsed_opt,
+    SqliteStore, built, execute, fetch_list, fetch_opt, get, map_error, parsed, parsed_opt,
     repeated_insert, unmatched, word,
 };
 use crate::model::{
@@ -226,8 +226,11 @@ impl EnvironmentRepo for SqliteStore {
         if changed > 0 {
             for table in ["environment_claims", "environment_builds"] {
                 execute(
-                    sqlx::query(&format!("DELETE FROM {table} WHERE environment_id = ?"))
-                        .bind(id.to_string()),
+                    sqlx::query(built(
+                        "DELETE FROM {table} WHERE environment_id = ?",
+                        &[("{table}", table)],
+                    ))
+                    .bind(id.to_string()),
                     &self.writer,
                 )
                 .await?;

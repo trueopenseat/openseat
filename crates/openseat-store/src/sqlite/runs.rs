@@ -1,8 +1,8 @@
 //! `runs` and `outputs`, and the two columns that point at them.
 
 use super::{
-    SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, map_error, parsed, parsed_opt,
-    repeated_insert, unmatched, word,
+    SqliteStore, built, corrupt, execute, fetch_list, fetch_opt, get, map_error, parsed,
+    parsed_opt, repeated_insert, unmatched, word,
 };
 use crate::model::{
     Activated, Admitted, Millis, NodeId, Output, Run, RunGate, Space, StrayUnit, TakeGate, Taken,
@@ -409,15 +409,20 @@ impl RunRepo for SqliteStore {
     }
 
     async fn list_unfinished_runs(&self) -> StoreResult<Vec<Run>> {
-        let sql = format!("SELECT * FROM runs WHERE NOT ({RUN_OVER}) ORDER BY id");
-        fetch_list(sqlx::query(&sql), &self.readers, run_from).await
+        let sql = built(
+            "SELECT * FROM runs WHERE NOT ({RUN_OVER}) ORDER BY id",
+            &[("{RUN_OVER}", RUN_OVER)],
+        );
+        fetch_list(sqlx::query(sql), &self.readers, run_from).await
     }
 
     async fn list_unfinished_runs_of(&self, space: SpaceId) -> StoreResult<Vec<Run>> {
-        let sql =
-            format!("SELECT * FROM runs WHERE space_id = ?1 AND NOT ({RUN_OVER}) ORDER BY id");
+        let sql = built(
+            "SELECT * FROM runs WHERE space_id = ?1 AND NOT ({RUN_OVER}) ORDER BY id",
+            &[("{RUN_OVER}", RUN_OVER)],
+        );
         fetch_list(
-            sqlx::query(&sql).bind(space.to_string()),
+            sqlx::query(sql).bind(space.to_string()),
             &self.readers,
             run_from,
         )
@@ -440,16 +445,17 @@ impl RunRepo for SqliteStore {
         if super::spaces::owned_elsewhere(&mut tx, &space).await? {
             return Ok(Vec::new());
         }
-        let sql = format!(
+        let sql = built(
             "SELECT id FROM runs
              WHERE space_id = ?1 AND {RUN_OVER}
                 AND id NOT IN (SELECT id FROM runs WHERE space_id = ?1 ORDER BY id DESC LIMIT ?2)
                 AND id NOT IN (SELECT run_id FROM outputs WHERE space_id = ?1)
                 AND NOT (trigger = 'migrate' AND state = 'succeeded' AND version_id IN
                     (SELECT id FROM versions WHERE space_id = ?1 AND definition_version = ''))
-             ORDER BY id"
+             ORDER BY id",
+            &[("{RUN_OVER}", RUN_OVER)],
         );
-        let ids: Vec<String> = sqlx::query_scalar(&sql)
+        let ids: Vec<String> = sqlx::query_scalar(sql)
             .bind(&space)
             .bind(keep)
             .fetch_all(&mut *tx)

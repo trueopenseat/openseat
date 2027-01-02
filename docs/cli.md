@@ -125,6 +125,11 @@ If the directory has a `requirements.txt` and no `uv.lock` or `pylock.toml`,
 `init` offers to run uv to write `pylock.toml`. Without uv on the machine it
 prints the command to run.
 
+A Rust project is recognised by its `Cargo.toml` and those of the members of
+its workspace: `rust` is offered where one names a web framework, else
+`script-rust`. `init` says which toolchain `rust-toolchain.toml` names, and
+warns when there is no `Cargo.lock` or an ignore rule leaves it out.
+
 For the type `elixir` it also prints the lines that let the application listen
 on the socket the Hub names, with the names of the project's application and
 endpoint if `config/config.exs` shows them. It prints nothing when
@@ -198,9 +203,18 @@ The bundle holds the files of the directory, except:
 *   the directories `.git`, `.venv`, `__pycache__` and `.Rproj.user`, and
     any Python virtual environment;
 *   `renv/library` and `renv/staging`;
+*   for the types `rust` and `script-rust`, `target/` at the top beside a
+    `Cargo.toml`, whatever `.openseatignore` says;
 *   for the type `elixir`, `deps/`, `_build/` and `.elixir_ls/` at the top and
     `erl_crash.dump` in any directory, whatever `.openseatignore` says;
-*   files larger than 100 MiB.
+*   files larger than 100 MiB;
+*   files whose names say that they hold secrets, such as `.env`, `.netrc` and
+    `id_ed25519`.
+
+The program that `[runtime] binary` of a Rust project names is sent even if it
+is in `target/`, named by an ignore file or larger than 100 MiB; the server
+judges its size. A project that is to be built and has no `Cargo.lock` in its
+bundle gets a warning before the upload.
 
 ### `openseat run`
 

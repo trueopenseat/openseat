@@ -1606,7 +1606,10 @@ async fn on_the_database(dir: &Path, statement: &str) {
         ))
         .await
         .unwrap();
-    sqlx::query(statement).execute(&pool).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(statement))
+        .execute(&pool)
+        .await
+        .unwrap();
     openseat_store::sqlite::close_test_pool(&pool).await;
 }
 

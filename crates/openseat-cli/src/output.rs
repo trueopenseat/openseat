@@ -160,7 +160,7 @@ pub fn suggestion(code: ErrorCode) -> Option<&'static str> {
             "The content type's definition is at fault, not your project: give this message to the server's operator."
         }
         ErrorCode::PlanLockfileMissing => {
-            "Add a lockfile: `uv lock` for Python, `renv::snapshot()` for R."
+            "Add a lockfile: `uv lock` for Python, `renv::snapshot()` for R, `cargo generate-lockfile` for Rust, `mix deps.get` for Elixir."
         }
         ErrorCode::PlanMissingPackage => "Add the package to the project and lock again.",
         ErrorCode::RestorePackageBuildFailed => {
