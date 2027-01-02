@@ -864,7 +864,10 @@ fn a_hub_on_sqlite_left_alone_for_a_minute_writes_nothing_for_its_membership() {
                     let mut conn = sqlx::SqliteConnection::connect_with(&options)
                         .await
                         .unwrap();
-                    let n: i64 = sqlx::query_scalar(&sql).fetch_one(&mut conn).await.unwrap();
+                    let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                        .fetch_one(&mut conn)
+                        .await
+                        .unwrap();
                     let _ = conn.close().await;
                     n
                 })

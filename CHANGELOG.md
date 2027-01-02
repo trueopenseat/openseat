@@ -40,6 +40,23 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   now. See
   [docs/upgrade.md](./docs/upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-52e2).
 
+### The database library is a newer one
+
+- sqlx 0.9.1 takes the place of 0.8.6, and with it the SQLite that is
+  built in is 3.54.1, which has the fix of RUSTSEC-2026-0459. No security
+  advisory is accepted in `deny.toml` any more.
+- Nothing stored changes, and there is no migration: a database that one
+  build wrote opens with the other.
+- Kept as it was, where the new library does otherwise: `verify-ca` still
+  refuses a certificate for another name, and every new connection to
+  PostgreSQL reads the CA file and the client's certificate and key again,
+  so a renewed certificate needs no restart.
+- Changed: a password of the PostgreSQL role is prepared as SCRAM's rules
+  (SASLprep) say. One with a character they refuse, such as a control
+  character or an emoji, could be used before and refuses the start now;
+  the message does not name the character. Give the role another password
+  before the upgrade.
+
 ### Galaxies can be turned off
 
 - `galaxies.enabled = false` in the Hub's configuration turns galaxies off. The

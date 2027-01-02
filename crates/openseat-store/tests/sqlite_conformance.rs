@@ -3392,7 +3392,10 @@ async fn the_fortieth_migration_undone_gives_the_schema_of_39_back() {
     assert_eq!(files.len(), 20);
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
-        sqlx::raw_sql(&text).execute(&at_39).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(text))
+            .execute(&at_39)
+            .await
+            .unwrap();
     }
     let want = schema(&at_39).await;
     at_39.close().await;

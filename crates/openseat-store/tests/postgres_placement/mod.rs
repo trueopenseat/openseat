@@ -1069,7 +1069,9 @@ async fn two_processes_inserting_at_once_never_pass_the_backends_limits() {
             2,
         ),
     ] {
-        let backend = format!("k{}", &random_hex()[..10]);
+        // The whole id: its first digits are the time, the same for both limits
+        // when the first is done quickly.
+        let backend = format!("k{}", random_hex());
         let mut tasks = Vec::new();
         for i in 0..12 {
             let store = if i % 2 == 0 { one.clone() } else { two.clone() };

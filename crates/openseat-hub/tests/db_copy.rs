@@ -188,7 +188,10 @@ fn sqlite_counts(hub: &Hub) -> Vec<(&'static str, i64)> {
         let mut counts = Vec::new();
         for table in TABLES {
             let count = format!("SELECT count(*) FROM \"{}\"", table.name);
-            let n: i64 = sqlx::query_scalar(&count).fetch_one(&pool).await.unwrap();
+            let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
             counts.push((table.name, n));
         }
         openseat_store::sqlite::close_test_pool(&pool).await;
@@ -213,7 +216,7 @@ fn pg_counts(db: &TestDatabase) -> Option<Vec<(&'static str, i64)>> {
         let mut counts = Vec::new();
         for table in TABLES {
             let count = format!("SELECT count(*) FROM \"{}\"", table.name);
-            let n: i64 = sqlx::query_scalar(&count)
+            let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count))
                 .fetch_one(&mut conn)
                 .await
                 .unwrap();
@@ -233,7 +236,10 @@ fn on_sqlite(hub: &Hub, statement: &str) {
             .connect_with(options)
             .await
             .unwrap();
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&pool)
+            .await
+            .unwrap();
         openseat_store::sqlite::close_test_pool(&pool).await;
     });
 }
@@ -531,7 +537,10 @@ fn a_copy_is_refused_and_the_target_s_tables_stay_as_they_were() {
     let on_target = |statement: &'static str| {
         runtime().block_on(async {
             let mut conn = db.admin().await;
-            sqlx::query(statement).execute(&mut conn).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(statement))
+                .execute(&mut conn)
+                .await
+                .unwrap();
         });
     };
     on_target(

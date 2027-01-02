@@ -1735,11 +1735,11 @@ fn publish_unavailable(hub: &PlainHub, name: &str) {
         let mut conn = server
             .admin(openseat_store::testing_postgres::DATABASE)
             .await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE \"{schema}\".versions SET plan = '{{\"kind\":\"from_the_next_release\"}}' \
              WHERE id = '{}'",
             two.id
-        ))
+        )))
         .execute(&mut conn)
         .await
         .unwrap();

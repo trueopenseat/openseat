@@ -1043,11 +1043,11 @@ impl PgStore {
                 timeout.as_secs()
             ))
         };
-        let mut conn =
-            tokio::time::timeout(timeout, PgConnection::connect_with(&self.inner.options))
-                .await
-                .map_err(|_| late())?
-                .map_err(map_error)?;
+        let options = super::for_a_new_connection(&self.inner.options);
+        let mut conn = tokio::time::timeout(timeout, PgConnection::connect_with(&options))
+            .await
+            .map_err(|_| late())?
+            .map_err(map_error)?;
         let checked = tokio::time::timeout(
             timeout,
             super::check_search_path(&mut conn, &self.inner.schema),

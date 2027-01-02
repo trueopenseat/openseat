@@ -71,7 +71,7 @@ fn device_code_from(row: &SqliteRow) -> StoreResult<DeviceCode> {
 
 fn insert_device_code_query(
     code: &DeviceCode,
-) -> sqlx::query::Query<'static, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'static>> {
+) -> sqlx::query::Query<'static, sqlx::Sqlite, sqlx::sqlite::SqliteArguments> {
     sqlx::query(
         "INSERT INTO device_codes (id, created_at, updated_at, revision,
             device_code_hash, user_code_hash, label, client_addr, client_net, client_prefix,
@@ -633,13 +633,16 @@ mod tests {
     use sqlx::Row;
 
     /// What SQLite will do for `sql`, one step per line.
-    async fn plan(store: &SqliteStore, sql: &str) -> String {
-        let rows = sqlx::query(&format!("EXPLAIN QUERY PLAN {sql}"))
-            .bind(0_i64)
-            .bind(0_i64)
-            .fetch_all(&store.writer)
-            .await
-            .unwrap();
+    async fn plan(store: &SqliteStore, sql: &'static str) -> String {
+        let rows = sqlx::query(crate::sqlite::built(
+            "EXPLAIN QUERY PLAN {sql}",
+            &[("{sql}", sql)],
+        ))
+        .bind(0_i64)
+        .bind(0_i64)
+        .fetch_all(&store.writer)
+        .await
+        .unwrap();
         rows.iter()
             .map(|row| row.get::<String, _>("detail"))
             .collect::<Vec<_>>()
