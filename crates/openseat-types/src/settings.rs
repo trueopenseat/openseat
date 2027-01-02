@@ -1397,6 +1397,63 @@ mod tests {
         assert_eq!(own.job.schedule, None);
     }
 
+    /// What the Hub stores, sends and compares by. These texts are in
+    /// databases and in the answers of older servers.
+    #[test]
+    fn the_stored_and_sent_texts_of_a_schedule_are_what_they_were() {
+        // Given: the schedule and the zone. Expected: the key, and the
+        // JSON of the canonical settings.
+        for (schedule, zone, key, json) in [
+            (
+                "0  7 * *\t1",
+                Some("europe/warsaw"),
+                "0 7 * * 1 Europe/Warsaw",
+                r#"{"schedule":"0 7 * * 1","timezone":"Europe/Warsaw"}"#,
+            ),
+            (
+                "  */5 9-17/2 1,15 JAN-mar Mon-SUN  ",
+                None,
+                "*/5 9-17/2 1,15 JAN-mar Mon-SUN UTC",
+                r#"{"schedule":"*/5 9-17/2 1,15 JAN-mar Mon-SUN"}"#,
+            ),
+            // One that never fires has the form all the same.
+            (
+                "0 0  30 2 *",
+                Some("UTC"),
+                "0 0 30 2 * UTC",
+                r#"{"schedule":"0 0 30 2 *","timezone":"UTC"}"#,
+            ),
+            // What does not parse stays as written: the fields, or the zone.
+            (
+                "0  7 * *",
+                Some("europe/warsaw"),
+                "0  7 * * Europe/Warsaw",
+                r#"{"schedule":"0  7 * *","timezone":"europe/warsaw"}"#,
+            ),
+            (
+                "0  7 * * 1",
+                Some("Mars/Olympus"),
+                "0 7 * * 1 Mars/Olympus",
+                r#"{"schedule":"0  7 * * 1","timezone":"Mars/Olympus"}"#,
+            ),
+        ] {
+            let given = job(Some(schedule), zone, None);
+            assert_eq!(given.schedule_key().as_deref(), Some(key), "{schedule:?}");
+            let canonical = given.with_canonical_schedule();
+            assert_eq!(canonical.schedule_key().as_deref(), Some(key));
+            assert_eq!(serde_json::to_string(&canonical).unwrap(), json);
+            let read: JobSettings = serde_json::from_str(json).unwrap();
+            assert_eq!(read, canonical, "{schedule:?}");
+        }
+        let missed = job(Some("0  7 * * 1"), None, Some(Missed::RunOnce));
+        assert_eq!(
+            serde_json::to_string(&missed).unwrap(),
+            r#"{"schedule":"0  7 * * 1","missed":"run_once"}"#
+        );
+        assert_eq!(job(None, Some("UTC"), None).schedule_key(), None);
+        assert_eq!(serde_json::to_string(&job(None, None, None)).unwrap(), "{}");
+    }
+
     #[test]
     fn a_schedule_is_written_canonically() {
         let canonical =
