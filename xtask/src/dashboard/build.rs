@@ -100,8 +100,12 @@ fn cargo(place: &Place, bin: &Path) -> std::process::Command {
 
 /// What the compiler is told beside the profile. The paths of the place have
 /// fixed names in the module; of two that fit, the last counts.
+///
+/// Not `--cfg erase_components`, which Leptos offers to make the module
+/// smaller: its attributes of any kind bring `Reflect.set` and the setter of
+/// `innerHTML` into the glue, and the check of the glue refuses both.
 fn flags(place: &Place) -> Vec<String> {
-    let mut flags: Vec<String> = [
+    [
         (place.cargo_home(), "cargo"),
         (place.root.join("rustup"), "rustc"),
         (place.sources(), "src"),
@@ -109,9 +113,7 @@ fn flags(place: &Place) -> Vec<String> {
     ]
     .iter()
     .map(|(path, name)| format!("--remap-path-prefix={}={name}", path.display()))
-    .collect();
-    flags.push("--cfg=erase_components".to_owned());
-    flags
+    .collect()
 }
 
 /// The crates whose code is in the module, as `name version`.
