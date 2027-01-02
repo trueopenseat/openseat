@@ -8,10 +8,11 @@ use openseat_exec::backend::{
     Protection, ReplaceCheck, RunRef, VolumeSupport, VolumeUse,
 };
 use openseat_exec::conformance::{ready_check, test_spec};
-use openseat_exec::env::ResolveRequest;
+use openseat_exec::env::{BuildCache, CacheScope, ResolveRequest};
 use openseat_exec::error::Error as BackendError;
 use openseat_exec::fake::{Call, FakeBackend, RunBehaviour};
 use openseat_exec::set::{BackendState, Backends, Budget, MemoryRecords, Named, Records};
+use openseat_types::config::CacheStrategy;
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::id::{BuildId, InstanceId, RunId, SpaceId, VersionId, VolumeId};
 use openseat_types::plan::EnvironmentPlan;
@@ -748,15 +749,21 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
     match op {
         // Spanning every configured backend.
         "capabilities" => names(set.names().iter().map(|n| (*n).to_owned()).collect()),
-        "kind_version" | "attempts" => names(
+        "kind_version" | "attempts" | "caches_rust" | "plan_with_cache" => names(
             set.names()
                 .iter()
                 .map(|n| {
                     let backend = &set.get(n).unwrap().backend;
-                    if op == "attempts" {
-                        let _ = backend.attempts();
-                    } else {
-                        let _ = backend.kind_version();
+                    match op {
+                        "attempts" => drop(backend.attempts()),
+                        "caches_rust" => assert!(!backend.caches_rust()),
+                        "plan_with_cache" => {
+                            let scope = CacheScope::of(CacheStrategy::Curated, None, 0);
+                            let cache = BuildCache::of(scope).unwrap();
+                            let (plan, space) = (uv_plan(), route.space);
+                            drop(backend.plan_with_cache(&plan, Path::new("/b"), space, cache));
+                        }
+                        _ => drop(backend.kind_version()),
                     }
                     (*n).to_owned()
                 })
@@ -1001,6 +1008,9 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
         "capabilities",
         "kind_version",
         "attempts",
+        // Both asked of the backend of a deployment, by its name.
+        "caches_rust",
+        "plan_with_cache",
         "list",
         "hub_socket_dirs",
         "images",
