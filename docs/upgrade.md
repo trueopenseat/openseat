@@ -1166,6 +1166,20 @@ of them: one of the release before refuses the value at start, and the nodes of 
 cluster must agree. In the time between, `openseat cache clear` needs a Hub of
 this release, and `openseat deploy --clean-build` is refused by an older one.
 
+Before you turn it on:
+
+*   Upgrade `openseat-helper` together with the Hub, on every node. With an older
+    helper a Rust build runs without the cache, and its log says so.
+*   Tell the people who sign in through a provider (OIDC or SAML) to run
+    `openseat login` once more. The token they have may not say that a person
+    signed in. It goes on working, but what their builds compile is not kept, and
+    the log of such a deployment says so. A sign-in in the browser needs nothing.
+*   Leave room for `cache.max_size` (20 GiB) on the disk of the data directory.
+
+The first Rust deployment after the change compiles everything, also of source
+that did not change. Without the cache every environment of before is used
+again, of every kind.
+
 A build of serial 1 can run beside this release only if it knows that a
 space may have an owner other than an account. The first builds of serial 1
 do not. What to do about them, and what the other builds of serial 1 do with
