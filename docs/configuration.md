@@ -454,6 +454,11 @@ Environment builds, which run during the `restore` phase.
 
 The `process` backend does not enforce `cpu` and `memory`.
 
+The log of a build keeps about 16 MiB of output. Of more, the first 14 MiB and the
+last 2 MiB are kept, and one line between them says that the rest is left out.
+The build goes on. Past the first 14 MiB, a person who follows the deployment
+reads the end once the build has ended. No key changes this.
+
 On a `systemd` backend an environment of any kind may hold 2,000,000 files,
 directories and links at most, and 128 levels of directories. No key changes
 this. A build that made more fails with `openseat-helper refused (Refused): the

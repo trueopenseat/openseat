@@ -1508,6 +1508,19 @@ impl DeployLog {
         let text = text.strip_suffix('\n').unwrap_or(text);
         for text in text.split('\n') {
             let text = text.trim_end_matches('\r');
+            let mut end = text.len().min(MAX_LINE_BYTES);
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let text = &text[..end];
+            // Also of a line that is left out below: the end of a failed
+            // build's output says why it failed.
+            if stream != LogStream::Hub {
+                if state.tail.len() == TAIL_LINES {
+                    state.tail.pop_front();
+                }
+                state.tail.push_back(text.to_owned());
+            }
             if state.lines >= MAX_LINES {
                 if state.lines == MAX_LINES {
                     state.lines += 1;
@@ -1543,18 +1556,7 @@ impl DeployLog {
                     false,
                 );
             }
-            let mut end = text.len().min(MAX_LINE_BYTES);
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            let text = &text[..end];
             state.lines += 1;
-            if stream != LogStream::Hub {
-                if state.tail.len() == TAIL_LINES {
-                    state.tail.pop_front();
-                }
-                state.tail.push_back(text.to_owned());
-            }
             self.write(
                 &mut state,
                 DeploymentLogEvent::Line(LineEvent {
@@ -2277,6 +2279,19 @@ mod tests {
         assert!(log.end_begun().await);
         assert!(!log.result(DeploymentState::Failed, None).await);
         assert_eq!(end_of(&logs.path(filling)), LogEnd::Begun);
+    }
+
+    /// The error of a deployment has the last lines of the output also when
+    /// the log was full before they came.
+    #[tokio::test]
+    async fn the_last_lines_are_known_when_the_log_is_full() {
+        let (_dir, logs) = logs();
+        let log = logs.open(DeploymentId::new()).await.unwrap();
+        for _ in 0..=MAX_LINES {
+            log.line(LogStream::Stdout, "x");
+        }
+        log.line(LogStream::Stderr, "error: the last line");
+        assert_eq!(log.take_tail().last().unwrap(), "error: the last line");
     }
 
     /// [C127(3), C128(4)] The mark is not among the lines that a full

@@ -35,7 +35,8 @@
 //!     (C31), within what is left of `builds.timeout` on the Hub's clock.
 //!     A pod is shown gone before the next is made. Its output is read
 //!     from the log by opening it again for each look, no link followed,
-//!     and written to the build's log and to the caller.
+//!     and written to the build's log, which is kept within its limit
+//!     (`logs::BUILD_ENDS`) and passed on to the caller.
 //! 7.  **Finishing** (C30), within `builds.timeout` and
 //!     [`FINISH_ALLOWANCE`](super::tasks::FINISH_ALLOWANCE). The Hub asks
 //!     the agent of the last pod, which has the tree mounted, to
@@ -1516,10 +1517,19 @@ impl Ctx<'_> {
             log_path: &log_path,
             proxy_port: proxy.port(),
             deadline,
-            sink,
         };
+        // The pods' output goes into the build's log, and from there, kept
+        // within its limit, to the caller.
+        let from = {
+            let log_path = log_path.clone();
+            files::call(move || Ok(std::fs::metadata(log_path)?.len()))
+                .await
+                .unwrap_or(0)
+        };
+        let followed = crate::logs::FollowedBuild::start(&log_path, from, sink);
         let ran = self.run_steps(&run, note).await;
         let report = proxy.stop().await;
+        followed.finish().await;
         let (last, outcome) = ran?;
         let concluded = Concluded {
             spec,
@@ -1970,7 +1980,6 @@ impl Ctx<'_> {
             // A command that cannot be run is the build's failure.
             Err(e) if e.code == ErrorCode::InstanceExitedAtStart => {
                 let _ = crate::logs::append_line(run.log_path, &e.message);
-                run.sink.line(&e.message);
                 return Err(Error::new(ErrorCode::RestorePackageBuildFailed, e.message));
             }
             Err(e) => return Err(e),
@@ -1982,20 +1991,16 @@ impl Ctx<'_> {
         let volume = self.volume()?;
         let name = openseat_agent::logs::LOG_NAME;
         let forwarded = Arc::new(AtomicU64::new(0));
-        let pass = |line: &crate::logs::LogLine, sink: &LogSink, log: &Path| {
+        // The caller follows the build's log.
+        let pass = |line: &crate::logs::LogLine, log: &Path| {
             let _ = crate::logs::append_line(log, &line.text);
-            sink.line(&line.text);
         };
         let follower = {
             let mut stream = volume.read_log(&log_dir, name, 0, true);
-            let (sink, log, forwarded) = (
-                run.sink.clone(),
-                run.log_path.to_path_buf(),
-                forwarded.clone(),
-            );
+            let (log, forwarded) = (run.log_path.to_path_buf(), forwarded.clone());
             AbortOnDrop::spawn(async move {
                 while let Some(line) = stream.next().await {
-                    pass(&line, &sink, &log);
+                    pass(&line, &log);
                     forwarded.store(line.next_offset, Ordering::SeqCst);
                 }
             })
@@ -2010,7 +2015,7 @@ impl Ctx<'_> {
         }
         let mut rest = volume.read_log(&log_dir, name, forwarded.load(Ordering::SeqCst), false);
         while let Some(line) = rest.next().await {
-            pass(&line, run.sink, run.log_path);
+            pass(&line, run.log_path);
         }
         Ok((Some(pod), end?))
     }
@@ -2085,7 +2090,6 @@ struct Run<'a> {
     /// The port of the Hub's package proxy on this host.
     proxy_port: u16,
     deadline: tokio::time::Instant,
-    sink: &'a LogSink,
 }
 
 /// Why the agent did not finish an environment.

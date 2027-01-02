@@ -1217,14 +1217,14 @@ pub trait BuildRunner: Send + Sync {
 
 /// A task that ends when its owner is dropped: the follower of a build's
 /// log must not outlive a build whose caller gave up.
-struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+pub(crate) struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
 
 impl AbortOnDrop {
-    fn spawn(work: impl Future<Output = ()> + Send + 'static) -> Self {
+    pub(crate) fn spawn(work: impl Future<Output = ()> + Send + 'static) -> Self {
         Self(Some(tokio::spawn(work)))
     }
 
-    async fn stop(mut self) {
+    pub(crate) async fn stop(mut self) {
         if let Some(task) = self.0.take() {
             task.abort();
             let _ = task.await;
@@ -2485,25 +2485,10 @@ impl EnvBuilder {
             elixir: None,
         };
 
-        let forwarded = Arc::new(AtomicU64::new(0));
-        let follower = {
-            let mut stream = logs::read(log_path, 0, true);
-            let sink = sink.clone();
-            let forwarded = Arc::clone(&forwarded);
-            AbortOnDrop::spawn(async move {
-                while let Some(line) = stream.next().await {
-                    sink.line(&line.text);
-                    forwarded.store(line.next_offset, Ordering::SeqCst);
-                }
-            })
-        };
+        let followed = logs::FollowedBuild::start(log_path, 0, sink);
         let outcome = runner.resolve(&job, &interpreter.version).await;
         let report = proxy.stop().await;
-        follower.stop().await;
-        let mut rest = logs::read(log_path, forwarded.load(Ordering::SeqCst), false);
-        while let Some(line) = rest.next().await {
-            sink.line(&line.text);
-        }
+        followed.finish().await;
 
         match outcome?.plain() {
             BuildOutcome::Succeeded => {}
@@ -2645,25 +2630,10 @@ impl EnvBuilder {
         let own_steps = job.steps.len();
 
         // The build writes to its log file; the sink hears it from there.
-        let forwarded = Arc::new(AtomicU64::new(0));
-        let follower = {
-            let mut stream = logs::read(log_path, 0, true);
-            let sink = sink.clone();
-            let forwarded = Arc::clone(&forwarded);
-            AbortOnDrop::spawn(async move {
-                while let Some(line) = stream.next().await {
-                    sink.line(&line.text);
-                    forwarded.store(line.next_offset, Ordering::SeqCst);
-                }
-            })
-        };
+        let followed = logs::FollowedBuild::start(log_path, 0, sink);
         let outcome = runner.run(&job).await;
         let report = proxy.stop().await;
-        follower.stop().await;
-        let mut rest = logs::read(log_path, forwarded.load(Ordering::SeqCst), false);
-        while let Some(line) = rest.next().await {
-            sink.line(&line.text);
-        }
+        followed.finish().await;
 
         match outcome?.plain() {
             BuildOutcome::Succeeded => {}
@@ -5087,6 +5057,7 @@ mod tests {
                  case $mode in\n\
                  fail) echo 'No solution found when resolving dependencies: nosuchpkg' >&2; exit 1;;\n\
                  slow) sleep 30;;\n\
+                 loud) yes 'much output' | head -c 60000000; echo 'No solution found at the end' >&2; exit 1;;\n\
                  esac\n\
                  for a in \"$@\"; do if [ \"$prev\" = -o ]; then cp {} \"$a\"; fi; prev=$a; done\n",
                 lock.display()
@@ -5241,6 +5212,35 @@ mod tests {
         assert_eq!(err.code, ErrorCode::RestoreTimeout, "{err:?}");
         assert!(began.elapsed() < Duration::from_secs(20));
         assert!(!layout.environment(&resolve_key(request.id)).exists());
+    }
+
+    /// The output of hostile code does not fill the disk: its beginning and
+    /// its end are kept, and the error at the end is still told.
+    #[tokio::test]
+    async fn the_log_of_a_build_that_writes_without_end_stays_small() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut builder, layout) = resolver(dir.path(), "loud");
+        builder.settings.timeout = Duration::from_secs(120);
+        let request = resolve_request();
+        let (sink, lines) = LogSink::collect();
+        let err = builder
+            .resolve(&request, sink, &LocalRunner)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::RestorePackageBuildFailed, "{err:?}");
+        assert!(
+            err.message.contains("No solution found at the end"),
+            "{err:?}"
+        );
+        let log = std::fs::read_to_string(logs::build_log(&layout, request.id)).unwrap();
+        assert!(log.len() as u64 <= logs::BUILD_ENDS.whole, "{}", log.len());
+        assert!(log.starts_with("choosing package versions"));
+        assert!(log.contains(logs::LEFT_OUT));
+        assert!(log.ends_with("No solution found at the end\n"));
+        let lines = lines.lock().unwrap();
+        assert!(lines[0].starts_with("choosing package versions"));
+        assert!(lines.iter().any(|l| l == logs::LEFT_OUT));
+        assert_eq!(lines.last().unwrap(), "No solution found at the end");
     }
 
     /// A caller that gives up drops the resolution: its command is

@@ -26,6 +26,14 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 - The log of a deployment names the uploaded program of an environment, and the
   version of Erlang/OTP beside that of Elixir.
 
+### Small faults
+
+- The log of a build has a limit on every backend, about 16 MiB, so that the code
+  of a project cannot fill the disk with output. Of more, the beginning and the end
+  are kept, with a line that says so, and the build goes on. On Podman, which
+  had a limit, the end is now kept too. The error of a failed deployment shows
+  the last lines of the output also when the deployment's log was full.
+
 ### Maintenance containers on a slow disk
 
 - On Podman, a move, a bundle or an environment with more data than the

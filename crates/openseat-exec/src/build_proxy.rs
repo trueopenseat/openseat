@@ -59,7 +59,7 @@ pub struct ProxyReport {
 }
 
 /// The size of the build's log past which the proxy adds nothing: the
-/// build's own output is cut at 16 MiB, and the proxy's lines have one
+/// build's own output is kept at about 16 MiB (`logs::BUILD_ENDS`), and the proxy's lines have one
 /// more MiB.
 pub const NOTE_CAP: u64 = 17 << 20;
 

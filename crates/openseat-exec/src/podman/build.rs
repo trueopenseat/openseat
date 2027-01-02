@@ -35,9 +35,10 @@
 //!     user and the build's host id may pass): `p`, the proxy (`shim relay`
 //!     listens on `127.0.0.1:3128` and carries each connection to it, C8),
 //!     and `l`, the build's log: the shim connects to it and the Hub
-//!     writes what comes into the build's log file, cut at
-//!     [`BUILD_LOG_CAP`] with a line saying so, and passes the lines on
-//!     to the caller as they come; it never reads the log whole (C138(1)).
+//!     writes what comes into the build's log file and passes the lines on
+//!     to the caller as they come; it never reads the log whole. Of much
+//!     output the beginning and the end are kept (`logs::BUILD_ENDS`),
+//!     with a line for what was left out between them (C138(1)).
 //!     The scratch tree and the environment are the only places the build
 //!     may write; no file of the Hub's is mounted writable.
 //! 8.  One build container per step, labelled with the build, its id and
@@ -61,6 +62,7 @@ use super::{Live, PodmanBackend, lock, translate};
 use crate::backend::{EnvKind, EnvironmentRef, EnvironmentSpec, LogSink, ReplaceCheck, io_error};
 use crate::build_proxy::BuildProxy;
 use crate::env::{self, BuildInputs, BuildJob, EnvRecord, lock_hosts, python_uv};
+use crate::logs::{BUILD_ENDS, LATER, LEFT_OUT};
 use crate::podman::api::ApiError;
 use crate::podman::maint::{self, MaintError, MaintOp, RUNTIME_ID, Tree};
 use crate::podman::spec::{
@@ -73,7 +75,7 @@ use openseat_types::id::SpaceId;
 use openseat_types::paths::BUILD_RELAY_PORT;
 use openseat_types::podman::Trees;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
@@ -100,8 +102,6 @@ pub const PROJECTS_DIR: &str = "podman-builds";
 pub const PROXY_SOCKET: &str = "p";
 /// The name of the log's socket in the build's directory.
 pub const LOG_SOCKET: &str = "l";
-/// The most of a build's own output the Hub keeps and passes on (C138(1)).
-pub const BUILD_LOG_CAP: u64 = 16 << 20;
 /// The longest line passed on; a longer one is passed on in pieces.
 const LOG_LINE: usize = 8192;
 /// The most connections to the log's socket served at once.
@@ -590,32 +590,72 @@ impl Drop for Discard {
 }
 
 /// The build's log: what comes through its socket is written into the
-/// Hub's log file and passed on as lines, up to [`BUILD_LOG_CAP`] bytes
-/// of the build's own (C138(1)).
+/// Hub's log file and passed on as lines, the beginning as it comes and
+/// the end once the build has ended ([`BUILD_ENDS`], C138(1)).
 struct LogServer {
+    state: Arc<Mutex<LogState>>,
     accept: tokio::task::JoinHandle<()>,
     connections: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 struct LogState {
     file: std::fs::File,
+    /// How much of the beginning is kept so far.
     kept: u64,
-    cut: bool,
+    /// What came after the beginning: the last [`BUILD_ENDS`]`.tail` of it,
+    /// until the build's end.
+    end: VecDeque<u8>,
+    /// Whether anything was dropped from the front of `end`.
+    left_out: bool,
     sink: LogSink,
 }
 
 impl LogState {
-    /// Keeps what fits under the cap, says once that the rest is cut.
+    fn new(file: std::fs::File, sink: LogSink) -> Self {
+        Self {
+            file,
+            kept: 0,
+            end: VecDeque::new(),
+            left_out: false,
+            sink,
+        }
+    }
+
+    /// Writes what fits in the beginning, and holds the end of the rest.
     fn take(&mut self, bytes: &[u8], pending: &mut Vec<u8>) {
         use std::io::Write;
-        if self.cut {
+        let room = usize::try_from(BUILD_ENDS.head.saturating_sub(self.kept)).unwrap_or(usize::MAX);
+        let (head, rest) = bytes.split_at(bytes.len().min(room));
+        if !head.is_empty() {
+            let _ = self.file.write_all(head);
+            self.kept += head.len() as u64;
+            pending.extend_from_slice(head);
+            self.pass_on(pending);
+        }
+        if rest.is_empty() {
             return;
         }
-        let room = usize::try_from(BUILD_LOG_CAP.saturating_sub(self.kept)).unwrap_or(usize::MAX);
-        let kept = &bytes[..bytes.len().min(room)];
-        let _ = self.file.write_all(kept);
-        self.kept += kept.len() as u64;
-        pending.extend_from_slice(kept);
+        if self.end.is_empty() {
+            self.sink.line(LATER);
+        }
+        self.flush(pending);
+        let most = BUILD_ENDS.tail as usize;
+        let rest = if rest.len() > most {
+            self.left_out = true;
+            &rest[rest.len() - most..]
+        } else {
+            rest
+        };
+        let over = (self.end.len() + rest.len()).saturating_sub(most);
+        if over > 0 {
+            self.left_out = true;
+            self.end.drain(..over);
+        }
+        self.end.extend(rest);
+    }
+
+    /// Passes on the whole lines of `pending`, a long one in pieces.
+    fn pass_on(&self, pending: &mut Vec<u8>) {
         while let Some(at) = pending.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = pending.drain(..=at).collect();
             self.sink
@@ -625,19 +665,35 @@ impl LogState {
             let piece: Vec<u8> = pending.drain(..LOG_LINE).collect();
             self.sink.line(&String::from_utf8_lossy(&piece));
         }
-        if kept.len() < bytes.len() {
-            self.cut = true;
-            if !pending.is_empty() {
-                self.sink.line(&String::from_utf8_lossy(pending));
-                pending.clear();
-            }
-            let said = format!(
-                "\nopenseat: the build's log is cut here, at {} MiB; the rest of it is not kept\n",
-                BUILD_LOG_CAP >> 20
-            );
-            let _ = self.file.write_all(said.as_bytes());
-            self.sink.line(said.trim());
+    }
+
+    /// Passes on what is left of a line whose end does not come.
+    fn flush(&self, pending: &mut Vec<u8>) {
+        if !pending.is_empty() {
+            self.sink.line(&String::from_utf8_lossy(pending));
+            pending.clear();
         }
+    }
+
+    /// The build has ended: the end of its output follows the beginning.
+    fn finish(&mut self) {
+        use std::io::Write;
+        let mut end: Vec<u8> = std::mem::take(&mut self.end).into();
+        if std::mem::take(&mut self.left_out) {
+            // The end begins with a whole line, if it has one.
+            if let Some(at) = end.iter().position(|b| *b == b'\n') {
+                end.drain(..=at);
+            }
+            let _ = self.file.write_all(format!("\n{LEFT_OUT}\n").as_bytes());
+            self.sink.line(LEFT_OUT);
+        }
+        let _ = self.file.write_all(&end);
+        let mut pending = Vec::new();
+        for part in end.chunks(64 * 1024) {
+            pending.extend_from_slice(part);
+            self.pass_on(&mut pending);
+        }
+        self.flush(&mut pending);
     }
 }
 
@@ -650,12 +706,8 @@ impl LogServer {
         use tokio::io::AsyncReadExt;
         listener.set_nonblocking(true)?;
         let listener = tokio::net::UnixListener::from_std(listener)?;
-        let state = Arc::new(Mutex::new(LogState {
-            file,
-            kept: 0,
-            cut: false,
-            sink,
-        }));
+        let state = Arc::new(Mutex::new(LogState::new(file, sink)));
+        let kept = state.clone();
         let connections: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::default();
         let held = connections.clone();
         let accept = tokio::spawn(async move {
@@ -677,15 +729,12 @@ impl LogServer {
                     loop {
                         match stream.read(&mut buf).await {
                             Ok(0) | Err(_) => break,
-                            // Past the cap the rest is read and dropped, so
-                            // that the writer is never held up.
+                            // Past the limit the rest is read all the same,
+                            // so that the writer is never held up.
                             Ok(n) => lock(&state).take(&buf[..n], &mut pending),
                         }
                     }
-                    let state = lock(&state);
-                    if !pending.is_empty() && !state.cut {
-                        state.sink.line(&String::from_utf8_lossy(&pending));
-                    }
+                    lock(&state).flush(&mut pending);
                 });
                 // Only the connections that still run are kept: one that
                 // ended leaves no handle behind (C139(8)).
@@ -695,13 +744,15 @@ impl LogServer {
             }
         });
         Ok(LogServer {
+            state: kept,
             accept,
             connections,
         })
     }
 
     /// Stops accepting; what is still connected is read to its end for at
-    /// most a few seconds (the containers are gone by now).
+    /// most a few seconds (the containers are gone by now). Then the log
+    /// has the end of the output too.
     async fn stop(self) {
         self.accept.abort();
         let tasks = std::mem::take(&mut *lock(&self.connections));
@@ -714,6 +765,7 @@ impl LogServer {
                 abort.abort();
             }
         }
+        lock(&self.state).finish();
     }
 }
 
@@ -1425,6 +1477,7 @@ impl PodmanBackend {
         let image_env = super::image_env(&found.config.env);
         let memory = self.settings.build_limits.memory_bytes;
         let mut outcome = Ok(());
+        let mut failed = None;
         for (number, command) in steps.iter().enumerate() {
             let Some(left) = timeout.checked_sub(started.elapsed()) else {
                 outcome = Err(timed_out(timeout));
@@ -1521,13 +1574,7 @@ impl PodmanBackend {
                     break;
                 }
                 Ok(code) => {
-                    let tail = env::log_tail(&log, 4096);
-                    outcome = Err(env::classify_failure(
-                        number,
-                        Some(code),
-                        &tail,
-                        &proxy.report(),
-                    ));
+                    failed = Some((number, code));
                     break;
                 }
                 Err(e) => {
@@ -1536,9 +1583,14 @@ impl PodmanBackend {
                 }
             }
         }
-        let _ = proxy.stop().await;
+        let report = proxy.stop().await;
         log_server.stop().await;
         outcome?;
+        // The end of the log is there once its server has stopped.
+        if let Some((number, code)) = failed {
+            let tail = env::log_tail(&log, 4096);
+            return Err(env::classify_failure(number, Some(code), &tail, &report));
+        }
         self.maint_held_ok(
             lease,
             live,
@@ -1993,35 +2045,55 @@ mod tests {
         assert!(!is_key("ab"));
     }
 
-    /// [C138(1)] The build's log is kept and passed on up to the cap, then
-    /// cut with one line saying so; nothing past the cap is kept.
+    /// [C138(1)] The beginning and the end of the build's output are kept
+    /// and passed on, with one line for what was left out between them.
     #[test]
     fn the_log_is_cut_at_its_cap() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("log");
         let (sink, lines) = LogSink::collect();
-        let mut state = LogState {
-            file: std::fs::File::create(&path).unwrap(),
-            kept: 0,
-            cut: false,
-            sink,
-        };
+        let mut state = LogState::new(std::fs::File::create(&path).unwrap(), sink);
         let mut pending = Vec::new();
         state.take(b"first\nsec", &mut pending);
         state.take(b"ond\n", &mut pending);
         let chunk = vec![b'x'; 1 << 20];
+        for _ in 0..15 {
+            state.take(&chunk, &mut pending);
+        }
+        state.take(b"\nnever kept\n", &mut pending);
         for _ in 0..20 {
             state.take(&chunk, &mut pending);
         }
-        state.take(b"never kept\n", &mut pending);
+        state.take(b"\nerror: the last line\n", &mut pending);
+        let most = BUILD_ENDS.head + BUILD_ENDS.tail + 200;
+        assert!(state.end.len() as u64 <= BUILD_ENDS.tail);
+        state.finish();
         let size = std::fs::metadata(&path).unwrap().len();
-        assert!(size <= BUILD_LOG_CAP + 200, "{size}");
-        let text = std::fs::read(&path).unwrap();
-        assert!(String::from_utf8_lossy(&text).contains("the build's log is cut here"));
-        assert!(!String::from_utf8_lossy(&text).contains("never kept"));
+        assert!(size <= most, "{size}");
+        let text = String::from_utf8(std::fs::read(&path).unwrap()).unwrap();
+        assert!(text.starts_with("first\nsecond\n"));
+        assert!(text.ends_with("error: the last line\n"));
+        assert_eq!(text.matches(LEFT_OUT).count(), 1);
+        assert!(!text.contains("never kept"));
         let lines = lines.lock().unwrap();
         assert_eq!(lines[..2], ["first", "second"]);
-        assert!(lines.last().unwrap().contains("cut here"));
+        assert_eq!(lines.last().unwrap(), "error: the last line");
+        assert_eq!(lines.iter().filter(|l| *l == LEFT_OUT).count(), 1);
         assert!(lines.iter().all(|l| l.len() <= LOG_LINE));
+    }
+
+    /// Output a little over the beginning is kept whole.
+    #[test]
+    fn a_log_that_fits_is_kept_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let mut state = LogState::new(std::fs::File::create(&path).unwrap(), LogSink::discard());
+        let mut pending = Vec::new();
+        let chunk = [vec![b'x'; (1 << 20) - 1], vec![b'\n']].concat();
+        for _ in 0..15 {
+            state.take(&chunk, &mut pending);
+        }
+        state.finish();
+        assert_eq!(std::fs::read(&path).unwrap(), chunk.repeat(15));
     }
 }

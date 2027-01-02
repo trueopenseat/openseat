@@ -15,7 +15,7 @@ use crate::logs;
 use openseat_types::error::{Error, ErrorCode, Result};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// What the messages say of a kind of build.
@@ -212,18 +212,7 @@ impl TwoPhase<'_> {
         );
 
         // The build writes to its log file; the sink hears it from there.
-        let forwarded = Arc::new(AtomicU64::new(self.log_from));
-        let follower = {
-            let mut stream = logs::read(log_path, self.log_from, true);
-            let sink = self.sink.clone();
-            let forwarded = Arc::clone(&forwarded);
-            super::AbortOnDrop::spawn(async move {
-                while let Some(line) = stream.next().await {
-                    sink.line(&line.text);
-                    forwarded.store(line.next_offset, Ordering::SeqCst);
-                }
-            })
-        };
+        let followed = logs::FollowedBuild::start(log_path, self.log_from, self.sink);
 
         let started = Instant::now();
         let proxy_cell = Arc::new(tokio::sync::Mutex::new(proxy));
@@ -259,11 +248,7 @@ impl TwoPhase<'_> {
             let report = proxy.stop().await;
             *report_cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
         }
-        follower.stop().await;
-        let mut rest = logs::read(log_path, forwarded.load(Ordering::SeqCst), false);
-        while let Some(line) = rest.next().await {
-            self.sink.line(&line.text);
-        }
+        let head = followed.finish().await;
         let outcome = outcome?;
         let of_compile = matches!(outcome, BuildOutcome::Failed { step, .. } if step > 0);
         let report = report_cell
@@ -273,6 +258,8 @@ impl TwoPhase<'_> {
             .filter(|_| !of_compile)
             .unwrap_or_default();
         let (since, mark) = *compile_cell.lock().unwrap_or_else(|e| e.into_inner());
+        // A cut moves what lies after the log's beginning.
+        let mark = head.map_or(mark, |head| mark.min(head));
         Ok(Ended {
             outcome,
             report,

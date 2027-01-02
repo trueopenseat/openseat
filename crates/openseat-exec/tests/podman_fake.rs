@@ -6856,9 +6856,14 @@ async fn a_builds_output_is_bounded_and_nothing_of_the_hubs_is_writable() {
         bytes <= (16 << 20) + 4096,
         "{bytes} bytes of the build's output passed on"
     );
-    assert!(bytes >= 16 << 20, "{bytes}");
-    assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("cut here, at 16 MiB"), "{said:?}");
+    // All of it but a line that the cut divided.
+    assert!(bytes >= (16 << 20) - 16 * 1024, "{bytes}");
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(
+        said[0].contains("the end of it is shown once it has ended"),
+        "{said:?}"
+    );
+    assert!(said[1].contains("is left out"), "{said:?}");
     for body in bodies_of(&place, "build") {
         for m in body["mounts"].as_array().unwrap() {
             let at = m["destination"].as_str().unwrap();
