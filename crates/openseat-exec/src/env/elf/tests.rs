@@ -349,6 +349,48 @@ fn the_highest_defined_glibc_version_is_the_librarys() {
     assert_eq!(glibc_defined(&craft(&Craft::x86_64_exec())), None);
 }
 
+/// The C library of an image is the image's: definitions that lead to
+/// themselves again and again, each with the most names there can be, are
+/// not read for ever.
+#[test]
+fn definitions_without_an_end_are_not_read_for_ever() {
+    // Each of many definitions has the same name 65,535 times.
+    let size = 1usize << 20;
+    let mut file = craft(&Craft {
+        e_type: 3,
+        defines: &["GLIBC_2.39"],
+        ..Craft::x86_64_dyn()
+    });
+    let section = |file: &[u8]| {
+        let at = u64_at(file, 40).unwrap() as usize;
+        let count = u16_at(file, 60).unwrap() as usize;
+        (0..count)
+            .map(|n| at + 64 * n)
+            .find(|at| u32_at(file, at + 4) == Some(0x6fff_fffd))
+            .unwrap()
+    };
+    let header = section(&file);
+    let from = file.len().next_multiple_of(8);
+    file.resize(from + size, 0);
+    put(&mut file, header as u64 + 24, &(from as u64).to_le_bytes());
+    put(&mut file, header as u64 + 32, &(size as u64).to_le_bytes());
+    // vd_version, vd_flags, vd_ndx and vd_cnt; vd_hash, vd_aux and vd_next;
+    // vda_name and vda_next, which leads to itself.
+    let mut row = Vec::new();
+    for v in [1u16, 0, 0, 0xffff] {
+        row.extend(v.to_le_bytes());
+    }
+    for v in [0u32, 20, 28, 1, 0] {
+        row.extend(v.to_le_bytes());
+    }
+    let started = std::time::Instant::now();
+    for n in 0..size / row.len() {
+        put(&mut file, (from + n * row.len()) as u64, &row);
+    }
+    let _ = glibc_defined(&file);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
 #[test]
 fn the_sandboxs_libc_is_found_in_the_library_directories() {
     let lib = craft(&Craft {

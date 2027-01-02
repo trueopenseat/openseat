@@ -651,20 +651,36 @@ pub fn library_dirs(arch: &str) -> Vec<String> {
     ]
 }
 
+/// The most names of version definitions read from a C library. glibc has
+/// about a hundred.
+const MAX_DEFINED: usize = 1024;
+
 /// The highest `GLIBC_2.x` that the version definitions of a `libc.so.6`
-/// define. The library is the host's, not a publisher's: its section
-/// headers are used.
+/// define. The library is the host's or an image's, not a publisher's: its
+/// section headers are used. An image's may still be made to mislead, and
+/// its definitions can lead to themselves, so at most [`MAX_DEFINED`] names
+/// are read.
 pub fn glibc_defined(bytes: &[u8]) -> Option<GlibcVersion> {
     let header = Header::parse(bytes).ok()?;
     let sections = header.sections(LE, bytes).ok()?;
     let (mut defs, link) = sections.gnu_verdef(LE, bytes).ok()??;
     let strings: StringTable<'_> = sections.strings(LE, bytes, link).ok()?;
     let mut best = None;
+    let mut read = 0;
     while let Ok(Some((_, mut aux))) = defs.next() {
+        // A definition without a name counts as well.
+        read += 1;
         while let Ok(Some(aux)) = aux.next() {
+            read += 1;
+            if read > MAX_DEFINED {
+                return best;
+            }
             if let Ok(name) = aux.name(LE, strings) {
                 best = best.max(glibc_name(name));
             }
+        }
+        if read > MAX_DEFINED {
+            return best;
         }
     }
     best

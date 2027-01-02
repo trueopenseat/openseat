@@ -4676,6 +4676,41 @@ mod tests {
         assert_eq!(entry_text(&podman, &[]), before);
     }
 
+    /// The `[[images]]` entry of the tests of what an upgrade must not move.
+    fn python_image() -> ImageConfig {
+        toml::from_str(
+            "name = \"py\"\nreference = \"localhost/py:1\"\n\
+             python = [{ version = \"3.12\", path = \"/usr/bin/python3.12\" }]\n\
+             tools = { uv = \"/opt/uv\" }\n",
+        )
+        .unwrap()
+    }
+
+    /// A host goes on after the upgrade with what it found: an image entry
+    /// has the same text in the key of the probes' record, and its self-test
+    /// the same inputs, as in the releases before `[[images]] rust`. Both
+    /// texts are those releases' own. Mutation caught: the text derived from
+    /// the entry as a whole, which has the new key.
+    #[test]
+    fn an_entry_without_rust_leaves_the_probes_key_and_the_self_tests_inputs_as_they_were() {
+        let image = python_image();
+        let text = entry_text(&PodmanConfig::default(), std::slice::from_ref(&image));
+        assert!(
+            text.ends_with(
+                ", [ImageConfig { name: \"py\", reference: \"localhost/py:1\", python: \
+                 [Interpreter { version: \"3.12\", path: \"/usr/bin/python3.12\" }], r: [], \
+                 tools: {\"uv\": \"/opt/uv\"}, r_platform: None }])"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            crate::podman::images::inputs(&image, ("x86_64", "linux")),
+            "{\"host\":[\"x86_64\",\"linux\"],\"python\":[{\"path\":\"/usr/bin/python3.12\",\
+             \"version\":\"3.12\"}],\"r\":[],\"r_platform\":null,\"selftest\":2,\
+             \"tools\":{\"uv\":\"/opt/uv\"}}"
+        );
+    }
+
     /// [C149(5), C150(7)] The order in which an image was last chosen
     /// only grows: a start that drew an earlier number and stores it
     /// after a later one does not put the order back. Mutation caught:
