@@ -306,8 +306,10 @@ fn main() -> ExitCode {
         Some("dashboard") => dashboard::main(std::env::args().skip(2)),
         #[cfg(unix)]
         Some("check-dashboard") => dashboard::check_main(),
+        #[cfg(unix)]
+        Some("site-theme") => dashboard::theme::main(),
         #[cfg(not(unix))]
-        Some("dashboard" | "check-dashboard") => {
+        Some("dashboard" | "check-dashboard" | "site-theme") => {
             eprintln!("the dashboard is built and checked on Linux and macOS alone");
             ExitCode::FAILURE
         }

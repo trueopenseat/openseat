@@ -45,6 +45,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends libpam0g-dev
       - name: Format
         run: cargo fmt --all --check
+      # A workspace of its own. `dashboard.yml` has its other checks.
+      - name: Format of the dashboard in Rust
+        run: cargo fmt --manifest-path dashboard/Cargo.toml --all --check
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Every part of stage 3b is an extension: the Hub builds without it.
@@ -90,6 +93,7 @@ jobs:
           echo "${DENY_SHA256}  $RUNNER_TEMP/$name.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
           "$RUNNER_TEMP/$name/cargo-deny" check
+          "$RUNNER_TEMP/$name/cargo-deny" --manifest-path dashboard/Cargo.toml check
 
   check:
     # Not for a push: see `on` above.

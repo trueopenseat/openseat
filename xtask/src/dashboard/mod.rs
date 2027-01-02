@@ -14,8 +14,10 @@ mod place;
 mod rule;
 #[cfg(test)]
 mod tests;
+pub mod theme;
 mod tools;
 mod wasm;
+mod workflow;
 
 use place::PlaceKind;
 use std::path::{Path, PathBuf};
@@ -181,6 +183,10 @@ fn check(repo: &Path) -> Vec<String> {
         Err(problem) => problems.push(problem),
     }
     problems.extend(build::check_copies(repo));
+    match std::fs::read_to_string(repo.join(workflow::FILE)) {
+        Ok(text) => problems.extend(workflow::check(&text)),
+        Err(e) => problems.push(format!("{}: {e}", workflow::FILE)),
+    }
     if let Err(more) = rule::check(&repo.join("dashboard")) {
         problems.extend(more.iter().map(ToString::to_string));
     }

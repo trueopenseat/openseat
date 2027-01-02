@@ -1,0 +1,142 @@
+name: dashboard
+
+# Builds the dashboard in Rust again and compares it, byte for byte, with the
+# files in crates/openseat-hub/dashboard/rust/. Nobody has to believe that these
+# come from the sources.
+#
+# About forty crates run code while they are compiled (build scripts and
+# procedural macros). So the job has no secret, no token in the checkout and no
+# cache that another run reads, and everything that runs such code runs behind
+# scripts/dashboard-wall.sh, without the network. What needs the network comes
+# first and runs no code of a crate of the dashboard. `cargo xtask
+# check-dashboard` holds this file to that, line by line (workflow.rs).
+#
+# When the files differ, the built folder is an artifact of the run. That is also
+# the way for a developer whose machine cannot build the files to commit: push a
+# branch, start this workflow on it, and commit what it gives.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "dashboard/**"
+      - "!dashboard/src/**"
+      - "crates/openseat-types/**"
+      - "crates/openseat-hub/dashboard/rust/**"
+      - "crates/openseat-hub/dashboard/*.css"
+      - "xtask/**"
+      - "scripts/dashboard-wall.sh"
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - ".github/workflows/dashboard.yml"
+  pull_request:
+    paths:
+      - "dashboard/**"
+      - "!dashboard/src/**"
+      - "crates/openseat-types/**"
+      - "crates/openseat-hub/dashboard/rust/**"
+      - "crates/openseat-hub/dashboard/*.css"
+      - "xtask/**"
+      - "scripts/dashboard-wall.sh"
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - ".github/workflows/dashboard.yml"
+  workflow_dispatch:
+  schedule:
+    # Once a week, for what changes without us: the images of the runners.
+    - cron: "17 4 * * 2"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dashboard-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  # Once a week and by hand also on an older image: both have to give the
+  # committed bytes.
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-24.04", "ubuntu-22.04"]' || '["ubuntu-24.04"]') }}
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+      - name: The machine
+        run: |
+          id
+          lscpu
+      - name: Build the command
+        run: cargo build --package xtask --locked
+      # Downloads alone: the toolchain, the crates and the tools of the build,
+      # then the same crates for clippy, with the toolchain of this repository.
+      - name: Fetch what the build needs
+        run: target/debug/xtask dashboard --fetch
+      - name: Fetch what clippy and the tests need
+        working-directory: dashboard
+        run: |
+          cargo fetch --locked
+          cargo clippy --version
+          mkdir target
+      # From here on nothing runs outside the wall but the upload.
+      - name: The wall holds
+        run: scripts/dashboard-wall.sh probe
+      - name: The committed files are what the sources make
+        run: >-
+          scripts/dashboard-wall.sh run --write /var/tmp/openseat-dashboard --
+          target/debug/xtask dashboard --check --offline
+      # To compare with another machine, and when the step above has failed.
+      - name: The checksums of the built and of the committed files
+        if: ${{ !cancelled() }}
+        run: >-
+          scripts/dashboard-wall.sh run --
+          sha256sum /var/tmp/openseat-dashboard/target/site/* crates/openseat-hub/dashboard/rust/*
+      - name: Clippy, as an ordinary program and for the browser
+        run: |
+          scripts/dashboard-wall.sh run --write dashboard/target -- cargo clippy --manifest-path dashboard/Cargo.toml --target-dir dashboard/target --workspace --all-targets --locked --offline -- -D warnings
+          scripts/dashboard-wall.sh run --write dashboard/target -- cargo clippy --manifest-path dashboard/Cargo.toml --target-dir dashboard/target --workspace --target wasm32-unknown-unknown --locked --offline -- -D warnings
+      - name: The tests of the part without a browser
+        run: >-
+          scripts/dashboard-wall.sh run --write dashboard/target --
+          cargo test --manifest-path dashboard/Cargo.toml --target-dir dashboard/target --package dashboard-core --locked --offline
+      - name: The built files, to look at or to commit
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dashboard-${{ matrix.image }}
+          path: /var/tmp/openseat-dashboard/target/site
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # For the record: this processor gives other bytes, which are never committed.
+  other-processor:
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+      - name: Build the command
+        run: cargo build --package xtask --locked
+      - name: Fetch what the build needs
+        run: target/debug/xtask dashboard --fetch --here
+      - name: The wall holds
+        run: scripts/dashboard-wall.sh probe
+      - name: Build for a try
+        run: >-
+          scripts/dashboard-wall.sh run --write dashboard/target --write crates/openseat-hub/dashboard/rust --
+          target/debug/xtask dashboard --here --offline
+      - name: The checksums of the built files
+        run: >-
+          scripts/dashboard-wall.sh run --
+          sha256sum crates/openseat-hub/dashboard/rust/app.js crates/openseat-hub/dashboard/rust/app.wasm

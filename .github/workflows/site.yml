@@ -48,6 +48,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "crates/openseat-types/hub.example.toml"
+      - "dashboard/static/theme.toml"
       - ".github/workflows/site.yml"
   schedule:
     # Once a week: the pages again, the accessibility checks, and the
@@ -88,6 +89,25 @@ jobs:
         run: |
           echo "matrix=$(cargo xtask site-versions --dev-ref "$DEV_REF")" >> "$GITHUB_OUTPUT"
           echo "plan=$(cargo xtask site-versions --plan --dev-ref "$DEV_REF")" >> "$GITHUB_OUTPUT"
+
+  # The dashboard wears files of the same theme (FE-35). Its record names the
+  # commit and the checksums, and the tests compare the copies with the record;
+  # here the record is compared with the theme's repository. The commit is not
+  # always the one this site uses. Nothing waits for this job: a difference makes
+  # the run fail, and the documents are published all the same.
+  theme:
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: site-theme
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: site
+          save-if: false
+      - name: The dashboard's record of the theme is what the theme holds
+        run: cargo xtask site-theme
 
   # One job per version, from that version's own tag, with the tools and
   # the scripts that tag holds.

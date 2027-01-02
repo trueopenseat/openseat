@@ -13,7 +13,7 @@ use std::process::Command;
 pub const FIXED: &str = "/var/tmp/openseat-dashboard";
 
 /// What of the repository the build reads. The TypeScript is not among it.
-const INPUTS: &[&str] = &[
+pub const INPUTS: &[&str] = &[
     "Cargo.toml",
     "rust-toolchain.toml",
     "crates/openseat-types",
