@@ -4702,6 +4702,20 @@ impl PodmanBackend {
             })
     }
 
+    /// What was found in the image `id` for programs, by an earlier look: no
+    /// container is started. `None`: nothing is known, or what is kept is of
+    /// another release's look. A plan takes its facts from here, and never
+    /// from what the deployer says of the image.
+    pub fn known_programs(&self, id: &str) -> Result<Option<Arc<super::programs::ImagePrograms>>> {
+        if let Some(Ok(said)) = lock(&self.undecided_programs).of_id(id, Instant::now()) {
+            return Ok(Some(Arc::new(said)));
+        }
+        let dir = self.settings.layout.data_dir().join(images::IMAGES_DIR);
+        let kept = super::programs::read_programs(&dir, id)
+            .map_err(|why| Error::new(ErrorCode::BackendRuntimeRefused, why))?;
+        Ok(kept.filter(|kept| kept.is_current()).map(Arc::new))
+    }
+
     /// What is kept of the image `found` with the toolchains `rust`, or what
     /// a self-test finds now. `None` when there is nothing kept and `examine`
     /// is false. Only what is decided is kept, and `check` keeps nothing. An
@@ -4881,6 +4895,14 @@ impl crate::backend::Environments for PodmanBackend {
         // Refused when the deployment is planned, with the cause's code
         // (C138(10)).
         build::plan_refused(plan, steps)?;
+        use openseat_types::plan::EnvironmentPlan;
+        let mut image = image.clone();
+        image.programs = match plan {
+            EnvironmentPlan::RustCargo { .. } | EnvironmentPlan::PrebuiltBinary { .. } => {
+                self.known_programs(&image.id)?
+            }
+            _ => None,
+        };
         crate::env::plan_on_image(
             &self.settings.layout,
             &self.settings.builds,
@@ -4889,7 +4911,7 @@ impl crate::backend::Environments for PodmanBackend {
             space,
             steps,
             bundle,
-            image,
+            &image,
         )
     }
 

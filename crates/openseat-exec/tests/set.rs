@@ -704,6 +704,7 @@ fn image_of(backend: &str) -> openseat_exec::ImageUse {
         interpreters: Default::default(),
         tools: Default::default(),
         r_platform: None,
+        programs: None,
     }
 }
 

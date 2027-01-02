@@ -175,6 +175,17 @@ impl<T: Clone> Remembered<T> {
             .map(|(_, said)| said.clone())
     }
 
+    /// What was said of the image `id` last, whatever the inputs.
+    pub fn of_id(&self, id: &str, now: Instant) -> Option<T> {
+        self.0
+            .iter()
+            .filter(|((of, _), (at, _))| {
+                of == id && now.saturating_duration_since(*at) < REMEMBERED_FOR
+            })
+            .max_by_key(|(_, (at, _))| *at)
+            .map(|(_, (_, said))| said.clone())
+    }
+
     pub fn put(&mut self, id: &str, inputs: &str, now: Instant, said: T) {
         self.0
             .insert((id.to_owned(), inputs.to_owned()), (now, said));
@@ -1086,8 +1097,12 @@ mod tests {
         assert_eq!(said.get("a", "1", almost), Some("slow"));
         assert_eq!(said.get("a", "2", almost), None);
         assert_eq!(said.get("b", "1", almost), None);
+        said.put("a", "2", almost, "later");
+        assert_eq!(said.of_id("a", almost), Some("later"));
+        assert_eq!(said.of_id("b", almost), None);
+        assert_eq!(said.of_id("a", almost + REMEMBERED_FOR), None);
         assert_eq!(said.get("a", "1", start + REMEMBERED_FOR), None);
-        assert!(said.0.is_empty());
+        assert_eq!(said.0.len(), 1);
     }
 
     const HOST: (&str, &str) = ("x86_64", "linux");

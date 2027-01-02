@@ -19,6 +19,7 @@ use super::{
 };
 use crate::backend::{BoxFuture, EnvKind, EnvironmentSpec, Interpreter, LogSink, io_error};
 use crate::logs;
+use crate::podman::programs::ImagePrograms;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{BuildId, SpaceId};
 use openseat_types::plan::{CheckedBinary, EnvironmentPlan, uploaded_path_refused};
@@ -36,11 +37,49 @@ const TOOL_VERSION: &str = "prebuilt 1";
 const SHOWN_LIBRARIES: usize = 10;
 const SHOWN_TEXT: usize = 100;
 
+/// Where the loader and the libraries of an instance are.
+#[derive(Clone, Copy, Debug)]
+pub enum Libraries<'a> {
+    /// Below the directory that is its `/`.
+    Root(&'a Path),
+    /// In an image, which was examined.
+    Image(&'a ImagePrograms),
+}
+
+impl Libraries<'_> {
+    /// What the messages call the place.
+    fn place(self) -> &'static str {
+        match self {
+            Libraries::Root(_) => "this server",
+            Libraries::Image(_) => "the image",
+        }
+    }
+
+    /// Whether the loader `path` is there: that of glibc for the architecture.
+    fn has_loader(self, path: &str) -> bool {
+        match self {
+            Libraries::Root(root) => elf::sandbox_has(root, path),
+            Libraries::Image(programs) => programs.loader,
+        }
+    }
+
+    fn has(self, arch: &str, name: &str) -> bool {
+        match self {
+            Libraries::Root(root) => elf::sandbox_has_library(root, arch, name),
+            Libraries::Image(programs) => programs.libraries.contains(name),
+        }
+    }
+
+    /// Whether there are more than are known.
+    fn cut(self) -> bool {
+        matches!(self, Libraries::Image(programs) if programs.libraries_cut)
+    }
+}
+
 /// What an instance finds around its program.
 #[derive(Clone, Copy, Debug)]
 pub struct Sandbox<'a> {
-    /// The directory that is its `/`.
-    pub root: &'a Path,
+    pub libraries: Libraries<'a>,
     pub arch: &'a str,
     pub libc: Option<&'a Libc>,
 }
@@ -197,11 +236,12 @@ impl<R: Read> Read for Hashing<R> {
 /// loader, the glibc version and the libraries.
 fn judge(path: &str, facts: &ElfFacts, sandbox: &Sandbox<'_>) -> Result<()> {
     let program = shown(path);
+    let place = sandbox.libraries.place();
     if facts.arch != Some(sandbox.arch) {
         return Err(Error::new(
             ErrorCode::BinaryWrongArchitecture,
             format!(
-                "`{program}` was built for {}, and this server is {}. Build it for {1}",
+                "`{program}` was built for {}, and {place} is {}. Build it for {1}",
                 facts
                     .arch
                     .map_or_else(|| format!("machine {}", facts.machine), str::to_owned),
@@ -225,7 +265,7 @@ fn judge(path: &str, facts: &ElfFacts, sandbox: &Sandbox<'_>) -> Result<()> {
     };
     if elf::glibc_loader(sandbox.arch) != Some(interpreter.as_str()) {
         return Err(unsupported(format!(
-            "`{program}` is started by the loader `{}`, and this server runs only programs that \
+            "`{program}` is started by the loader `{}`, and {place} runs only programs that \
              use the loader of glibc",
             shown(interpreter)
         )));
@@ -234,10 +274,10 @@ fn judge(path: &str, facts: &ElfFacts, sandbox: &Sandbox<'_>) -> Result<()> {
         .libc
         .filter(|libc| libc.name == "glibc")
         .and_then(|libc| GlibcVersion::parse(&libc.version))
-        .filter(|_| elf::sandbox_has(sandbox.root, interpreter));
+        .filter(|_| sandbox.libraries.has_loader(interpreter));
     let Some(glibc) = glibc else {
         return Err(unsupported(format!(
-            "`{program}` needs glibc, which this server does not have"
+            "`{program}` needs glibc, which {place} does not have"
         )));
     };
     if let Some(need) = &facts.glibc_unknown {
@@ -250,8 +290,8 @@ fn judge(path: &str, facts: &ElfFacts, sandbox: &Sandbox<'_>) -> Result<()> {
         return Err(Error::new(
             ErrorCode::BinaryGlibcTooNew,
             format!(
-                "`{program}` needs glibc {needs}, and this server has {glibc}. Build it on a \
-                 system that is not newer than the server, or as a static program, for example \
+                "`{program}` needs glibc {needs}, and {place} has {glibc}. Build it on a \
+                 system that is not newer, or as a static program, for example \
                  for `{}-unknown-linux-musl`",
                 sandbox.arch
             ),
@@ -260,7 +300,7 @@ fn judge(path: &str, facts: &ElfFacts, sandbox: &Sandbox<'_>) -> Result<()> {
     let missing: Vec<&String> = facts
         .needed
         .iter()
-        .filter(|name| !elf::sandbox_has_library(sandbox.root, sandbox.arch, name))
+        .filter(|name| !sandbox.libraries.has(sandbox.arch, name))
         .collect();
     if missing.is_empty() {
         return Ok(());
@@ -274,12 +314,17 @@ fn judge(path: &str, facts: &ElfFacts, sandbox: &Sandbox<'_>) -> Result<()> {
     if missing.len() > SHOWN_LIBRARIES {
         names.push_str(&format!(" and {} more", missing.len() - SHOWN_LIBRARIES));
     }
+    let known = if sandbox.libraries.cut() {
+        ", as far as is known: it has more libraries than the Hub reads"
+    } else {
+        ""
+    };
     Err(Error::new(
         ErrorCode::BinaryLibraryMissing,
         format!(
-            "`{program}` needs libraries that this server does not have: {names}. A library in \
-             the bundle beside the program is not found. Link them into the program, or ask the \
-             operator to install them"
+            "`{program}` needs libraries that {place} does not have{known}: {names}. A library \
+             in the bundle beside the program is not found. Link them into the program, or ask \
+             the operator to install them"
         ),
     ))
 }
@@ -337,7 +382,7 @@ impl EnvBuilder {
     /// What an instance of this backend finds: the host's own system.
     fn sandbox(&self) -> Sandbox<'_> {
         Sandbox {
-            root: Path::new("/"),
+            libraries: Libraries::Root(Path::new("/")),
             arch: &self.platform.arch,
             libc: self.platform.libc.as_ref(),
         }
@@ -356,6 +401,7 @@ impl EnvBuilder {
         plan: &EnvironmentPlan,
         bundle_dir: &Path,
         space_id: SpaceId,
+        image: Option<&str>,
     ) -> Result<EnvironmentSpec> {
         let EnvironmentPlan::PrebuiltBinary { path, checked } = plan else {
             return Err(Error::new(
@@ -383,7 +429,7 @@ impl EnvBuilder {
             repositories: &[],
             tool_version: TOOL_VERSION,
             private_space_id: Some(space_id),
-            image: None,
+            image,
             rust: Some(RustKey {
                 libc: &libc,
                 source: "",
@@ -407,7 +453,7 @@ impl EnvBuilder {
             private_space_id: Some(space_id),
             steps: Vec::new(),
             bundle: Some(bundle_dir.to_path_buf()),
-            image: None,
+            image: image.map(str::to_owned),
             before_replacing: None,
             taking_up: None,
             rust: None,
@@ -497,7 +543,7 @@ pub(super) async fn copy_prebuilt(
         let (platform, lease) = (builder.platform.clone(), lease.clone());
         move || {
             let sandbox = Sandbox {
-                root: Path::new("/"),
+                libraries: Libraries::Root(Path::new("/")),
                 arch: &platform.arch,
                 libc: platform.libc.as_ref(),
             };

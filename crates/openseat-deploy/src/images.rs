@@ -143,6 +143,7 @@ pub fn use_of(row: &ImageRow) -> ImageUse {
         interpreters: interpreters_of(row),
         tools: tools_of(row),
         r_platform: row.r_platform.clone(),
+        programs: None,
     }
 }
 

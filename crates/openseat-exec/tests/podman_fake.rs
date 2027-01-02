@@ -6442,6 +6442,7 @@ async fn planned(
         interpreters: found.interpreters.clone(),
         tools: found.tools.clone(),
         r_platform: None,
+        programs: None,
     };
     let plan = openseat_types::plan::EnvironmentPlan::PythonUv {
         lockfile: "uv.lock".into(),
@@ -6653,6 +6654,7 @@ async fn a_rust_plan_is_refused_on_podman_at_plan() {
         interpreters: Default::default(),
         tools: BTreeMap::new(),
         r_platform: None,
+        programs: None,
     };
     let creates = place.fake.bodies().len();
     let e = backend
@@ -6733,6 +6735,7 @@ async fn plans_without_an_image_and_r_are_refused() {
         interpreters: Default::default(),
         tools: BTreeMap::new(),
         r_platform: None,
+        programs: None,
     };
     let r = openseat_types::plan::EnvironmentPlan::RRenv {
         lockfile: "renv.lock".into(),
@@ -7438,6 +7441,7 @@ async fn build_steps_are_refused_at_plan() {
         interpreters: found.interpreters.clone(),
         tools: found.tools.clone(),
         r_platform: None,
+        programs: None,
     };
     let plan = openseat_types::plan::EnvironmentPlan::PythonUv {
         lockfile: "uv.lock".into(),
@@ -11653,10 +11657,20 @@ async fn rust_added_to_a_recorded_image_is_examined_and_offered() {
         ["1.97"]
     );
     let id = backend.images().await.unwrap()[0].id.clone().unwrap();
+    // What a plan takes is what was found, by the id alone.
+    let known = backend.known_programs(&id).unwrap().unwrap();
+    assert_eq!(known.usable()[0].release, "1.97.0");
+    assert_eq!(backend.known_programs(&"b".repeat(64)).unwrap(), None);
     let file = place
         .root
         .path()
         .join(format!("hub-data/podman-images/{id}.programs.json"));
+    // Nothing is taken of a look by another release.
+    let text = std::fs::read_to_string(&file).unwrap();
+    let older = text.replace("programs\\\":1", "programs\\\":0");
+    assert_ne!(older, text);
+    std::fs::write(&file, older).unwrap();
+    assert_eq!(backend.known_programs(&id).unwrap(), None);
     std::fs::write(&file, b"{").unwrap();
     backend.images().await.unwrap();
     assert_eq!(tests_of(&place), (1, 2));
@@ -11776,6 +11790,7 @@ async fn a_toolchain_that_was_slow_once_is_not_held_against_the_image() {
     assert!(listed[0].problems[0].contains("10 s"), "{listed:?}");
     let id = listed[0].id.clone().unwrap();
     backend.programs_of(&id).await.unwrap();
+    assert!(backend.known_programs(&id).unwrap().is_some());
     assert_eq!(tests_of(&place), (1, 1));
     let dir = place.root.path().join("hub-data/podman-images");
     assert!(!dir.join(format!("{id}.programs.json")).exists());

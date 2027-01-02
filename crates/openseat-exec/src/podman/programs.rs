@@ -113,6 +113,23 @@ impl ImagePrograms {
                 .any(|t| t.found.as_ref().is_err_and(|failure| failure.undecided))
     }
 
+    /// The toolchains a build can use.
+    pub fn usable(&self) -> Vec<Toolchain> {
+        if self.linker.is_none() || !self.cargo_config.is_empty() {
+            return Vec::new();
+        }
+        self.toolchains
+            .iter()
+            .filter_map(|toolchain| toolchain.found.clone().ok())
+            .collect()
+    }
+
+    /// Whether it was found as this release looks, on this host.
+    pub fn is_current(&self) -> bool {
+        let listed: Vec<Interpreter> = self.toolchains.iter().map(|t| t.listed.clone()).collect();
+        self.inputs == inputs(&listed, std::env::consts::ARCH)
+    }
+
     pub fn offer(&self) -> Offer {
         let mut offer = Offer::default();
         if self.toolchains.is_empty() {
@@ -137,17 +154,22 @@ impl ImagePrograms {
                 files.join(", ")
             ));
         }
-        let builds = offer.problems.is_empty();
+        offer.usable = self
+            .usable()
+            .into_iter()
+            .map(|toolchain| Interpreter {
+                version: toolchain.listed,
+                path: toolchain.cargo,
+            })
+            .collect();
         for toolchain in &self.toolchains {
-            match &toolchain.found {
-                Ok(_) if builds => offer.usable.push(toolchain.listed.clone()),
-                Ok(_) => {}
-                Err(failure) => offer.problems.push(format!(
+            if let Err(failure) = &toolchain.found {
+                offer.problems.push(format!(
                     "the Rust toolchain `{}` cannot be used{}: {}",
                     toolchain.listed.version,
                     if failure.undecided { " now" } else { "" },
                     failure.why
-                )),
+                ));
             }
         }
         if !self.certificates {

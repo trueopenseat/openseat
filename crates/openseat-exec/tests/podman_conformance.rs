@@ -596,6 +596,7 @@ async fn images_and_a_python_build_on_the_real_podman() {
         interpreters: image.interpreters.clone(),
         tools: image.tools.clone(),
         r_platform: None,
+        programs: None,
     };
     let plan = openseat_types::plan::EnvironmentPlan::PythonUv {
         lockfile: "uv.lock".into(),

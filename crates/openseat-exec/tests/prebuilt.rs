@@ -8,10 +8,11 @@ mod toolchain;
 
 use elf_craft::{Craft, craft, crafted, put};
 use openseat_exec::backend::{EnvKind, Environments, LogSink};
-use openseat_exec::env::prebuilt::{Sandbox, check_binary};
+use openseat_exec::env::prebuilt::{Libraries, Sandbox, check_binary};
 use openseat_exec::env::{
     BuildJob, BuildOutcome, BuildRunner, BuildSettings, EnvBuilder, Libc, Platform, RECORD_FILE,
 };
+use openseat_exec::podman::programs::ImagePrograms;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::SpaceId;
 use openseat_types::paths::Layout;
@@ -61,15 +62,50 @@ fn check(bytes: &[u8]) -> Result<CheckedBinary> {
     check_in(bundle.path(), BIN, MAX)
 }
 
+/// An image that has what [`sandbox_root`] has.
+fn sandbox_image() -> ImagePrograms {
+    ImagePrograms {
+        id: "a".repeat(64),
+        inputs: String::new(),
+        toolchains: Vec::new(),
+        linker: None,
+        libc: Some(glibc("2.39")),
+        libraries: ["ld-linux-x86-64.so.2", "libc.so.6", "libm.so.6"]
+            .map(str::to_owned)
+            .into(),
+        libraries_cut: false,
+        libraries_late: false,
+        loader: true,
+        cargo_config: Vec::new(),
+        certificates: false,
+    }
+}
+
+/// Every file is judged against the root and against the image: the same
+/// answer, but for the place a refusal names.
 fn check_in(bundle: &Path, path: &str, max: u64) -> Result<CheckedBinary> {
     let root = sandbox_root();
+    let image = sandbox_image();
     let libc = glibc("2.39");
-    let sandbox = Sandbox {
-        root: root.path(),
+    let sandbox = |libraries| Sandbox {
+        libraries,
         arch: "x86_64",
         libc: Some(&libc),
     };
-    check_binary(bundle, path, max, &sandbox)
+    let on_root = check_binary(bundle, path, max, &sandbox(Libraries::Root(root.path())));
+    let on_image = check_binary(bundle, path, max, &sandbox(Libraries::Image(&image)));
+    match (&on_root, &on_image) {
+        (Ok(one), Ok(other)) => assert_eq!(one, other),
+        (Err(one), Err(other)) => {
+            assert_eq!(one.code, other.code);
+            assert_eq!(
+                one.message,
+                other.message.replace("the image", "this server")
+            );
+        }
+        _ => panic!("{on_root:?} and {on_image:?}"),
+    }
+    on_root
 }
 
 fn refused(result: Result<CheckedBinary>, code: ErrorCode, says: &[&str]) -> Error {
@@ -240,7 +276,7 @@ fn a_server_without_the_loader_or_glibc_takes_static_programs_only() {
         (empty.path(), Some(&known)),
     ] {
         let sandbox = Sandbox {
-            root,
+            libraries: Libraries::Root(root),
             arch: "x86_64",
             libc,
         };
@@ -251,6 +287,49 @@ fn a_server_without_the_loader_or_glibc_takes_static_programs_only() {
         );
         check_binary(bundle.path(), "static", MAX, &sandbox).unwrap();
     }
+}
+
+/// A dynamic program does not run in an image without glibc or its loader
+/// (one with musl); a static one does. An image whose libraries are not all
+/// known says so.
+#[test]
+fn an_uploaded_program_is_judged_against_the_image() {
+    let bundle = tempfile::tempdir().unwrap();
+    write(bundle.path(), "dynamic", &craft(&Craft::x86_64_dyn()));
+    write(bundle.path(), "static", &craft(&Craft::x86_64_exec()));
+    let ssl = Craft {
+        needed: &["libc.so.6", "libssl.so.3"],
+        ..Craft::x86_64_dyn()
+    };
+    write(bundle.path(), "ssl", &craft(&ssl));
+    let on = |image: &ImagePrograms, path: &str| {
+        let sandbox = Sandbox {
+            libraries: Libraries::Image(image),
+            arch: "x86_64",
+            libc: image.libc.as_ref(),
+        };
+        check_binary(bundle.path(), path, MAX, &sandbox)
+    };
+    let mut musl = sandbox_image();
+    musl.libc = None;
+    let mut no_loader = sandbox_image();
+    no_loader.loader = false;
+    for image in [&musl, &no_loader] {
+        refused(
+            on(image, "dynamic"),
+            ErrorCode::BinaryLibcUnsupported,
+            &["the image does not have"],
+        );
+        on(image, "static").unwrap();
+    }
+    let mut image = sandbox_image();
+    let missing = ErrorCode::BinaryLibraryMissing;
+    let e = refused(on(&image, "ssl"), missing, &["the image", "libssl.so.3"]);
+    assert!(!e.message.contains("as far as is known"), "{e}");
+    image.libraries_cut = true;
+    refused(on(&image, "ssl"), missing, &["as far as is known"]);
+    image.libraries.insert("libssl.so.3".into());
+    on(&image, "ssl").unwrap();
 }
 
 #[test]

@@ -592,6 +592,7 @@ mod tests {
             interpreters: Default::default(),
             tools: Default::default(),
             r_platform: None,
+            programs: None,
         };
         let plan = EnvironmentPlan::PythonUv {
             lockfile: "uv.lock".into(),

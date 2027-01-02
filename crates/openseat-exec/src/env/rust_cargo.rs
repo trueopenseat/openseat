@@ -240,6 +240,15 @@ impl EnvBuilder {
         {
             return Ok(found.clone());
         }
+        if self.toolchains_given {
+            return Err(Error::new(
+                ErrorCode::RestoreInterpreterUnavailable,
+                format!(
+                    "the Rust toolchain `{}` is not one of the image's",
+                    listed.version
+                ),
+            ));
+        }
         let mut found = toolchain::probe(&listed.path).map_err(|why| {
             Error::new(
                 ErrorCode::RestoreInterpreterUnavailable,
@@ -265,6 +274,7 @@ impl EnvBuilder {
         plan: &EnvironmentPlan,
         bundle_dir: &Path,
         space_id: SpaceId,
+        image: Option<&str>,
         cache: Option<BuildCache>,
     ) -> Result<EnvironmentSpec> {
         let EnvironmentPlan::RustCargo {
@@ -349,10 +359,25 @@ impl EnvBuilder {
         };
         let hosts = lock.check(&repos, vendor.is_some())?;
         if vendor.is_none() && !self.secrets_kept {
-            refuse_private_registry(&lock, &self.settings.cargo_registries)?;
+            refuse_private_registry(
+                &lock,
+                &self.settings.cargo_registries,
+                &self.settings.backend,
+            )?;
         }
 
-        let listed = super::interpreters::match_toolchain(rust.as_deref(), &self.settings.rust)?;
+        let listed = super::interpreters::match_toolchain(rust.as_deref(), &self.settings.rust)
+            .map_err(|e| match image {
+                // The host's toolchains are not meant.
+                Some(_) => Error {
+                    message: e.message.replace(
+                        "add it to `interpreters` in the server configuration",
+                        "add it to the image, and to `rust` of its `[[images]]` entry",
+                    ),
+                    ..e
+                },
+                None => e,
+            })?;
         let toolchain = self.probed_toolchain(&listed)?;
         if lock.needs_cargo_178() && major_minor(&toolchain.release).is_some_and(|v| v < (1, 78)) {
             return Err(Error::new(
@@ -419,7 +444,7 @@ impl EnvBuilder {
             repositories: &registries,
             tool_version: &toolchain.verbose,
             private_space_id: Some(space_id),
-            image: None,
+            image,
             rust: Some(RustKey {
                 libc: &libc,
                 source: &source,
@@ -439,7 +464,7 @@ impl EnvBuilder {
             private_space_id: Some(space_id),
             steps: Vec::new(),
             bundle: Some(bundle_dir.to_path_buf()),
-            image: None,
+            image: image.map(str::to_owned),
             before_replacing: None,
             taking_up: None,
             rust: Some(RustSpec {
@@ -658,14 +683,23 @@ pub struct CargoConfig<'a> {
     pub registries: &'a [CargoRegistry],
 }
 
-/// Refuses a lockfile that uses a registry with a token, for a backend that
-/// cannot keep the token from the build's code.
-fn refuse_private_registry(lock: &cargo_lock::CargoLock, listed: &[CargoRegistry]) -> Result<()> {
+/// Refuses a lockfile that uses a registry with a token, for a backend
+/// of `kind` that cannot keep the token from the build's code, or cannot give
+/// it to the build at all.
+fn refuse_private_registry(
+    lock: &cargo_lock::CargoLock,
+    listed: &[CargoRegistry],
+    kind: &str,
+) -> Result<()> {
+    let why = match kind {
+        "podman" => "has no way to give one to a build",
+        _ => "cannot keep it from the build's code",
+    };
     match lock.used_registries(listed).iter().find(|r| r.token) {
         Some(registry) => Err(Error::new(
             ErrorCode::RestorePrivateRegistryUnsupported,
             format!(
-                "the registry `{}` needs a token, and a `process` backend cannot keep it from the build's code; deploy on a `systemd` backend, or vendor the dependencies",
+                "the registry `{}` needs a token, and a `{kind}` backend {why}; deploy on a `systemd` backend, or vendor the dependencies",
                 registry.name
             ),
         )),
@@ -1425,7 +1459,7 @@ async fn build_once(
     let git_sources = lock.git_sources();
     let used_registries = lock.used_registries(&settings.cargo_registries);
     if rust.vendor.is_none() && !runner.keeps_secrets_from_builds() {
-        refuse_private_registry(&lock, &settings.cargo_registries)?;
+        refuse_private_registry(&lock, &settings.cargo_registries, &settings.backend)?;
     }
 
     let dirs = Scratch::of(build_dir);
@@ -2095,6 +2129,7 @@ mod tests {
     use super::*;
     use crate::env::toolchain::tests::fake_toolchain;
     use crate::env::{BuildSettings, Libc};
+    use crate::podman::programs::ImagePrograms;
     use openseat_types::paths::Layout;
     use std::path::PathBuf;
 
@@ -3451,6 +3486,252 @@ mod tests {
         make(mirror, index, &[443])
             .plan(&plan(), &root, space())
             .unwrap();
+    }
+
+    /// What an examined image has: a toolchain whose programs are not on this
+    /// host, and a glibc of its own.
+    fn image_with(change: impl Fn(&mut ImagePrograms)) -> crate::backend::ImageUse {
+        let cargo = Path::new("/opt/rust/bin/cargo");
+        let listed = openseat_types::config::Interpreter {
+            version: "1.97".into(),
+            path: cargo.into(),
+        };
+        let mut toolchain =
+            toolchain::toolchain_of(cargo, "cargo 1.97.0", toolchain::tests::RUSTC_VV).unwrap();
+        toolchain.listed = "1.97".into();
+        let mut programs = ImagePrograms {
+            id: "a".repeat(64),
+            inputs: crate::podman::programs::inputs(
+                std::slice::from_ref(&listed),
+                std::env::consts::ARCH,
+            ),
+            toolchains: vec![crate::podman::programs::FoundToolchain {
+                listed,
+                found: Ok(toolchain),
+            }],
+            linker: Some("/usr/bin/cc".into()),
+            libc: platform("2.41").libc,
+            libraries: BTreeSet::new(),
+            libraries_cut: false,
+            libraries_late: false,
+            loader: true,
+            cargo_config: Vec::new(),
+            certificates: true,
+        };
+        change(&mut programs);
+        crate::backend::ImageUse {
+            backend: "containers".into(),
+            id: programs.id.clone(),
+            platform: Platform {
+                libc: None,
+                ..platform("2.41")
+            },
+            interpreters: openseat_types::config::InterpretersConfig {
+                python: vec![openseat_types::config::Interpreter {
+                    version: "3.13.1".into(),
+                    path: "/usr/bin/python3.13".into(),
+                }],
+                ..Default::default()
+            },
+            tools: [("uv".to_owned(), PathBuf::from("/opt/uv"))].into(),
+            r_platform: None,
+            programs: Some(std::sync::Arc::new(programs)),
+        }
+    }
+
+    fn in_image(
+        settings: &BuildSettings,
+        plan: &EnvironmentPlan,
+        bundle: &Path,
+        image: &crate::backend::ImageUse,
+    ) -> Result<EnvironmentSpec> {
+        let layout = Layout::new(bundle.join("data"), bundle.join("run"));
+        crate::env::plan_on_image(&layout, settings, plan, bundle, space(), &[], "b", image)
+    }
+
+    fn podman_settings() -> BuildSettings {
+        BuildSettings {
+            backend: "podman".into(),
+            ..BuildSettings::default()
+        }
+    }
+
+    /// The image's id, its rustc and its glibc are each in the key, and the
+    /// environment says which image it is for. Nothing of the host is: its
+    /// toolchain is listed here under the same version, and would say that it
+    /// was run.
+    #[test]
+    fn a_rust_plan_in_an_image_has_the_image_and_its_toolchain_in_its_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        let ran = tmp.path().join("ran");
+        let host = tmp.path().join("host");
+        fake_toolchain(&host, "1.97.5");
+        for name in ["cargo", "rustc"] {
+            let program = host.join("bin").join(name);
+            let text = std::fs::read_to_string(&program).unwrap();
+            let marked = text.replacen('\n', &format!("\necho x >> {}\n", ran.display()), 1);
+            std::fs::write(&program, marked).unwrap();
+        }
+        let mut settings = podman_settings();
+        settings.rust = vec![Interpreter {
+            version: "1.97.5".into(),
+            path: host.join("bin/cargo"),
+        }];
+        let image = image_with(|_| {});
+        let spec = in_image(&settings, &plan(), &root, &image).unwrap();
+        assert_eq!(spec.image.as_deref(), Some(image.id.as_str()));
+        assert_eq!(spec.interpreter.path, Path::new("/opt/rust/bin/cargo"));
+        let rust = spec.rust.as_ref().unwrap();
+        assert_eq!(rust.toolchain.release, "1.97.0");
+        // The same facts are the same key, whatever the host lists.
+        let again = in_image(&podman_settings(), &plan(), &root, &image).unwrap();
+        assert_eq!(again.key, spec.key);
+        let verbose = image_with(|p| {
+            if let Ok(toolchain) = &mut p.toolchains[0].found {
+                toolchain.verbose.push_str("LLVM version: 99\n");
+            }
+        });
+        let others = [
+            image_with(|p| p.id = "b".repeat(64)),
+            verbose,
+            image_with(|p| p.libc = platform("2.42").libc),
+            image_with(|p| p.libc = None),
+        ];
+        let mut keys = BTreeSet::from([spec.key]);
+        for other in &others {
+            keys.insert(in_image(&settings, &plan(), &root, other).unwrap().key);
+        }
+        assert_eq!(keys.len(), 5);
+        // A version only the host has is not there, and the message does not
+        // send the operator to the host's list.
+        let asked = with(|p| {
+            if let EnvironmentPlan::RustCargo { rust, .. } = p {
+                *rust = Some("1.98".into());
+            }
+        });
+        let e = in_image(&settings, &asked, &root, &image).unwrap_err();
+        assert_eq!(e.code, ErrorCode::RestoreInterpreterUnavailable);
+        assert!(
+            e.message.contains("`[[images]]`") && !e.message.contains("`interpreters`"),
+            "{e}"
+        );
+        assert!(!ran.exists(), "a program of the host was run");
+    }
+
+    /// G-6: what an image has for programs is in no key of another kind.
+    /// Mutation caught: the C library passed to the Python key.
+    #[test]
+    fn a_python_key_in_an_image_is_what_it_was() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/uv");
+        let flask = EnvironmentPlan::PythonUv {
+            lockfile: "uv.lock".into(),
+            python: Some("3.13".into()),
+        };
+        let settings = podman_settings();
+        let examined = image_with(|_| {});
+        let mut not_examined = examined.clone();
+        not_examined.programs = None;
+        let spec = in_image(&settings, &flask, &fixtures, &examined).unwrap();
+        let before = in_image(&settings, &flask, &fixtures, &not_examined).unwrap();
+        assert_eq!(spec.key, before.key);
+        let text = std::fs::read(fixtures.join("uv.lock")).unwrap();
+        let mut hosts = settings.allowed_hosts.clone();
+        hosts.sort();
+        let count = hosts.len().to_string();
+        let (lock, id) = (hex(&Sha256::digest(text)), "a".repeat(64));
+        // The parts of the release before, written out.
+        let mut parts = vec![
+            ("openseat-env", "1"),
+            ("kind", "python_uv/uv.lock"),
+            ("procedure", "1"),
+            ("lockfile", &lock),
+            ("interpreter.version", "3.13.1"),
+            ("interpreter.path", "/usr/bin/python3.13"),
+            ("platform.os", "ubuntu"),
+            ("platform.os_version", "24.04"),
+            ("platform.arch", "x86_64"),
+            ("platform.image", &id),
+            ("backend", "podman"),
+            ("cache.strategy", "none"),
+            ("cache.scope", "private"),
+            ("cache.generation", "0"),
+            ("repositories", &count),
+        ];
+        parts.extend(hosts.iter().map(|host| ("repository", host.as_str())));
+        parts.extend([("tool", "uv of the image, at /opt/uv/uv"), ("space", "")]);
+        assert_eq!(spec.key, recorded(&parts));
+    }
+
+    #[test]
+    fn an_image_that_was_not_examined_refuses_and_does_not_guess() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        let settings = podman_settings();
+        let uploaded = EnvironmentPlan::PrebuiltBinary {
+            path: "dist/hello".into(),
+            checked: Some(openseat_types::plan::CheckedBinary {
+                sha256: "c".repeat(64),
+                size: 1,
+                arch: "x86_64".into(),
+                linking: "static".into(),
+                glibc: None,
+            }),
+        };
+        let mut image = image_with(|_| {});
+        let spec = in_image(&settings, &uploaded, &root, &image).unwrap();
+        assert_eq!(spec.image.as_deref(), Some(image.id.as_str()));
+        let other = image_with(|p| p.libc = None);
+        let elsewhere = in_image(&settings, &uploaded, &root, &other).unwrap();
+        assert_ne!(elsewhere.key, spec.key);
+        image.programs = None;
+        for plan in [&plan(), &uploaded] {
+            let e = in_image(&settings, plan, &root, &image).unwrap_err();
+            assert_eq!(e.code, ErrorCode::BackendRuntimeUnavailable, "{e}");
+            assert!(e.message.contains("not known"), "{e}");
+        }
+        // An uploaded program needs no toolchain; a Rust project is told why
+        // there is none.
+        let unusable = ErrorCode::RestoreInterpreterUnavailable;
+        for (image, says) in [
+            (image_with(|p| p.toolchains.clear()), "adds `rust`"),
+            (image_with(|p| p.linker = None), "no C linker"),
+            (
+                image_with(|p| p.cargo_config = vec!["/.cargo/config".into()]),
+                "`/.cargo/config`",
+            ),
+        ] {
+            in_image(&settings, &uploaded, &root, &image).unwrap();
+            let e = in_image(&settings, &plan(), &root, &image).unwrap_err();
+            assert_eq!(e.code, unusable, "{e}");
+            assert!(e.message.contains(says), "{e}");
+        }
+    }
+
+    /// P10: nothing on a `podman` backend could give the token to the fetch.
+    #[test]
+    fn a_registry_with_a_token_is_refused_and_a_vendored_project_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        std::fs::write(root.join("Cargo.lock"), VENDOR_LOCK).unwrap();
+        std::fs::create_dir_all(root.join("vendor")).unwrap();
+        let mut settings = podman_settings();
+        settings.cargo_registries = corp_with_token();
+        settings.allowed_hosts = vec![
+            "index.crates.io".into(),
+            "static.crates.io".into(),
+            "cargo.example.test".into(),
+            "git.example.test".into(),
+        ];
+        let image = image_with(|_| {});
+        let e = in_image(&settings, &plan(), &root, &image).unwrap_err();
+        assert_eq!(e.code, ErrorCode::RestorePrivateRegistryUnsupported);
+        assert!(e.message.contains("a `podman` backend has no way"), "{e}");
+        assert!(!e.message.contains("process"), "{e}");
+        let vendored = with(|p| set_vendor(p, "vendor"));
+        in_image(&settings, &vendored, &root, &image).unwrap();
+        settings.cargo_registries = corp();
+        in_image(&settings, &plan(), &root, &image).unwrap();
     }
 
     #[test]

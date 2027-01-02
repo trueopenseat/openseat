@@ -1657,6 +1657,11 @@ impl BuildSlots {
 /// in the key, and uv is the image's own (its tool `uv`, whose version the
 /// image's id fixes). Then the plan's steps ([`with_steps`]).
 ///
+/// A Rust program and an uploaded one take the toolchains and the C library
+/// from `image.programs`, and nothing of the host; without it they are refused
+/// (RS10). Their platform has the image's C library, and no other kind's has:
+/// its keys are what they were.
+///
 /// A Python environment in an image without the tool `uv` is refused
 /// with `backend.image_unusable`.
 #[allow(clippy::too_many_arguments)]
@@ -1697,9 +1702,42 @@ pub fn plan_on_image(
         }
         (_, None) => String::new(),
     };
-    let builder = EnvBuilder::with_platform(layout.clone(), settings, image.platform.clone())
-        .with_uv_version(uv_version);
     refuse_steps_for_programs(plan, steps)?;
+    let mut platform = image.platform.clone();
+    let mut toolchains = None;
+    if let EnvironmentPlan::RustCargo { .. } | EnvironmentPlan::PrebuiltBinary { .. } = plan {
+        let programs = image.programs.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::BackendRuntimeUnavailable,
+                "it is not known what the image has for programs: its self-test was not run, or \
+                 did not decide it. Deploy again; `openseat-hub check` says what it finds",
+            )
+        })?;
+        platform.libc = programs.libc.clone();
+        let usable = programs.usable();
+        if matches!(plan, EnvironmentPlan::RustCargo { .. }) && usable.is_empty() {
+            let problems = programs.offer().problems;
+            return Err(Error::new(
+                ErrorCode::RestoreInterpreterUnavailable,
+                if problems.is_empty() {
+                    "the image has no Rust toolchain: the operator adds `rust` to its \
+                     `[[images]]` entry"
+                        .to_owned()
+                } else {
+                    format!(
+                        "the image has no Rust toolchain that can be used: {}",
+                        problems.join("; ")
+                    )
+                },
+            ));
+        }
+        toolchains = Some(usable);
+    }
+    let mut builder =
+        EnvBuilder::with_platform(layout.clone(), settings, platform).with_uv_version(uv_version);
+    if let Some(toolchains) = toolchains {
+        builder = builder.with_toolchains(toolchains);
+    }
     let spec = builder.plan_in_image(plan, bundle_dir, space, &image.id)?;
     Ok(with_steps(spec, steps, bundle_dir, bundle))
 }
@@ -1717,6 +1755,8 @@ pub struct EnvBuilder {
     uv_version: OnceLock<String>,
     /// The Rust toolchains probed so far, by the path of their `cargo`.
     toolchains: Mutex<HashMap<PathBuf, toolchain::Toolchain>>,
+    /// Whether they are all there are ([`EnvBuilder::with_toolchains`]).
+    toolchains_given: bool,
     /// How many builds actually ran, for tests of reuse.
     builds_run: AtomicU64,
     /// Whether this backend's builds run where their code cannot read a
@@ -1753,6 +1793,7 @@ impl EnvBuilder {
             building: Mutex::new(HashMap::new()),
             uv_version: OnceLock::new(),
             toolchains: Mutex::new(HashMap::new()),
+            toolchains_given: false,
             builds_run: AtomicU64::new(0),
             secrets_kept: false,
         }
@@ -1772,6 +1813,28 @@ impl EnvBuilder {
     #[must_use]
     pub fn with_uv_version(self, version: String) -> Self {
         let _ = self.uv_version.set(version);
+        self
+    }
+
+    /// The builder with the Rust toolchains of an image, already probed there:
+    /// `interpreters.rust` of the host is not looked at, and none of its
+    /// programs is run.
+    #[must_use]
+    pub fn with_toolchains(mut self, found: Vec<toolchain::Toolchain>) -> Self {
+        self.settings.rust = found
+            .iter()
+            .map(|toolchain| crate::backend::Interpreter {
+                version: toolchain.listed.clone(),
+                path: toolchain.cargo.clone(),
+            })
+            .collect();
+        self.toolchains = Mutex::new(
+            found
+                .into_iter()
+                .map(|toolchain| (toolchain.cargo.clone(), toolchain))
+                .collect(),
+        );
+        self.toolchains_given = true;
         self
     }
 
@@ -1877,25 +1940,25 @@ impl EnvBuilder {
         let (lockfile_name, wanted, expect_r) = match plan {
             EnvironmentPlan::PythonUv { lockfile, python } => (lockfile, python, false),
             EnvironmentPlan::RRenv { lockfile, r } => (lockfile, r, true),
-            // A Rust environment is never in an image and is private to
-            // its space; it plans in its own module.
+            // A Rust environment is private to its space; it plans in its
+            // own module. In an image only with what was found there.
             EnvironmentPlan::RustCargo { .. } => {
-                if image.is_some() {
+                if image.is_some() && !self.toolchains_given {
                     return Err(Error::new(
                         ErrorCode::PlanToolUnavailable,
                         "a Rust environment is not built in an image in this release. Deploy it on a `systemd` or `process` backend",
                     ));
                 }
-                return self.plan_rust(plan, bundle_dir, space_id, cache);
+                return self.plan_rust(plan, bundle_dir, space_id, image, cache);
             }
-            // Nor is an uploaded program: it is copied from the bundle.
+            // So is an uploaded program: it is copied from the bundle.
             EnvironmentPlan::PrebuiltBinary { .. } => {
-                if image.is_some() {
+                if image.is_some() && !self.toolchains_given {
                     return Err(uploaded_program_refused());
                 }
-                return self.plan_prebuilt(plan, bundle_dir, space_id);
+                return self.plan_prebuilt(plan, bundle_dir, space_id, image);
             }
-            // An Elixir one is as a Rust one is.
+            // An Elixir one is never in an image.
             EnvironmentPlan::ElixirMix { .. } => {
                 if image.is_some() {
                     return Err(Error::new(

@@ -461,6 +461,7 @@ async fn a_rust_plan_is_refused_on_kubernetes_at_plan() {
         interpreters: Default::default(),
         tools: Default::default(),
         r_platform: None,
+        programs: None,
     };
     let said = |e: openseat_types::error::Error| {
         assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{e}");

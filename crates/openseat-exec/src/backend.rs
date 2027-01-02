@@ -848,6 +848,10 @@ pub struct ImageUse {
     pub interpreters: openseat_types::config::InterpretersConfig,
     pub tools: std::collections::BTreeMap<String, PathBuf>,
     pub r_platform: Option<String>,
+    /// What the image has for programs (RS10). The backend fills it in from
+    /// what it knows of the id, never the caller; `None`: it was not examined,
+    /// or the kind has no such examination.
+    pub programs: Option<Arc<crate::podman::programs::ImagePrograms>>,
 }
 
 /// A check that nothing uses an environment that is to be built again in
