@@ -85,8 +85,14 @@ pub const FETCH_WAIT: Duration = Duration::from_secs(45 * 60);
 
 /// How long the CLI waits for the answer to a deployment that queues. The
 /// Hub's own limit follows its configuration, which the CLI does not know,
-/// and is shorter; this is for a connection that died unseen.
-pub const QUEUE_WAIT: Duration = Duration::from_secs(12 * 60 * 60);
+/// and is 40 minutes by default; this is for a connection that died unseen,
+/// since the HTTP library has no keep-alive of TCP.
+pub const QUEUE_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// What a deployment that queued adds when its answer did not come in time.
+const QUEUE_HINT: &str = "The deployment it waited for goes on. This one may have begun or not: \
+     `openseat events` lists the space's deployments, and `openseat deploy --follow <ID>` follows \
+     one. If it did not begin, deploy again.";
 
 /// How long the answer to a deployment's request may take.
 fn wait_for_deployment(request: &api::deployments::CreateDeployment) -> Wait {
@@ -318,6 +324,16 @@ impl Client {
         Failure::unreachable(format!("cannot reach the server at {}: {why}", self.server))
     }
 
+    /// The failure of a deployment that queued and got no answer in time.
+    fn queue_late(&self, e: &ureq::Error) -> Failure {
+        match self.transport(e) {
+            Failure::Unreachable(message) => {
+                Failure::unreachable(format!("{message}. {QUEUE_HINT}"))
+            }
+            other => other,
+        }
+    }
+
     /// The failure of an upload whose connection was reset or closed while
     /// it was sent. The Hub ends an upload that is too slow or too long
     /// with `408`; a client still sending may then see only the closed
@@ -444,6 +460,8 @@ impl Client {
         .map_err(|e| {
             if uploading && is_cut(&e) {
                 self.upload_cut(&e)
+            } else if long == Wait::Queue && matches!(e, ureq::Error::Timeout(_)) {
+                self.queue_late(&e)
             } else {
                 self.transport(&e)
             }
@@ -787,6 +805,32 @@ mod tests {
         let limit = |wait| agent(wait).config().timeouts().recv_response;
         assert_eq!(limit(Wait::Queue), Some(QUEUE_WAIT));
         assert_eq!(limit(Wait::Fetch), Some(FETCH_WAIT));
+        assert_eq!(QUEUE_WAIT, Duration::from_secs(2 * 60 * 60));
+    }
+
+    #[test]
+    fn a_deployment_that_queued_without_an_answer_says_how_to_go_on() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut client = Client::offline(&format!("http://127.0.0.1:{port}"), "0");
+        client.queue_agent = ureq::Agent::config_builder()
+            .timeout_recv_response(Some(Duration::from_millis(200)))
+            .build()
+            .into();
+        let asked = client.open(
+            Wait::Queue,
+            Method::Post,
+            "/api/v1/spaces/s/deployments",
+            Payload::Empty,
+            &[],
+            Auth::None,
+        );
+        let Err(Failure::Unreachable(message)) = asked else {
+            panic!("nobody answers");
+        };
+        for part in ["did not answer in time", "goes on", "--follow <ID>"] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
     }
 
     #[test]
