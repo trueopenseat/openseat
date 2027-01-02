@@ -91,10 +91,17 @@ async fn busy() -> Busy {
     // A deployment that builds.
     hub.backend.hold_prepare(true);
     let project = job_project("report");
+    let builds = hub.backend.prepares_begun();
     let begun = hub
         .begin(space.id, &script_files(&project, "print('two')\n"))
         .await;
     hub.until_state(begun.id, DeploymentState::Restoring).await;
+    // The state comes before the deployment's last reads of the store, which
+    // a test that takes a table away would make fail.
+    hub.until("the build is held", || async {
+        hub.backend.prepares_begun() > builds
+    })
+    .await;
     Busy {
         hub,
         space,
