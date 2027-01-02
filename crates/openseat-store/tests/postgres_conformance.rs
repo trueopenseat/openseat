@@ -2370,10 +2370,16 @@ async fn why_there_is_no_connection_is_told_apart() {
     let e = PgStore::open(&wrong, NOW).await.err().unwrap();
     assert!(e.to_string().contains("(SQLSTATE 28P01)"), "{e:?}");
 
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "ALTER ROLE {} CONNECTION LIMIT 0",
-        case.role
-    )))
+    sqlx::query("SELECT set_config('openseat.role', $1, false)")
+        .bind(&case.role)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "DO $$ BEGIN
+             EXECUTE format('ALTER ROLE %I CONNECTION LIMIT 0', current_setting('openseat.role'));
+         END $$",
+    )
     .execute(&mut admin)
     .await
     .unwrap();
@@ -5536,6 +5542,10 @@ fn no_query_is_built_at_run_time() {
                 "{at}: a leaked text"
             );
             assert!(!code.contains("concat!("), "{at}: concat!");
+            assert!(
+                !code.contains("AssertSqlSafe"),
+                "{at}: a text asserted to be safe"
+            );
             if code.trim_start().starts_with("use sqlx") {
                 for bare in ["query", "query_as", "query_scalar", "raw_sql"] {
                     let imported = code
@@ -5586,6 +5596,38 @@ fn no_query_is_built_at_run_time() {
             }
         }
     }
+}
+
+/// The store's own code says of a text made at run time that it is safe in
+/// three places only, each read for what goes into it: the two of
+/// `ident.rs`, and `built` of the SQLite code, whose parts are texts of the
+/// source.
+#[test]
+fn a_text_is_asserted_safe_in_the_known_places_only() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    let mut found = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let name = file.strip_prefix(&root).unwrap().to_string_lossy();
+        for line in text.lines() {
+            let code = line.split("//").next().unwrap_or("");
+            if code.contains("AssertSqlSafe") {
+                found.push(format!("{}: {}", name.replace('\\', "/"), code.trim()));
+            }
+        }
+    }
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            "ident.rs: sqlx::query(sqlx::AssertSqlSafe(built.0.as_str()))",
+            "ident.rs: sqlx::query(sqlx::AssertSqlSafe(built.0.as_str()))",
+            "sqlite/mod.rs: ) -> sqlx::AssertSqlSafe<String> {",
+            "sqlite/mod.rs: sqlx::AssertSqlSafe(text)",
+        ]
+    );
 }
 
 /// The texts of `src/postgres/` that are statements: every string literal
