@@ -53,6 +53,7 @@ pub fn job(inputs: &BuildInputs<'_>) -> Result<BuildJob> {
         bundle: None,
         disk_limit: None,
         watch: None,
+        cache: None,
         rust: None,
         elixir: None,
         build_id: inputs.spec.build_id,

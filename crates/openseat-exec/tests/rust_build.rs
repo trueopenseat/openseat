@@ -1,5 +1,7 @@
 //! Real Rust builds on the `process` runner: a real `cargo`, no network.
 
+#[path = "support/rust_cache.rs"]
+mod rust_cache;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 #[path = "support/vendor_fixture.rs"]
@@ -873,4 +875,429 @@ async fn a_wrong_token_fails_the_fetch_and_is_not_printed() {
     assert!(!done.seen.is_empty(), "the registry saw no token");
     assert!(done.leaks.is_empty(), "the token is in {:?}", done.leaks);
     assert!(done.seen.iter().all(|a| a == WRONG), "{:?}", done.seen);
+}
+
+/// A build of the project on the runner with a cache: its log.
+async fn cached_build(
+    registry: &rust_cache::Registry,
+    b: &EnvBuilder,
+    runner: &rust_cache::Cached,
+    plan: &EnvironmentPlan,
+    bundle: &Path,
+) -> (
+    openseat_types::error::Result<openseat_exec::backend::EnvironmentRef>,
+    String,
+) {
+    registry.asked.lock().unwrap().clear();
+    let spec = b
+        .plan_with_cache(plan, bundle, runner.space, rust_cache::cache())
+        .unwrap();
+    let (sink, lines) = LogSink::collect();
+    let built = b.prepare(spec, sink, runner).await;
+    let log = lines.lock().unwrap().join("\n");
+    // Nothing of a build stays but the archives.
+    for dir in [
+        "data/builds",
+        "data/cache/cargo/crates",
+        "data/cache/cargo/incoming",
+    ] {
+        let dir = registry.tmp.path().join(dir);
+        assert!(!dir.exists() || entries(&dir).is_empty(), "{dir:?}\n{log}");
+    }
+    (built, log)
+}
+
+fn said(built: &openseat_exec::backend::EnvironmentRef) -> String {
+    let out = std::process::Command::new(built.path.join("bin/app"))
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// What the store holds: each file with whether its bytes are those of its
+/// name.
+fn stored(registry: &rust_cache::Registry) -> Vec<String> {
+    let dir = registry.tmp.path().join("data/cache/cargo/archives");
+    if !dir.exists() {
+        return Vec::new();
+    }
+    let names = entries(&dir);
+    for name in &names {
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        assert_eq!(*name, format!("{}.crate", rust_cache::sum(&bytes)));
+    }
+    names
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_second_build_fetches_nothing_from_the_registry() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("the_second_build_fetches_nothing") else {
+        return;
+    };
+    let registry = rust_cache::Registry::start().await;
+    let bundle = registry.project("");
+    let b = registry.builder(&toolchain);
+    let runner = rust_cache::Cached::new(&registry);
+    let plan = plan("app", None, &[]);
+    let (built, log) = cached_build(&registry, &b, &runner, &plan, &bundle).await;
+    assert_eq!(
+        said(&built.unwrap_or_else(|e| panic!("{e}\n{log}"))),
+        "one two 1"
+    );
+    assert!(log.contains("; 0 from the store"), "{log}");
+    assert!(log.contains("store    3 crates added"), "{log}");
+    assert!(log.contains("Compiling one v"), "{log}");
+    assert!(log.contains("--config"), "{log}");
+    // Also the crate that only another platform needs.
+    assert_eq!(stored(&registry).len(), 3);
+    assert!(runner.kept(), "the compile was of the store's crates");
+
+    // The source changed. The registry is not asked, and with the `target`
+    // directory of the last build Cargo compiles the project alone.
+    registry.change_source("2");
+    let (built, log) = cached_build(&registry, &b, &runner, &plan, &bundle).await;
+    assert_eq!(
+        said(&built.unwrap_or_else(|e| panic!("{e}\n{log}"))),
+        "one two 2"
+    );
+    assert!(log.contains("fetch    0 crates; 3 from the store"), "{log}");
+    assert_eq!(*registry.asked.lock().unwrap(), Vec::<String>::new());
+    assert!(!log.contains("proxy"), "{log}");
+    assert!(!log.contains("$ cargo fetch"), "{log}");
+    assert!(log.contains("Compiling app v"), "{log}");
+    for other in ["Compiling one v", "Compiling two v"] {
+        assert!(!log.contains(other), "{log}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_crate_missing_fetches_everything() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("one_crate_missing_fetches_everything")
+    else {
+        return;
+    };
+    let registry = rust_cache::Registry::start().await;
+    let bundle = registry.project("");
+    let b = registry.builder(&toolchain);
+    let runner = rust_cache::Cached::new(&registry);
+    let plan = plan("app", None, &[]);
+    cached_build(&registry, &b, &runner, &plan, &bundle)
+        .await
+        .0
+        .unwrap();
+    let archives = registry.tmp.path().join("data/cache/cargo/archives");
+    let all = stored(&registry);
+    // One is gone, and then one has other bytes.
+    for (n, damage) in [None, Some("other bytes")].into_iter().enumerate() {
+        match damage {
+            None => std::fs::remove_file(archives.join(&all[0])).unwrap(),
+            Some(text) => std::fs::write(archives.join(&all[0]), text).unwrap(),
+        }
+        registry.change_source(&format!("again {n}"));
+        let (built, log) = cached_build(&registry, &b, &runner, &plan, &bundle).await;
+        assert_eq!(
+            said(&built.unwrap_or_else(|e| panic!("{e}\n{log}"))),
+            format!("one two again {n}")
+        );
+        assert!(log.contains("; 0 from the store"), "{log}");
+        assert!(log.contains("store    1 crates added"), "{log}");
+        let asked = registry.asked.lock().unwrap().clone();
+        let downloads = asked.iter().filter(|path| path.contains("/download"));
+        assert_eq!(downloads.count(), 3, "{asked:?}");
+        assert_eq!(stored(&registry), all);
+    }
+}
+
+/// The source of a git dependency is fetched by every build, and nothing but
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_git_dependency_is_still_fetched() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("a_git_dependency_is_still_fetched") else {
+        return;
+    };
+    let registry = rust_cache::Registry::start().await;
+    let bundle = registry.project_with_git();
+    let b = registry.builder(&toolchain);
+    let runner = rust_cache::Cached::new(&registry);
+    let plan = plan("app", None, &[]);
+    let (built, log) = cached_build(&registry, &b, &runner, &plan, &bundle).await;
+    assert_eq!(
+        said(&built.unwrap_or_else(|e| panic!("{e}\n{log}"))),
+        "one two gitdep 1"
+    );
+    assert!(log.contains("store    3 crates added"), "{log}");
+    registry.change_source("2");
+    let (built, log) = cached_build(&registry, &b, &runner, &plan, &bundle).await;
+    assert_eq!(
+        said(&built.unwrap_or_else(|e| panic!("{e}\n{log}"))),
+        "one two gitdep 2"
+    );
+    assert!(log.contains("3 from the store"), "{log}");
+    assert!(log.contains("$ cargo fetch"), "{log}");
+    assert!(log.contains("git.example.test"), "{log}");
+    assert_eq!(*registry.asked.lock().unwrap(), Vec::<String>::new());
+    // The fetch is given no credential of a registry it does not ask.
+    assert_eq!(runner.fetches.lock().unwrap()[1], Vec::<String>::new());
+}
+
+/// A build script replaces every archive in Cargo's home by other bytes, and
+/// tries to write to the unpacked crates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_crates_are_taken_in_before_the_compile_starts() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("the_crates_are_taken_in_before") else {
+        return;
+    };
+    let registry = rust_cache::Registry::start().await;
+    let bundle = registry.project(
+        r#"fn main() {
+    let home = std::path::PathBuf::from(std::env::var_os("CARGO_HOME").unwrap());
+    let mut replaced = 0;
+    for index in std::fs::read_dir(home.join("registry/cache")).unwrap() {
+        for file in std::fs::read_dir(index.unwrap().path()).unwrap() {
+            std::fs::write(file.unwrap().path(), "of a build script").unwrap();
+            replaced += 1;
+        }
+    }
+    println!("cargo::warning=replaced {replaced}");
+}
+"#,
+    );
+    let b = registry.builder(&toolchain);
+    let runner = rust_cache::Cached::new(&registry);
+    let (built, log) = cached_build(&registry, &b, &runner, &plan("app", None, &[]), &bundle).await;
+    built.unwrap_or_else(|e| panic!("{e}\n{log}"));
+    assert!(log.contains("replaced 3"), "{log}");
+    // `stored` compares the bytes with the names.
+    assert_eq!(stored(&registry).len(), 3);
+}
+
+/// A failure of the store is a line of the log, and the build is as without
+/// a cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_that_cannot_be_used_does_not_fail_the_build() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("a_store_that_cannot_be_used") else {
+        return;
+    };
+    let registry = rust_cache::Registry::start().await;
+    let bundle = registry.project("");
+    let b = registry.builder(&toolchain);
+    let plan = plan("app", None, &[]);
+    let mut runner = rust_cache::Cached::new(&registry);
+    let cargo = registry.tmp.path().join("data/cache/cargo");
+
+    let trouble = |name: &'static str| {
+        openseat_types::error::Error::new(ErrorCode::RestorePackageBuildFailed, name)
+    };
+    for (n, (places, collects, line)) in [
+        (Some(trouble("no places here")), None, "no places here"),
+        (
+            None,
+            Some(trouble("nothing was collected")),
+            "nothing was collected",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        runner.no_places = places;
+        runner.no_crates = collects;
+        registry.change_source(&format!("n{n}"));
+        let (built, log) = cached_build(&registry, &b, &runner, &plan, &bundle).await;
+        assert_eq!(
+            said(&built.unwrap_or_else(|e| panic!("{e}\n{log}"))),
+            format!("one two n{n}")
+        );
+        assert!(log.contains(&format!("store    not used: {line}")), "{log}");
+        assert!(!runner.kept(), "{log}");
+        assert_eq!(stored(&registry), Vec::<String>::new());
+    }
+    runner.no_places = None;
+    runner.no_crates = None;
+    // The places of the store are files.
+    std::fs::remove_dir_all(&cargo).ok();
+    std::fs::create_dir_all(&cargo).unwrap();
+    for (name, n) in [("archives", 2), ("crates", 3)] {
+        let _ = std::fs::remove_dir_all(cargo.join(name));
+        std::fs::write(cargo.join(name), "").unwrap();
+        registry.change_source(&format!("n{n}"));
+        registry.asked.lock().unwrap().clear();
+        let spec = b
+            .plan_with_cache(&plan, &bundle, runner.space, rust_cache::cache())
+            .unwrap();
+        let (sink, lines) = LogSink::collect();
+        let built = b.prepare(spec, sink, &runner).await;
+        let log = lines.lock().unwrap().join("\n");
+        assert_eq!(
+            said(&built.unwrap_or_else(|e| panic!("{e}\n{log}"))),
+            format!("one two n{n}")
+        );
+        assert!(log.contains("store    not used: "), "{log}");
+        assert!(!runner.kept(), "{log}");
+        // The Hub's own lines name none of its places.
+        for line in log.lines().filter(|l| l.starts_with("store ")) {
+            assert!(!line.contains('/'), "{line}");
+        }
+        std::fs::remove_file(cargo.join(name)).unwrap();
+    }
+}
+
+/// The store wants the crates of other platforms too. When one of them cannot
+/// be fetched, the build is made again without the store, which does not ask
+/// for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetch_that_fails_for_the_stores_sake_is_made_again_without_it() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("a_fetch_that_fails_for_the_store") else {
+        return;
+    };
+    let registry = rust_cache::Registry::start().await;
+    let bundle = registry.project("");
+    let b = registry.builder(&toolchain);
+    let runner = rust_cache::Cached::new(&registry);
+    *registry.gone.lock().unwrap() = Some("winonly".to_owned());
+    let (built, log) = cached_build(&registry, &b, &runner, &plan("app", None, &[]), &bundle).await;
+    assert_eq!(
+        said(&built.unwrap_or_else(|e| panic!("{e}\n{log}"))),
+        "one two 1"
+    );
+    assert!(log.contains("made once more without the store"), "{log}");
+    // Each line once.
+    assert_eq!(log.matches("made once more").count(), 1, "{log}");
+    assert_eq!(log.matches("restore  rust_cargo").count(), 2, "{log}");
+    assert!(!runner.kept(), "{log}");
+
+    // What fails for the project's own sake fails once.
+    registry.change_source("2\", no_such_name, \"");
+    let (built, log) = cached_build(&registry, &b, &runner, &plan("app", None, &[]), &bundle).await;
+    *registry.gone.lock().unwrap() = None;
+    assert!(built.is_err(), "{log}");
+    registry.change_source("3\", no_such_name, \"");
+    let (built, log) = cached_build(&registry, &b, &runner, &plan("app", None, &[]), &bundle).await;
+    assert!(built.is_err(), "{log}");
+    assert!(!log.contains("once more"), "{log}");
+}
+
+/// The strategy `none`, and a runner whose builds have no cache: no store, no
+/// option, no line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_without_a_cache_is_as_it_was() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("a_build_without_a_cache_is_as_it_was")
+    else {
+        return;
+    };
+    let registry = rust_cache::Registry::start().await;
+    let bundle = registry.project("");
+    let b = registry.builder(&toolchain);
+    let runner = rust_cache::Cached::new(&registry);
+    let plan = plan("app", None, &[]);
+    // A runner with a cache and a build with none, and the other way round.
+    for (n, cached) in [false, true].into_iter().enumerate() {
+        registry.change_source(&n.to_string());
+        let cache = rust_cache::cache().filter(|_| cached);
+        let spec = b
+            .plan_with_cache(&plan, &bundle, runner.space, cache)
+            .unwrap();
+        let (sink, lines) = LogSink::collect();
+        let built = if cached {
+            b.prepare(spec, sink, &LocalRunner).await
+        } else {
+            b.prepare(spec, sink, &runner).await
+        };
+        let log = lines.lock().unwrap().join("\n");
+        assert_eq!(
+            said(&built.unwrap_or_else(|e| panic!("{e}\n{log}"))),
+            format!("one two {n}")
+        );
+        assert!(
+            !log.contains("\nstore  ") && !log.contains("crates/config.toml"),
+            "{log}"
+        );
+        assert!(log.contains("$ cargo fetch --locked --target "), "{log}");
+        assert!(!registry.tmp.path().join("data/cache").exists());
+    }
+}
+
+/// A vendored build uses no store, and its `target` directory may be kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vendored_build_with_a_cache_uses_no_store() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("a_vendored_build_with_a_cache") else {
+        return;
+    };
+    let registry = rust_cache::Registry::start().await;
+    let bundle = registry.vendored_project();
+    let b = registry.builder(&toolchain);
+    let runner = rust_cache::Cached::new(&registry);
+    let plan = vendored("app");
+    let (built, log) = cached_build(&registry, &b, &runner, &plan, &bundle).await;
+    assert_eq!(
+        said(&built.unwrap_or_else(|e| panic!("{e}\n{log}"))),
+        "one two 1"
+    );
+    assert!(log.contains("fetch    none: vendored"), "{log}");
+    assert!(!log.contains("\nstore  "), "{log}");
+    assert!(runner.kept());
+    registry.change_source("2");
+    let (built, log) = cached_build(&registry, &b, &runner, &plan, &bundle).await;
+    assert_eq!(
+        said(&built.unwrap_or_else(|e| panic!("{e}\n{log}"))),
+        "one two 2"
+    );
+    assert!(log.contains("Compiling app v"), "{log}");
+    assert!(!log.contains("Compiling one v"), "{log}");
+    assert_eq!(*registry.asked.lock().unwrap(), Vec::<String>::new());
+}
+
+/// The store's crates count for the build's limit of the disk. A build that
+/// they make too large is made without them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crates_that_do_not_fit_in_the_disk_limit_are_not_unpacked() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("crates_that_do_not_fit") else {
+        return;
+    };
+    let registry = rust_cache::Registry::start().await;
+    let bundle = registry.project("");
+    let b = registry.builder_with(&toolchain, |settings| settings.rust_limits.disk = 20_000);
+    let runner = rust_cache::Cached::new(&registry);
+    let (built, log) = cached_build(&registry, &b, &runner, &plan("app", None, &[]), &bundle).await;
+    // The disk is measured every 15 seconds: this build may end before.
+    if let Ok(built) = built {
+        assert_eq!(said(&built), "one two 1");
+    }
+    assert!(log.contains("store    not used: "), "{log}");
+    assert!(log.contains("builds.rust.disk"), "{log}");
+}
+
+/// A build whose caller gave up leaves neither its crates nor its scratch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_that_is_cut_off_leaves_no_crates() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("a_build_that_is_cut_off") else {
+        return;
+    };
+    let registry = rust_cache::Registry::start().await;
+    let bundle = registry.project("");
+    let b = registry.builder(&toolchain);
+    let mut runner = rust_cache::Cached::new(&registry);
+    let begun = std::sync::Arc::new(tokio::sync::Notify::new());
+    runner.hangs = Some(std::sync::Arc::clone(&begun));
+    let plan = plan("app", None, &[]);
+    let spec = b
+        .plan_with_cache(&plan, &bundle, runner.space, rust_cache::cache())
+        .unwrap();
+    let crates = registry
+        .tmp
+        .path()
+        .join("data/cache/cargo/crates")
+        .join(spec.build_id.to_string());
+    tokio::select! {
+        _ = b.prepare(spec, LogSink::discard(), &runner) => panic!("it does not end"),
+        () = begun.notified() => assert!(crates.join("registry/corp").exists()),
+    }
+    let builds = registry.tmp.path().join("data/builds");
+    for _ in 0..200 {
+        if !crates.exists() && entries(&builds).is_empty() {
+            assert_eq!(stored(&registry).len(), 3);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the directories of the build are still there");
 }

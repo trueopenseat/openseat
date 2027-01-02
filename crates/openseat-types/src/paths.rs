@@ -231,7 +231,24 @@ impl Layout {
     /// Where the crates that one build downloaded are put before the Hub has
     /// looked at them. Removed afterwards.
     pub fn cargo_incoming(&self, build: BuildId) -> PathBuf {
-        self.cargo_cache().join("incoming").join(build.to_string())
+        self.cargo_all_incoming().join(build.to_string())
+    }
+
+    /// Where the directories of [`Layout::cargo_incoming`] are.
+    pub fn cargo_all_incoming(&self) -> PathBuf {
+        self.cargo_cache().join("incoming")
+    }
+
+    /// The crates that were unpacked for one build, which the build reads and
+    /// does not write. They are beside its scratch directory and not in it: by
+    /// then that is another user's. Removed after the build.
+    pub fn cargo_crates(&self, build: BuildId) -> PathBuf {
+        self.cargo_all_crates().join(build.to_string())
+    }
+
+    /// Where the directories of [`Layout::cargo_crates`] are.
+    pub fn cargo_all_crates(&self) -> PathBuf {
+        self.cargo_cache().join("crates")
     }
 
     /// The `target` directories kept for a space, `<slot>` each.
@@ -857,6 +874,7 @@ mod tests {
             l.cargo_incoming(build),
             cargo.join(format!("incoming/{build}"))
         );
+        assert_eq!(l.cargo_crates(build), cargo.join(format!("crates/{build}")));
         assert_eq!(
             l.cargo_targets(space),
             cargo.join(format!("targets/{space}"))

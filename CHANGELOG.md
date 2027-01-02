@@ -16,6 +16,9 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   nothing changes: any other is refused at start. `openseat-hub check` shows the
   strategy on a Hub that lists a Rust toolchain. See
   [docs/configuration.md](./docs/configuration.md#cache).
+- The builder can keep the crates that Rust builds download, by checksum, and
+  compile later builds from them without asking the registry. No deployment
+  uses it yet: builds run as before.
 - Migration 43 adds the table `cargo_cache_generations`, which stays empty for
   now. See
   [docs/upgrade.md](./docs/upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-52e2).
