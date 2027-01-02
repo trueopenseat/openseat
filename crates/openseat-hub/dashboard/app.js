@@ -1423,7 +1423,7 @@ async function statusTab(mine, body, space, name) {
             return;
         }
         const rows = itemsOf(answer);
-        mount(count, String(rows.length) + " running");
+        mount(count, instanceCounts(rows));
         if (rows.length === 0) {
             mount(instances, emptyState("No instance runs.", ...(space.active_version !== null ? ["One starts on the next request."] : deployLineFor(space))));
             return;
@@ -1436,6 +1436,16 @@ async function statusTab(mine, body, space, name) {
             stopped(instances, e);
         }
     }
+}
+function instanceCounts(rows) {
+    const known = ["starting", "draining", "stopping", "exited", "crashed", "lost"];
+    const others = new Set([...known, ...rows.map((i) => i.state)]);
+    others.delete("ready");
+    const of = (state) => rows.filter((i) => i.state === state).length;
+    return [
+        String(of("ready")) + " running",
+        ...[...others].filter((state) => of(state) > 0).map((state) => String(of(state)) + " " + words(state)),
+    ].join(", ");
 }
 function podsTable(rows) {
     const withPod = rows.filter((i) => i.pod !== undefined);

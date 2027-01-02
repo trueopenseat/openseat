@@ -47,6 +47,9 @@ galaxy, with a link for a person who may open it, and the volumes that the
 space uses: each with the path inside the space, and whether the space writes
 to it or only reads it. The volumes need `space.settings.read`.
 
+The card of the instances says how many run, and names the others by their
+state: "1 running, 1 exited".
+
 ### Logs
 
 The Logs part follows the log of the space. It opens on **All instances**,

@@ -2382,6 +2382,15 @@ fn the_dashboard_has_its_name_its_wordmark_and_a_title_for_each_screen() {
     assert_eq!(narrow["ipa_label"], "pronounced open seat", "{seen}");
     assert_eq!(narrow["product_width"], 1.0, "{seen}");
     assert_eq!(narrow["overflow"], 0, "{seen}");
+    // The administrator's whole menu: 3 links, 10 of the administration and 2
+    // of the account. In a low window the sidebar scrolls.
+    for height in ["800", "600"] {
+        let sidebar = &seen["sidebar"][height];
+        assert_eq!(sidebar["links"], 15, "{height}: {seen:#}");
+        assert_eq!(sidebar["over"], json!([]), "{height}: {seen:#}");
+        assert_eq!(sidebar["end"], true, "{height}: {seen:#}");
+        assert_eq!(sidebar["sideways"], 0, "{height}: {seen:#}");
+    }
     // The one thing the browser objected to: the Hub's 404 for the space whose
     // name is a control character, which the page asked for and showed.
     complaints_are(&seen, vec![refused("404 (Not Found)")]);
@@ -3025,6 +3034,52 @@ fn a_version_shows_an_uploaded_program() {
     }
     assert_eq!(seen["nothing"]["asked"], 0, "{seen:#}");
     complaints_are(&seen, vec![refused("503 (Service Unavailable)")]);
+}
+
+#[test]
+fn the_overview_counts_only_the_instances_that_run() {
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    hub.add_space("report", "alice", Visibility::Private, None, "static", 1);
+    // Every state of the API, one this dashboard does not know, and none.
+    let cases: [(&[&str], &str); 6] = [
+        (
+            &[
+                "exited", "ready", "lost", "starting", "draining", "ready", "crashed", "stopping",
+                "exited",
+            ],
+            "2 running, 1 starting, 1 draining, 1 stopping, 2 exited, 1 crashed, 1 lost",
+        ),
+        (&["ready"], "1 running"),
+        (&["ready", "exited"], "1 running, 1 exited"),
+        (&["exited", "exited"], "0 running, 2 exited"),
+        (&["at_rest", "ready"], "1 running, 1 at rest"),
+        (&[], "0 running"),
+    ];
+    let seen = drive(
+        "dashboard_shell.cjs",
+        &json!({
+            "part": "instances",
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "cookie": alice.cookie,
+            "space": "report",
+            "states": cases.iter().map(|(states, _)| states).collect::<Vec<_>>(),
+        }),
+        String::new,
+    );
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    for (n, (states, says)) in cases.iter().enumerate() {
+        let card = &seen["counts"][n];
+        assert_eq!(card["says"], *says, "{seen:#}");
+        assert_eq!(card["rows"].as_array().unwrap().len(), states.len());
+        assert_eq!(card["none"], states.is_empty(), "{seen:#}");
+    }
+    complaints_are(&seen, Vec::new());
 }
 
 #[test]

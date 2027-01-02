@@ -104,6 +104,28 @@ async function names(browser, out, step) {
   await apage.getByRole('heading', { name: 'Administration' }).waitFor();
   out.titles['#/admin/groups'] = await apage.title();
   step('the administrator\'s title');
+  // Nothing in the sidebar lies over anything else, and its end can be reached.
+  out.sidebar = {};
+  for (const height of [800, 600]) {
+    await apage.setViewportSize({ width: 1280, height });
+    out.sidebar[height] = await apage.evaluate(() => {
+      const side = document.querySelector('#top');
+      const items = Array.from(side.querySelectorAll('.wordmark > span, .label, a.n, .who'));
+      const at = items.map((e) => ({ name: e.textContent, box: e.getBoundingClientRect() }));
+      const over = [];
+      at.forEach((a, i) => at.slice(i + 1).forEach((b) => {
+        const high = Math.min(a.box.bottom, b.box.bottom) - Math.max(a.box.top, b.box.top);
+        const wide = Math.min(a.box.right, b.box.right) - Math.max(a.box.left, b.box.left);
+        if (high > 0.5 && wide > 0.5) over.push(a.name + ' / ' + b.name);
+      }));
+      side.scrollTop = side.scrollHeight;
+      const last = items[items.length - 1].getBoundingClientRect();
+      const end = last.bottom <= window.innerHeight;
+      side.scrollTop = 0;
+      return { links: side.querySelectorAll('a.n').length, over, end, sideways: side.scrollWidth - side.clientWidth };
+    });
+  }
+  step('the administrator\'s sidebar');
   await admin.close();
   normalised(out);
 }
@@ -939,6 +961,35 @@ async function programs(browser, out, step) {
   normalised(out);
 }
 
+// The card of the instances counts those that run and names the others.
+async function instances(browser, out, step) {
+  const { context, page, stub, see } = await deploymentPage(browser, out);
+  let states = [];
+  await stub('**/api/v1/spaces/' + input.space + '/instances*', () => answer(200, { next: null, items: states.map((state, i) => ({
+    id: 'inst' + String(i).padStart(22, '0'), version: 1, state, slots_in_use: 0, slots: 4, started_at: '2026-12-31T08:00:00.000Z', spec_current: true,
+  })) }));
+  out.counts = [];
+  for (const given of input.states) {
+    states = given;
+    await see('settings');
+    await page.getByRole('heading', { name: 'Settings', level: 2 }).waitFor();
+    await see('status');
+    await page.getByRole('heading', { name: 'Instances' }).waitFor();
+    await page.waitForFunction(() => document.querySelector('[aria-busy="true"]') === null);
+    out.counts.push(await page.evaluate(() => {
+      const card = Array.from(document.querySelectorAll('#tab .card')).find((c) => c.querySelector('h2, h3').textContent === 'Instances');
+      return {
+        says: card.querySelector('.mt').textContent,
+        rows: Array.from(card.querySelectorAll('li .state')).map((e) => e.textContent),
+        none: card.textContent.includes('No instance runs.'),
+      };
+    }));
+  }
+  step('the counts');
+  await context.close();
+  normalised(out);
+}
+
 run([], async (browser, out, step) => {
   if (input.part === 'names') await names(browser, out, step);
   else if (input.part === 'regions') await regions(browser, out, step);
@@ -952,6 +1003,7 @@ run([], async (browser, out, step) => {
   else if (input.part === 'deployment') await deployment(browser, out, step);
   else if (input.part === 'deployment ends') await deploymentEnds(browser, out, step);
   else if (input.part === 'programs') await programs(browser, out, step);
+  else if (input.part === 'instances') await instances(browser, out, step);
   else if (input.part === 'title') await service_title(browser, out, step);
   else throw new Error('unknown part ' + input.part);
 });

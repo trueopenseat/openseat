@@ -471,6 +471,8 @@ fn a_plug_application_is_deployed_and_served() {
     for expected in [
         "compile  this backend does not close the network",
         "release  ",
+        &format!(" with {} ", found.elixir.display()),
+        " (Erlang/OTP ",
     ] {
         assert!(first.all().contains(expected), "{}", first.all());
     }

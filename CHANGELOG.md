@@ -19,6 +19,13 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   install a toolchain, what a build may reach, and which C library an uploaded
   program needs on which server.
 
+- The Overview of a space counts only the instances that run. It names the
+  others by their state, for example "1 running, 1 exited".
+- In a low window the dashboard's sidebar scrolls. Its name no longer lies over
+  the first link.
+- The log of a deployment names the uploaded program of an environment, and the
+  version of Erlang/OTP beside that of Elixir.
+
 ### Galaxies can be turned off
 
 - `galaxies.enabled = false` in the Hub's configuration turns galaxies off. The

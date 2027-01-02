@@ -345,15 +345,31 @@ struct Restored {
     spec: Option<EnvironmentSpec>,
 }
 
+/// The version of what runs or builds the content, as a version keeps it.
+fn interpreter_version(spec: &EnvironmentSpec) -> String {
+    let version = &spec.interpreter.version;
+    match &spec.elixir {
+        Some(elixir) => model::elixir_version_text(version, &elixir.toolchain.otp),
+        None => version.clone(),
+    }
+}
+
+/// What an environment is made with, for the log: the interpreter or the
+/// toolchain, or the uploaded program, which has neither.
+fn made_with(spec: &EnvironmentSpec) -> String {
+    match &spec.prebuilt {
+        Some(program) => format!("the uploaded program `{}`", program.name),
+        None => format!(
+            "{} {}",
+            spec.interpreter.path.display(),
+            interpreter_version(spec)
+        ),
+    }
+}
+
 impl Restored {
     fn interpreter_version(&self) -> Option<String> {
-        self.spec.as_ref().map(|spec| {
-            let version = &spec.interpreter.version;
-            match &spec.elixir {
-                Some(elixir) => model::elixir_version_text(version, &elixir.toolchain.otp),
-                None => version.clone(),
-            }
-        })
+        self.spec.as_ref().map(interpreter_version)
     }
 
     fn interpreter_path(&self) -> Option<String> {
@@ -2566,10 +2582,9 @@ impl<S: Store + 'static> Deployer<S> {
             EnvKind::ElixirMix => (EnvironmentKind::ElixirMix, "elixir_mix"),
         };
         log.hub(&format!(
-            "environment {} with {} {}",
+            "environment {} with {}",
             &spec.key[..spec.key.len().min(12)],
-            spec.interpreter.path.display(),
-            spec.interpreter.version
+            made_with(&spec)
         ));
 
         let now = self.now();

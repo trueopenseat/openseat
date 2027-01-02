@@ -71,6 +71,7 @@ fn rust_std_is_deployed_served_and_reused() {
     for expected in [
         "compile  this backend does not close the network",
         "binary   rust-std,",
+        &format!(" with {} {}", toolchain.cargo.display(), toolchain.release),
     ] {
         assert!(
             first.all().contains(expected),
@@ -298,6 +299,7 @@ fn an_uploaded_program_is_deployed_served_and_listed() {
     for expected in [
         "this program was not built by the Hub",
         &format!("sha256 {}", sha256(&program)),
+        " with the uploaded program `hello`",
     ] {
         assert!(first.all().contains(expected), "{}", first.all());
     }
