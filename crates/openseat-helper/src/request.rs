@@ -55,7 +55,7 @@ use std::ffi::OsStr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What the helper holds from its own configuration.
 #[derive(Clone, Debug)]
@@ -494,6 +494,8 @@ pub enum MoveStep {
     /// `hand_over_space`, right after the top of the neutral form became
     /// the Hub's user's: the moment the space's id is free.
     HandOverIdFreed,
+    /// `prepare_build`, while the files of the build are given to its user.
+    BuildGiven,
 }
 
 /// What requests are working on one space.
@@ -2479,7 +2481,7 @@ impl Helper {
     }
 
     fn prepare_build(&self, build: BuildId, key: &str) -> Done<Reply> {
-        let _guard = self.lock()?;
+        let guard = self.lock()?;
         let data = self.data_root()?;
         let builds = files::open_dir(&data, OsStr::new("builds"))?;
         let name = build.to_string();
@@ -2494,8 +2496,43 @@ impl Helper {
             return Err(Refusal::refused("the environment directory exists already"));
         }
         let user = self.free_id(&data, &name)?;
-        files::hand_over(&builds, OsStr::new(&name), user, Modes::OwnerWritable)?;
+        // From here on the id is in use, as the owner of this directory
+        // ([`own_ids`]), and the environment is another request's no more.
         files::create_dir(&envs, key_component(key), user, 0o700)?;
+        drop(guard);
+        // The files without the lock, for a kept `target` directory has many.
+        // Other requests about this build wait (`working_on`). Its directory
+        // stays the Hub's until the end, so that nobody else gets to a file
+        // that has its new owner already.
+        self.move_step(MoveStep::BuildGiven);
+        let given = files::hand_over_inside(
+            &build_dir,
+            user,
+            Modes::OwnerWritable,
+            files::GiveLimits {
+                entries: files::MAX_HAND_OVER_ENTRIES,
+                until: Some(Instant::now() + CARGO_WORK_LIMIT),
+            },
+        );
+        let _guard = self.lock()?;
+        // A request about another build that names the same environment may
+        // have removed it: then the id is not held any more.
+        let held =
+            files::stat_at(&envs, key_component(key))?.is_some_and(|stat| stat.st_uid == user.uid);
+        if !held {
+            return Err(Refusal::refused(
+                "the environment directory was removed while the build was prepared",
+            ));
+        }
+        let given = given.and_then(|_| {
+            files::hand_over_top(&build_dir, OsStr::new(&name), user, Modes::OwnerWritable)
+        });
+        if let Err(error) = given {
+            // The empty directory of the environment goes, and with it the id.
+            files::remove_tree(&envs, key_component(key))?;
+            self.remove_account_even_if_busy(user.uid);
+            return Err(error.into());
+        }
         Ok(Reply::Done)
     }
 
@@ -2621,6 +2658,10 @@ const COLLECTED_BYTES: u64 = 2 << 30;
 /// How many registries' directories are looked at.
 const COLLECTED_REGISTRIES: usize = 64;
 
+/// How long a request of a cached build works on files: less than the Hub waits
+/// for the answer, so that the Hub is told.
+const CARGO_WORK_LIMIT: Duration = Duration::from_secs(5 * 60);
+
 /// The most files and directories a kept `target` directory may have.
 const MAX_TARGET_ENTRIES: u64 = 500_000;
 
@@ -2715,6 +2756,7 @@ impl Helper {
             made: 0,
             bytes_left: COLLECTED_BYTES,
             file_bytes: COLLECTED_FILE_BYTES,
+            until: Some(Instant::now() + CARGO_WORK_LIMIT),
         };
         for registry in files::names(cache.as_fd(), COLLECTED_REGISTRIES)? {
             // A link and a file are left.
@@ -2779,6 +2821,7 @@ impl Helper {
             files::BackLimits {
                 bytes: self.policy.rust.disk.as_bytes(),
                 entries: MAX_TARGET_ENTRIES,
+                until: Some(Instant::now() + CARGO_WORK_LIMIT),
             },
         )?;
         match self.place_new(&scratch, target, &slots, slot) {

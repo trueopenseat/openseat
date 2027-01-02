@@ -335,7 +335,7 @@ struct World {
     probe_starts: Starts,
     steps: Arc<Steps>,
     records: Arc<Mutex<Vec<Record>>>,
-    next: std::cell::Cell<u64>,
+    next: std::sync::atomic::AtomicU64,
 }
 
 const CONFIG: &str = r#"
@@ -523,13 +523,12 @@ impl World {
             helper,
             systemd,
             records,
-            next: std::cell::Cell::new(1),
+            next: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
     fn call(&self, operation: Operation) -> Outcome {
-        let id = self.next.get();
-        self.next.set(id + 1);
+        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let request = Request {
             version: PROTOCOL_VERSION,
             id,
@@ -547,8 +546,7 @@ impl World {
     /// As [`World::call`], the walk of a move asking `stop` before each
     /// entry, as it asks whether the Hub is still there.
     fn call_until(&self, operation: Operation, stop: &dyn Fn() -> bool) -> Outcome {
-        let id = self.next.get();
-        self.next.set(id + 1);
+        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let request = Request {
             version: PROTOCOL_VERSION,
             id,
@@ -2581,6 +2579,77 @@ fn a_tree_that_cannot_be_handed_back_leaves_no_slot() {
         assert!(!rust.dir.exists());
         rust.world.victim.assert_untouched();
     }
+}
+
+/// The files of a build are given to its user without the lock of the helper's
+/// files: other requests go on, and none gets the same id or the environment.
+#[test]
+fn other_requests_go_on_while_a_build_is_prepared() {
+    let world = Arc::new(World::new());
+    let (build, key, dir) = hub_build(&world, "uv.lock");
+    let (second, second_key, second_dir) = hub_build(&world, "uv.lock");
+    let prepare = |build_id, environment_key: &str| Operation::PrepareBuild {
+        build_id,
+        environment_key: environment_key.to_owned(),
+    };
+    let seen = Arc::new(Mutex::new(0));
+    // Inside the first request only.
+    let hook = {
+        let (seen, weak) = (Arc::clone(&seen), Arc::downgrade(&world));
+        let (dir, key) = (dir.clone(), key.clone());
+        let (other, same_key) = (prepare(second, &second_key), prepare(second, &key));
+        move |step, helper: &Helper| {
+            if step != MoveStep::BuildGiven {
+                return;
+            }
+            let mut seen = seen.lock().unwrap();
+            *seen += 1;
+            if *seen > 1 {
+                return;
+            }
+            drop(seen);
+            assert!(!helper.files_locked());
+            let world = weak.upgrade().unwrap();
+            assert_eq!(world.uid_of(&dir), HUB.uid, "the top is given last");
+            let env = world.data.join("envs").join(&key);
+            assert!(
+                (FIRST_ID..=LAST_ID).contains(&world.uid_of(&env)),
+                "the id is not held"
+            );
+            world.refused(same_key.clone(), Refused, "exists already");
+            world.done(other.clone());
+        }
+    };
+    world.helper.on_move_step(hook);
+    world.done(prepare(build, &key));
+    assert_eq!(*seen.lock().unwrap(), 2);
+    let (one, two) = (world.uid_of(&dir), world.uid_of(&second_dir));
+    assert!(one != two && one != HUB.uid && two != HUB.uid);
+
+    // The environment goes meanwhile, through a request about another build:
+    // the id could be someone else's now, and the build is not given to it.
+    let (build, key, dir) = hub_build(&world, "uv.lock");
+    let weak = Arc::downgrade(&world);
+    let remove = Operation::RemoveBuild {
+        build_id: BuildId::new(),
+        environment_key: key.clone(),
+    };
+    world.helper.on_move_step(move |step, _| {
+        if step == MoveStep::BuildGiven {
+            weak.upgrade().unwrap().done(remove.clone());
+        }
+    });
+    world.refused(prepare(build, &key), Refused, "was removed");
+    assert_eq!(world.uid_of(&dir), HUB.uid);
+
+    // A tree that is refused leaves neither the environment nor the id held.
+    world.helper.on_move_step(|_, _| {});
+    let (build, key, dir) = hub_build(&world, "uv.lock");
+    std::fs::hard_link(&world.victim.file, dir.join("project/x")).unwrap();
+    world.refused(prepare(build, &key), Refused, "hard link");
+    assert!(!world.data.join("envs").join(&key).exists());
+    assert_eq!(world.uid_of(&dir), HUB.uid);
+    world.victim.assert_untouched();
 }
 
 /// The second try of a build: the Hub removes the first one's directories
