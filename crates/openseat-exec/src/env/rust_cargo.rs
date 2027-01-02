@@ -3429,7 +3429,7 @@ mod tests {
         ] {
             assert!(e.message.contains(&part), "{part}: {e}");
         }
-        make(mirror, index, &[8443])
+        make(mirror, index, &[443, 8443])
             .plan(&plan(), &root, space())
             .unwrap();
         let vendored = with(|p| set_vendor(p, "vendor"));

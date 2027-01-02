@@ -7,7 +7,7 @@
 use super::crate_store::Wanted;
 use super::lock_hosts::{self, MAX_LOCKFILE_BYTES};
 use openseat_types::config::{
-    CRATES_IO_HOSTS, DEFAULT_CARGO_REPOSITORY, cargo_registry_host, https_url_host,
+    CRATES_IO_HOSTS, DEFAULT_CARGO_REPOSITORY, cargo_registry_host, https_url_host, repository_port,
 };
 use openseat_types::error::{Error, ErrorCode, Result};
 use std::collections::BTreeSet;
@@ -369,6 +369,27 @@ impl CargoLock {
                 ),
             ));
         }
+        let other_port: Vec<String> = self
+            .packages
+            .iter()
+            .filter_map(|p| match &p.source {
+                Some(LockSource::Git { url, .. }) => {
+                    let port = repository_port(url)?;
+                    let served = repos.ports.iter().any(|p| u32::from(*p) == port);
+                    (!served).then(|| format!("`{} {}` comes from `{url}`", p.name, p.version))
+                }
+                _ => None,
+            })
+            .collect();
+        if !other_port.is_empty() {
+            return Err(Error::new(
+                ErrorCode::RestoreRepositoryDenied,
+                format!(
+                    "{}, and a build reaches port 443 only. The Git repository is served on port 443, for example behind a reverse proxy, and the project names that address. Or the project vendors its packages with `cargo vendor` and sets `[runtime] vendor`",
+                    other_port.join(", ")
+                ),
+            ));
+        }
         let denied: Vec<&String> = hosts
             .iter()
             .filter(|host| {
@@ -721,6 +742,47 @@ mod tests {
         .unwrap()
     }
 
+    /// A build's proxy serves port 443 only, so a fetch from another port
+    /// could not succeed. All such packages are named at once.
+    #[test]
+    fn a_git_source_on_another_port_is_refused() {
+        let git = allowed(&["git.example.test"]);
+        let source = |name: &str, port: &str| {
+            format!(
+                "[[package]]\nname = \"{name}\"\nversion = \"0.2.0\"\n\
+                 source = \"git+https://git.example.test{port}/{name}?rev=x#{COMMIT}\"\n\n"
+            )
+        };
+        let lock = read(&format!(
+            "version = 3\n\n{}{}{}",
+            source("one", ":8443"),
+            source("two", ":80"),
+            source("three", "")
+        ))
+        .unwrap();
+        let on = |ports: &'static [u16]| CargoRepositories {
+            ports,
+            ..repos(DEFAULT_CARGO_REPOSITORY, &[], &git)
+        };
+        let e = lock.check(&on(&[443]), false).unwrap_err();
+        assert_eq!(e.code, ErrorCode::RestoreRepositoryDenied, "{}", e.message);
+        for part in [
+            "`one 0.2.0` comes from `https://git.example.test:8443/one`",
+            "`two 0.2.0` comes from `https://git.example.test:80/two`",
+            "a build reaches port 443 only",
+            "`[runtime] vendor`",
+        ] {
+            assert!(e.message.contains(part), "{part}: {}", e.message);
+        }
+        assert!(!e.message.contains("three"), "{}", e.message);
+        // A vendored project fetches nothing.
+        assert!(lock.check(&on(&[443]), true).unwrap().is_empty());
+        assert_eq!(
+            lock.check(&on(&[80, 443, 8443]), false).unwrap(),
+            ["git.example.test"]
+        );
+    }
+
     #[test]
     fn a_git_host_is_read_as_strictly_as_a_registry_host() {
         let git = allowed(&["allowed.test", "git.example.test"]);
@@ -734,7 +796,7 @@ mod tests {
         assert_eq!(e.code, ErrorCode::RestoreUnsupportedSource);
         // A port is digits only, and is not part of the host.
         assert_eq!(
-            check(&format!("git+https://git.example.test:8443/r#{COMMIT}")).unwrap(),
+            check(&format!("git+https://git.example.test:443/r#{COMMIT}")).unwrap(),
             ["git.example.test"]
         );
         for bad in [

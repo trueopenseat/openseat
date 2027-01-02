@@ -316,7 +316,8 @@ impl Registry {
                 index: self.index(),
                 token,
             }],
-            proxy_ports: vec![self.port],
+            // 443, as on a server: the Git dependency's address is on it.
+            proxy_ports: vec![443, self.port],
             allowed_hosts: vec!["localhost".into(), "git.example.test".into()],
             timeout: Duration::from_secs(300),
             ..BuildSettings::default()

@@ -33,6 +33,8 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   are kept, with a line that says so, and the build goes on. On Podman, which
   had a limit, the end is now kept too. The error of a failed deployment shows
   the last lines of the output also when the deployment's log was full.
+- A Git dependency in `Cargo.lock` on another port than 443 is refused at plan,
+  with `restore.repository_denied`, and no longer fails in the middle of the build.
 
 ### Maintenance containers on a slow disk
 
