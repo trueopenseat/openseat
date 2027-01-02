@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<meta name="openseat-hub" content="{{hub_origin}}">
+<meta name="openseat-wasm" content="{{app.wasm}}">
+<title>OpenSeat dashboard</title>
+<script src="{{theme-init.js}}"></script>
+<link rel="stylesheet" href="{{tokens.css}}">
+<link rel="stylesheet" href="{{app.css}}">
+<script type="module" src="{{app.js}}"></script>
+</head>
+<body>
+<div class="app">
+<aside id="top" class="side"></aside>
+<main id="main">
+<div id="note" role="status"></div>
+<div id="alert" class="visually-hidden" role="alert" aria-atomic="false"></div>
+<div id="no-wasm" hidden>
+<h1>OpenSeat dashboard</h1>
+<p>The dashboard needs WebAssembly, which this browser has turned off.</p>
+<p>Use <a href="{{hub_origin}}/">the Hub's list of spaces</a>, or the command-line program <code>openseat</code>.</p>
+</div>
+<div id="no-start" hidden>
+<h1>OpenSeat dashboard</h1>
+<p>The dashboard could not start. Load the page again.</p>
+<p>If that does not help, use <a href="{{hub_origin}}/">the Hub's list of spaces</a>, or the command-line program <code>openseat</code>.</p>
+</div>
+<div id="view">
+<h1>OpenSeat dashboard</h1>
+<p>Loading. If this stays, load the page again, or use <a href="{{hub_origin}}/">the Hub's list of spaces</a>.</p>
+<noscript>
+<p>It stays in this browser, which has JavaScript turned off: the dashboard needs it. The command-line program <code>openseat</code> does not.</p>
+</noscript>
+</div>
+</main>
+</div>
+</body>
+</html>

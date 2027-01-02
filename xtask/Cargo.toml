@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-description = "Repository tasks: the dependency rule and kind-neutral code."
+description = "Repository tasks: the dependency rule, kind-neutral code, the site and the dashboard."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,8 +9,15 @@ publish.workspace = true
 
 [dependencies]
 flate2.workspace = true
+# Reads the dashboard's sources for the build rule.
+proc-macro2 = { version = "1", default-features = false }
 serde_json.workspace = true
+sha2.workspace = true
 toml.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# Whose process this is (`cargo xtask dashboard`).
+rustix.workspace = true
 
 [lints]
 workspace = true

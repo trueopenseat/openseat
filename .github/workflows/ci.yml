@@ -45,6 +45,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends libpam0g-dev
       - name: Format
         run: cargo fmt --all --check
+      # A workspace of its own. `dashboard.yml` has its other checks.
+      - name: Format of the dashboard in Rust
+        run: cargo fmt --manifest-path dashboard/Cargo.toml --all --check
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Every part of stage 3b is an extension: the Hub builds without it.
@@ -64,6 +67,11 @@ jobs:
       # Only the code of a backend kind names that kind (C37, C53).
       - name: Kind-neutral code
         run: cargo xtask check-kinds
+      # The dashboard in Rust, without building it: its sources follow the
+      # build rule, and its built files call in the page what was read and
+      # accepted.
+      - name: The dashboard's Rust sources and built files follow the rule
+        run: cargo xtask check-dashboard
       # Every test program of the cluster is built and run by the job
       # `cluster` (C136(1)).
       - name: The cluster's tests are in the workflow
@@ -85,6 +93,7 @@ jobs:
           echo "${DENY_SHA256}  $RUNNER_TEMP/$name.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
           "$RUNNER_TEMP/$name/cargo-deny" check
+          "$RUNNER_TEMP/$name/cargo-deny" --manifest-path dashboard/Cargo.toml check
 
   check:
     # Not for a push: see `on` above.

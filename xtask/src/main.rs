@@ -3,8 +3,12 @@
 //! outside crates may be used only by the crates listed for them; and no
 //! crate turns on a test-only feature of another in its normal
 //! dependencies. `cargo xtask check-kinds` enforces kind-neutral code
-//! (C37, C53): only the code of a backend kind names that kind.
+//! (C37, C53): only the code of a backend kind names that kind. `cargo xtask
+//! dashboard` builds the Rust dashboard, and `check-dashboard` checks what is
+//! committed of it.
 
+#[cfg(unix)]
+mod dashboard;
 mod site;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -298,6 +302,19 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        #[cfg(unix)]
+        Some("dashboard") => dashboard::main(std::env::args().skip(2)),
+        #[cfg(unix)]
+        Some("check-dashboard") => dashboard::check_main(),
+        #[cfg(unix)]
+        Some("site-theme") => dashboard::theme::main(),
+        #[cfg(not(unix))]
+        Some("dashboard" | "check-dashboard" | "site-theme") => {
+            eprintln!(
+                "this command does not run on Windows; the dashboard is built and checked on Linux, and a build on macOS was never compared"
+            );
+            ExitCode::FAILURE
+        }
         Some("site") => site::main(std::env::args().skip(2)),
         Some("site-urls") => site::urls_main(std::env::args().skip(2)),
         Some("site-tools") => site::tools_main(),
@@ -305,7 +322,7 @@ fn main() -> ExitCode {
         Some("site-assemble") => site::assemble_main(std::env::args().skip(2)),
         _ => {
             eprintln!(
-                "usage: cargo xtask check-deps | check-kinds | check-cluster-tests | site | site-urls | site-tools | site-versions | site-assemble"
+                "usage: cargo xtask check-deps | check-kinds | check-cluster-tests | dashboard | check-dashboard | site | site-urls | site-tools | site-versions | site-assemble"
             );
             ExitCode::FAILURE
         }

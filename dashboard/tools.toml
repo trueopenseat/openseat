@@ -1,0 +1,47 @@
+# The tools of `cargo xtask dashboard`, pinned. It downloads each `url` for the
+# machine it runs on, checks the archive's size (`bytes`) and `sha256` (the
+# publisher's, from the file beside the archive) and takes `members` out of it.
+# The first member is the program. `version` of wasm-bindgen is that of the
+# crate in Cargo.lock.
+
+[wasm-bindgen]
+version = "0.2.130"
+
+[wasm-bindgen.x86_64-linux]
+url = "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz"
+sha256 = "9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f"
+bytes = 11860397
+members = ["wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen"]
+
+[wasm-bindgen.aarch64-linux]
+url = "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-aarch64-unknown-linux-musl.tar.gz"
+sha256 = "99ffc93ce80081b91632e2b539b782821a8f3439ab0fddc645287462b2f55d3d"
+bytes = 11705465
+members = ["wasm-bindgen-0.2.130-aarch64-unknown-linux-musl/wasm-bindgen"]
+
+[wasm-bindgen.aarch64-macos]
+url = "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-aarch64-apple-darwin.tar.gz"
+sha256 = "b90ddb9357f584b1af897d58ad77e4cce2b48fc17e2a967bc249a87f72809444"
+bytes = 8034630
+members = ["wasm-bindgen-0.2.130-aarch64-apple-darwin/wasm-bindgen"]
+
+[binaryen]
+version = "133"
+
+[binaryen.x86_64-linux]
+url = "https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-x86_64-linux.tar.gz"
+sha256 = "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489"
+bytes = 111200018
+members = ["binaryen-version_133/bin/wasm-opt"]
+
+[binaryen.aarch64-linux]
+url = "https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-aarch64-linux.tar.gz"
+sha256 = "89c07ea56faf38d0fbecf36ca8ec0721756716185f265b568e133d427f299bf8"
+bytes = 105577739
+members = ["binaryen-version_133/bin/wasm-opt"]
+
+[binaryen.aarch64-macos]
+url = "https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-arm64-macos.tar.gz"
+sha256 = "ad66da82ac13f163e424b1643f16c6dfcccc98b5966296b43e52d3cab04f84a8"
+bytes = 7810532
+members = ["binaryen-version_133/bin/wasm-opt", "binaryen-version_133/lib/libbinaryen.dylib"]
