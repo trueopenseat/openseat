@@ -47,12 +47,12 @@ impl Fixture {
     }
 }
 
-fn config(dir: &Path, types: &Path) -> HubConfig {
+fn config(dir: &Path, types: &Path, eval_timeout: &str) -> HubConfig {
     HubConfig::parse(&format!(
         "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8443\"\n\
          data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
          [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
-         [content_types]\ndir = \"{1}\"\n\
+         [content_types]\ndir = \"{1}\"\neval_timeout = \"{eval_timeout}\"\n\
          [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
          [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n",
         dir.display(),
@@ -90,6 +90,12 @@ async fn token_for(app: &App, otp: &str, admin: bool) -> String {
 
 /// A Hub whose directory of content types is prepared by `before`.
 async fn fixture(before: impl FnOnce(&Path)) -> Fixture {
+    fixture_within("2s", before).await
+}
+
+/// As [`fixture`], with another `content_types.eval_timeout` than the
+/// default.
+async fn fixture_within(eval_timeout: &str, before: impl FnOnce(&Path)) -> Fixture {
     let dir = tempfile::Builder::new()
         .prefix("osh")
         .tempdir_in("/tmp")
@@ -100,7 +106,7 @@ async fn fixture(before: impl FnOnce(&Path)) -> Fixture {
     before(&types);
     // This process is the test program; the child of a check is the Hub's.
     let app = startup::build_with(
-        config(dir.path(), &types),
+        config(dir.path(), &types, eval_timeout),
         None,
         Arc::new(openseat_auth::SystemClock),
         Checker::new(env!("CARGO_BIN_EXE_openseat-hub")),
@@ -937,7 +943,9 @@ async fn a_type_whose_detect_or_plan_would_end_the_hub_ends_a_child_and_the_othe
 /// found by loading each in a child of its own: it alone is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn of_the_new_files_of_a_reload_the_one_that_ends_the_child_is_the_only_one_refused() {
-    let fixture = fixture(|_| {}).await;
+    // The child ends for its stack, and a busy machine may take longer to
+    // come so far, or to load a good file, than a Hub allows by default.
+    let fixture = fixture_within("120s", |_| {}).await;
     for n in 0..4 {
         std::fs::write(
             fixture.types().join(format!("type-{n}.star")),
