@@ -1861,12 +1861,18 @@ vendored crates. The space is the one that the build is for, and nothing of a
 bundle names it. A build of nobody in particular has no slot.
 
 *   A `target/` is kept after a compile with the crates it was asked to use that
-    Cargo ended itself: with success, or with an error (status 101), so that a
-    typing error does not cost everything that was compiled. Cargo notes a crate
-    as done only when it is. A build that ended for its time, memory or disk, by a
-    stop or a cancel, loses the one it took.
-*   A `target/` that itself makes every compile fail is therefore kept too, until
-    the cache is cleared. Its owner made it, and nobody else gets it.
+    Cargo ended itself: with success, or with an error (status 101) when every
+    crate that the log names as failed is one that the project itself holds, so
+    that a typing error does not cost everything that was compiled. Any other
+    build loses the one it took.
+*   Another crate that fails may fail for the directory: a build script that
+    writes into its own source is not run again, and the next build has that
+    source anew. A build that took a directory and ends so is made once more
+    without the cache.
+*   The log is written by hostile code too. A line forged there can cost the
+    directory or one more build, or keep a directory that makes the later
+    builds of the same person in the same space fail, until the cache is cleared.
+    Nobody else gets it.
 *   Right before it is kept, the Hub asks whether the generation is still the
     space's. So a clearing during a build wins. No answer within ten seconds, and
     nobody to ask, are "no".
@@ -1874,9 +1880,10 @@ bundle names it. A build of nobody in particular has no slot.
     generation. No build asks for it again, and the cleaner has to remove it.
 *   A build that may have failed for its cache is made once more without it. The
     reasons are the disk limit, a full disk, a failed fetch for the store, a
-    taken directory that could not be given to the build, and a compile whose log
-    says that a file system is read-only or a permission was denied. A hostile project can cause that
-    second try, in the time that one build has.
+    taken directory that could not be given to the build, the case above, and a
+    compile whose log says that a file system is read-only or a permission was
+    denied. A hostile project can cause that second try, in the time that one
+    build has.
 
 ### The program is the build's own
 

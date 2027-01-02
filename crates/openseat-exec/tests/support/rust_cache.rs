@@ -57,7 +57,7 @@ fn run(command: &mut Command) -> String {
 
 /// The source of a crate: `one`, which has a build script that looks at all
 /// of its files, `two`, and `winonly`, which no build here compiles.
-fn krate(dir: &Path, name: &str) {
+pub fn krate(dir: &Path, name: &str) {
     write(
         &dir.join("Cargo.toml"),
         &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
@@ -224,8 +224,13 @@ impl Registry {
     /// The project with a git dependency besides. `git` is led from its
     /// `https` address to a repository of this machine.
     pub fn project_with_git(&self) -> PathBuf {
+        self.project_with_git_of(|repository| krate(repository, "gitdep"))
+    }
+
+    /// The same, with the dependency that `make` writes.
+    pub fn project_with_git_of(&self, make: impl FnOnce(&Path)) -> PathBuf {
         let repository = self.tmp.path().join("gitdep");
-        krate(&repository, "gitdep");
+        make(&repository);
         let git = |args: &[&str]| {
             run(Command::new("git")
                 .arg("-C")
@@ -468,8 +473,10 @@ impl BuildRunner for Cached {
             // As the runner of systemd does.
             let cache = compile.cache.as_ref().unwrap();
             let build = self.layout.build(compile.build_id);
-            let ready = (cache.target.as_ref().unwrap()).make_ready(&build);
-            if ready.is_err() {
+            let kept = cache.target.as_ref().unwrap();
+            if kept.make_ready(&build).is_ok() {
+                kept.taken.set();
+            } else {
                 std::fs::remove_dir_all(&target).unwrap();
                 std::fs::create_dir(&target).unwrap();
             }
@@ -481,7 +488,25 @@ impl BuildRunner for Cached {
             },
             other => other,
         };
-        if lasts && ended == BuildOutcome::Succeeded {
+        let by_its_own = || {
+            let target = compile
+                .cache
+                .as_ref()
+                .and_then(|cache| cache.target.as_ref());
+            target.is_some_and(|target| target.only_its_own_failed(&compile.log))
+        };
+        let keeps = match &ended {
+            BuildOutcome::Succeeded => true,
+            BuildOutcome::Failed { step: 1, code } => *code == Some(101) && by_its_own(),
+            _ => false,
+        };
+        let taken = (compile.cache.as_ref())
+            .and_then(|cache| cache.target.as_ref())
+            .is_some_and(|target| target.taken.get());
+        if taken && !keeps {
+            let _ = std::fs::remove_dir_all(&self.target);
+        }
+        if lasts && keeps {
             let _ = std::fs::remove_dir_all(&self.target);
             copy(&target, &self.target);
         }

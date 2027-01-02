@@ -643,6 +643,10 @@ pub struct JobTarget {
     /// The directory of vendored crates in the project, whose files keep the
     /// one time they have: their digest is in the slot.
     pub fixed: Option<PathBuf>,
+    /// The packages of the lockfile that the project itself holds, and where
+    /// this build begins in its log: see [`JobTarget::only_its_own_failed`].
+    pub own: Arc<BTreeSet<String>>,
+    pub log_from: u64,
     /// Set by the runner when it gave the build a kept directory.
     pub taken: Flag,
     /// Set by the runner when it could not begin for what it took, or may have

@@ -1043,6 +1043,23 @@ impl Backend for SystemdBackend {
     }
 }
 
+/// [`crate::env::JobTarget::only_its_own_failed`], of a compile.
+async fn only_its_own_failed(compile: &BuildJob) -> bool {
+    let Some(target) = compile
+        .cache
+        .as_ref()
+        .and_then(|cache| cache.target.clone())
+    else {
+        return false;
+    };
+    let log = compile.log.clone();
+    let asked = move || target.only_its_own_failed(&log);
+    tokio::task::spawn_blocking(asked).await.unwrap_or(false)
+}
+
+/// For how long a removal that failed is asked for again.
+const DISCARD_AGAIN: Duration = Duration::from_secs(60);
+
 /// Stops the build unit of `id` and has the helper remove what is still
 /// the unit's: its scratch directory and the unfinished tree at `key`'s
 /// place. A tree the helper already handed to the Hub is left to the Hub.
@@ -1057,13 +1074,19 @@ async fn discard_build(
     // then runs and makes the removal refuse: stop and remove again, a
     // few times, before giving up until the next call.
     let mut removed = Ok(());
+    let began = Instant::now();
     for attempt in 0..4 {
+        if attempt > 0 && began.elapsed() > DISCARD_AGAIN {
+            break;
+        }
         if attempt > 0 {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         let _ = client.stop(&unit, Duration::ZERO).await;
+        // The helper may be at work on the files of this build for minutes, and
+        // the removal waits for that.
         removed = match client
-            .perform(Operation::RemoveBuild {
+            .perform_long(Operation::RemoveBuild {
                 build_id: id,
                 environment_key: key.clone(),
             })
@@ -1385,11 +1408,13 @@ impl BuildRunner for HelperRunner {
                 }
                 Ok(BuildOutcome::Succeeded) => {}
                 Ok(other) => {
-                    // Cargo ended by itself with an error: what it compiled
-                    // until then is as good as after a success (D25), and the
-                    // next build needs it after a typing error.
+                    // Cargo ended by itself with an error of the project's own
+                    // crates: what it compiled until then is as good as after
+                    // a success (D25, D28), and the next build needs it after
+                    // a typing error.
                     if let BuildOutcome::Failed { step: 1, code } = other
-                        && code == Some(CARGO_ERROR)
+                        && code == Some(crate::env::rust_cargo::CARGO_ERROR)
+                        && only_its_own_failed(compile).await
                     {
                         self.keep_target(compile).await;
                     }
@@ -1535,9 +1560,6 @@ impl BuildRunner for HelperRunner {
         Ok(outcome)
     }
 }
-
-/// The status of a Cargo that ended with an error of its own.
-const CARGO_ERROR: i32 = 101;
 
 /// How long the Hub may take to say whether a generation is still the space's.
 const STILL_CURRENT_LIMIT: Duration = Duration::from_secs(10);

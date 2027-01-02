@@ -977,6 +977,98 @@ async fn own_program(script: &str) {
     assert!(log.contains("Compiling one v"), "{log}");
 }
 
+/// What a dependency is, whose build script writes into its own source and names
+/// no files.
+fn writes_into_its_source(dir: &Path) {
+    let files = [
+        (
+            "build.rs",
+            "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    \
+             std::fs::write(format!(\"{out}/../../begun\"), \"\").unwrap();\n    \
+             std::thread::sleep(std::time::Duration::from_secs(3));\n    \
+             std::fs::write(\"src/gen.rs\", \"pub const NAME: &str = \\\"two\\\";\").unwrap();\n}\n",
+        ),
+        ("src/lib.rs", "mod r#gen;\npub use r#gen::NAME;\n"),
+    ];
+    for (name, text) in files {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+}
+
+/// D28: a dependency's build script has run, and the project's own crate fails
+/// before the dependency is compiled. What the script wrote into its source is
+/// not there in the next build, which must not fail for it. An error of the
+/// project alone costs nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dependency_that_writes_into_its_source_does_not_fail_every_later_build() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("a_dependency_that_writes_into") else {
+        return;
+    };
+    for vendored in [false, true] {
+        let registry = rust_cache::Registry::start().await;
+        let (bundle, plan) = if vendored {
+            let bundle = registry.vendored_project();
+            writes_into_its_source(&bundle.join("vendor/two"));
+            let mut plan = plan("app", None, &[]);
+            if let EnvironmentPlan::RustCargo { vendor, .. } = &mut plan {
+                *vendor = Some("vendor".into());
+            }
+            (bundle, plan)
+        } else {
+            let bundle = registry.project_with_git_of(|dir| {
+                rust_cache::krate(dir, "gitdep");
+                writes_into_its_source(dir);
+            });
+            (bundle, plan("app", None, &[]))
+        };
+        let b = registry.builder(&toolchain);
+        let runner = rust_cache::Cached::new(&registry);
+        let build = || cached_build(&registry, &b, &runner, &plan, &bundle);
+        let again = "it is made once more without the cache";
+
+        // The project's own build script fails while the dependency's runs.
+        let fails = "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    \
+                     while !std::path::Path::new(&format!(\"{out}/../../begun\")).exists() {\n        \
+                     std::thread::sleep(std::time::Duration::from_millis(50));\n    }\n    \
+                     panic!(\"a mistake\");\n}\n";
+        std::fs::write(bundle.join("build.rs"), fails).unwrap();
+        let (built, log) = build().await;
+        built.unwrap_err();
+        assert!(
+            log.contains("failed to run custom build command for `app"),
+            "{log}"
+        );
+        assert!(!log.contains(again), "{log}");
+        // The corrected source builds at the next deployment.
+        std::fs::write(bundle.join("build.rs"), "fn main() {}\n").unwrap();
+        let (built, log) = build().await;
+        let text = said(&built.unwrap_or_else(|e| panic!("{vendored} {e}\n{log}")));
+        let wanted = if vendored {
+            "one two 1"
+        } else {
+            "one two gitdep 1"
+        };
+        assert_eq!(text, wanted, "{log}");
+        assert_eq!(log.matches(again).count(), 1, "{log}");
+
+        // A typing error keeps what was compiled, and is not tried again.
+        registry.change_source("2");
+        let (built, log) = build().await;
+        built.unwrap_or_else(|e| panic!("{e}\n{log}"));
+        assert!(!log.contains(again) && runner.kept(), "{log}");
+        std::fs::write(bundle.join("src/main.rs"), "fn main() { nothing }\n").unwrap();
+        let (built, log) = build().await;
+        built.unwrap_err();
+        assert!(!log.contains(again) && runner.kept(), "{log}");
+        assert!(!log.contains("Compiling one v"), "{log}");
+        registry.change_source("3");
+        let (built, log) = build().await;
+        built.unwrap_or_else(|e| panic!("{e}\n{log}"));
+        assert!(!log.contains("Compiling one v"), "{log}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_crate_missing_fetches_everything() {
     let Some(toolchain) = toolchain::toolchain_or_skip("one_crate_missing_fetches_everything")

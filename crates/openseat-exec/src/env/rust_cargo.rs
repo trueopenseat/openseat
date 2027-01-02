@@ -1545,6 +1545,8 @@ async fn build_once(
                 rust.vendor_digest.as_deref(),
             ),
             generation: cache.scope.generation,
+            own: std::sync::Arc::new(own_packages(&lock)),
+            log_from,
             fixed: (rust.vendor.as_ref()).map(|vendor| dirs.project.join(vendor)),
             taken: Flag::default(),
             spoiled: Flag::default(),
@@ -1786,8 +1788,19 @@ async fn build_once(
                     let log_path = log_path.to_path_buf();
                     two_phase::long(lease, move || says_refused(&log_path, log_from)).await?
                 });
+            // So may what an earlier build compiled be why, unless only the
+            // project's own crates failed.
+            let by_the_target = match target.filter(|target| target.taken.get()) {
+                Some(target) if (*step, *code) == (1, Some(CARGO_ERROR)) => {
+                    let (target, log_path) = (target.clone(), log_path.to_path_buf());
+                    two_phase::long(lease, move || !target.only_its_own_failed(&log_path)).await?
+                }
+                _ => false,
+            };
             return Err(Stopped {
-                by: with_store.filter(|_| by_the_store),
+                by: with_store
+                    .filter(|_| by_the_store)
+                    .or(with_target.filter(|_| by_the_target)),
                 error,
             });
         }
@@ -1882,6 +1895,56 @@ fn says_refused(log: &Path, from: u64) -> bool {
         found |= WORDS.iter().any(|words| line.contains(words));
     });
     found
+}
+
+/// The status of a Cargo that ended with an error of its own.
+pub const CARGO_ERROR: i32 = 101;
+
+/// The names of the packages that the project itself holds: those of the
+/// lockfile without a source, but for a name that one with a source has too.
+fn own_packages(lock: &cargo_lock::CargoLock) -> BTreeSet<String> {
+    let (foreign, own): (Vec<_>, Vec<_>) =
+        (lock.packages.iter()).partition(|package| package.source.is_some());
+    let foreign: BTreeSet<&str> = foreign
+        .iter()
+        .map(|package| package.name.as_str())
+        .collect();
+    own.into_iter()
+        .filter(|package| !foreign.contains(package.name.as_str()))
+        .map(|package| package.name.clone())
+        .collect()
+}
+
+/// The package that Cargo says it could not compile, or whose build script
+/// failed, in a line of its output.
+fn failed_package(line: &str) -> Option<&str> {
+    const SAYS: [&str; 2] = [
+        "error: could not compile `",
+        "error: failed to run custom build command for `",
+    ];
+    let named = SAYS.iter().find_map(|says| line.strip_prefix(says))?;
+    named.split(['`', ' ']).next()
+}
+
+impl super::JobTarget {
+    /// Whether the log of a compile that Cargo ended with an error names the
+    /// project's own crates alone as those that failed (D28). Then what was
+    /// compiled is good for the next build. Another crate can fail for the
+    /// `target` directory: its build script may have written into its source,
+    /// which the next build has anew, and Cargo does not run it again.
+    ///
+    /// Hostile code writes the log too. A line it forges costs the directory
+    /// or one more build, or makes its own author's next build do the same.
+    pub fn only_its_own_failed(&self, log: &Path) -> bool {
+        let (mut own, mut others) = (false, false);
+        let read = two_phase::for_each_line(log, self.log_from, |line| {
+            if let Some(name) = failed_package(line) {
+                own |= self.own.contains(name);
+                others |= !self.own.contains(name);
+            }
+        });
+        read.is_ok() && own && !others
+    }
 }
 
 /// Whether the Cargo of a toolchain takes a file with `--config`.

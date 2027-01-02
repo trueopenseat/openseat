@@ -761,15 +761,20 @@ pub fn hand_over_top(top: &OwnedFd, name: &OsStr, owner: Owner, modes: Modes) ->
 
 /// The names in a directory that a build filled: one more than `left` at
 /// most, and then the tree is refused.
-fn names_within(dir: BorrowedFd<'_>, left: u64) -> Result<Vec<OsString>> {
+fn names_within(dir: BorrowedFd<'_>, left: u64, allowed: u64) -> Result<Vec<OsString>> {
     let limit = usize::try_from(left).unwrap_or(usize::MAX);
     let names = names(dir, limit.saturating_add(1))?;
     if names.len() > limit {
-        return Err(FileError::Refused(
-            "the tree has more entries than are allowed".to_owned(),
-        ));
+        return Err(too_many(allowed));
     }
     Ok(names)
+}
+
+fn too_many(allowed: u64) -> FileError {
+    FileError::Refused(format!(
+        "the tree has more entries (files, directories and links) than the {allowed} that are \
+         allowed"
+    ))
 }
 
 /// Fails once the time of a long walk or copy is over.
@@ -797,12 +802,10 @@ fn hand_over_dir(
         )));
     }
     let left = limits.entries.saturating_sub(*changed);
-    for name in names_within(dir, left)? {
+    for name in names_within(dir, left, limits.entries)? {
         in_time(limits.until)?;
         if *changed >= limits.entries {
-            return Err(FileError::Refused(
-                "the tree has more entries than are allowed".to_owned(),
-            ));
+            return Err(too_many(limits.entries));
         }
         *changed += 1;
         let name = name.as_os_str();
@@ -970,7 +973,7 @@ impl Back {
             )));
         }
         let left = self.limits.entries.saturating_sub(self.entries);
-        for name in names_within(dir, left)? {
+        for name in names_within(dir, left, self.limits.entries)? {
             in_time(self.limits.until)?;
             let name = name.as_os_str();
             let Some(hint) = stat_at(dir, name)? else {
@@ -2418,13 +2421,20 @@ mod tests {
                 assert!(text.contains(word), "{walk} {word}: {text}");
             }
         }
+        let text = give(GiveLimits {
+            entries: 4,
+            until: None,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(text.contains("than the 4 that are allowed"), "{text}");
         // No more names are read than can be used.
         for n in 0..50 {
             std::fs::write(tree.join(format!("n{n}")), "").unwrap();
         }
         assert_eq!(names(top.as_fd(), 4).unwrap().len(), 4);
-        assert!(names_within(top.as_fd(), 51).is_err());
-        assert_eq!(names_within(top.as_fd(), 52).unwrap().len(), 52);
+        assert!(names_within(top.as_fd(), 51, 51).is_err());
+        assert_eq!(names_within(top.as_fd(), 52, 52).unwrap().len(), 52);
         // A copy ends in time too.
         let file = open_plain(top.as_fd(), name("n1")).unwrap();
         let err = copy_to_new(file, top.as_fd(), name("c"), 0, (HUB, 0o600), over).unwrap_err();

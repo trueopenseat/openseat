@@ -465,11 +465,14 @@ async fn without_a_cache_the_requests_are_as_before() {
     }
 }
 
+const TYPING_ERROR: &str = "error: could not compile `app` (bin \"app\") due to 1 previous error";
+
 fn reuse_job(world: &World) -> BuildJob {
     let build_id = BuildId::new();
     let lasts = Flag::default();
     lasts.set();
-    let log = world.layout.data_dir().join("build.log");
+    let log = crate::logs::build_log(&world.layout, build_id);
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
     for dir in ["target", "project"] {
         std::fs::create_dir_all(world.layout.build(build_id).join(dir)).unwrap();
     }
@@ -497,6 +500,8 @@ fn reuse_job(world: &World) -> BuildJob {
                 space: world.space,
                 slot: "5e".repeat(32),
                 generation: 1,
+                own: std::sync::Arc::new(["app".to_owned()].into()),
+                log_from: 0,
                 fixed: None,
                 taken: Flag::default(),
                 spoiled: Flag::default(),
@@ -576,8 +581,23 @@ async fn only_a_compile_that_ended_by_itself_keeps_its_target() {
         (world.sent().contains(&"keep_target"), world.kept()),
         (false, 0)
     );
+    // One that Cargo ended for another crate than the project's own, or
+    // without naming one, does not (D28).
+    for says in [
+        "",
+        "error: could not compile `dep` (lib) due to 1 previous error",
+        "error: could not compile `app` (lib)\nerror: could not compile `dep` (lib)",
+        "error: could not compile `app` (lib)\n\
+         error: failed to run custom build command for `dep v0.1.0 (registry+https://x)`",
+    ] {
+        world.ends(&[failed(101, says)]);
+        let job = reuse_job(&world);
+        let close = Box::pin(async { Ok(()) });
+        runner.run_two_phases(None, &job, close).await.unwrap();
+        assert_eq!((world.sent(), world.kept()), (removed.into(), 0), "{says}");
+    }
     // One with an error in the source keeps it (D25), after the same question.
-    let error = failed(101, "");
+    let error = failed(101, TYPING_ERROR);
     for (generation, kept) in [(2, 0), (1, 1)] {
         world.generation.store(generation, Ordering::SeqCst);
         world.ends(&[error]);
@@ -674,7 +694,7 @@ async fn slow_work_on_a_target_fails_no_build() {
     for (end, lost_keeps, last) in [
         (GOOD, false, "finish_build"),
         (GOOD, true, "finish_build"),
-        (failed(101, ""), true, "remove_build"),
+        (failed(101, TYPING_ERROR), true, "remove_build"),
     ] {
         world.ends(&[end]);
         {
@@ -696,6 +716,24 @@ async fn slow_work_on_a_target_fails_no_build() {
         let tried = world.layout.build(job.build_id);
         assert!(!tried.exists());
     }
+}
+
+/// A build that is cancelled while the helper works on its files: the removal
+/// waits for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_removal_of_a_cancelled_build_waits_for_the_helper() {
+    let world = World::new();
+    let client = HelperClient::new(&world.helper.socket).with_timeout(Duration::from_secs(1));
+    let runner = HelperRunner {
+        client: client.into(),
+        ..world.backend.build_runner()
+    };
+    let job = reuse_job(&world);
+    world.known.lock().unwrap().slow = Duration::from_millis(1500);
+    let key = "c".repeat(64);
+    runner.discard(&key, job.build_id).await.unwrap();
+    assert_eq!(world.sent(), ["remove_build"]);
+    assert!(!world.layout.build(job.build_id).exists());
 }
 
 /// A build that cannot begin for what it took is made without it.
