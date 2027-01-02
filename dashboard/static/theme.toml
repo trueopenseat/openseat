@@ -1,9 +1,10 @@
-# The theme the dashboard wears. `tokens.css` is a copy of the theme's file of
-# that name; the checksum binds the copy to the release. Renew the three
-# values together when the theme is renewed.
+# The theme the dashboard wears. `tokens.css` and `theme-init.js` are copies of
+# the theme's files of those names; the checksums bind the copies to the
+# release. Renew the values together when the theme is renewed.
 name = "site-theme"
 version = "0.3.0"
 commit = "5a0b5c1ff5d8fa989e99252d976bef25cafc405f"
 
 [sha256]
 "tokens.css" = "3317fa764c6e6f2aadbd1c78259a98f249cc87c80a129d4d08fe0ab98df2a5eb"
+"theme-init.js" = "7dd484e2f74a422d2d94922afa58bb47e01062167bec82a64e541bc3b23f02a8"

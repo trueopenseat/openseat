@@ -1,0 +1,5 @@
+# The root's channel, with the browser's target.
+[toolchain]
+channel = "1.97.0"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]

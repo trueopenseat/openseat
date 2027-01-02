@@ -1,0 +1,32 @@
+# The dashboard in Rust: a workspace of its own, so that the Hub's workspace
+# and lock do not have its crates. `cargo xtask dashboard` builds it. A crate is
+# added only by a decision; each direct one is pinned exactly.
+[workspace]
+resolver = "3"
+members = ["core", "app"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+dashboard-core = { path = "core" }
+openseat-types = { path = "../crates/openseat-types" }
+leptos = { version = "=0.8.23", default-features = false, features = ["csr"] }
+wasm-bindgen = "=0.2.130"
+web-sys = { version = "=0.3.107", features = ["Document", "Element", "HtmlElement", "Node"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Small first. `strip` stays off: `wasm-opt` strips after `wasm-bindgen`.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
