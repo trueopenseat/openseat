@@ -109,11 +109,7 @@ async fn answered(
     match ended.status {
         Some(status::AS_ASKED) => Ok(true),
         Some(status) if status == not => Ok(false),
-        status => Err(MaintError::Failed {
-            op: op.word(),
-            tree: tree.path(),
-            status: status.unwrap_or(-1),
-        }),
+        _ => Err(MaintError::failed(op.word(), tree.path(), ended)),
     }
 }
 
@@ -155,11 +151,7 @@ pub async fn check(
             return Ok(Some((at, why)));
         }
     }
-    Err(MaintError::Failed {
-        op: op.word(),
-        tree: tree.path(),
-        status: found,
-    })
+    Err(MaintError::failed(op.word(), tree.path(), ended))
 }
 
 /// What the volume holds; `None` when there is no such volume.

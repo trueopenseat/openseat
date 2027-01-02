@@ -242,12 +242,8 @@ async fn make_unless_there(
                 uid,
             });
         }
-        status => {
-            return Err(MaintError::Failed {
-                op: "check-dir",
-                tree: tree.path(),
-                status: status.unwrap_or(-1),
-            });
+        _ => {
+            return Err(MaintError::failed("check-dir", tree.path(), there));
         }
     }
     let made = maint
@@ -270,11 +266,7 @@ async fn make_unless_there(
             tree: tree.path().join(name),
             uid,
         }),
-        status => Err(MaintError::Failed {
-            op: "mkdir",
-            tree: tree.path(),
-            status: status.unwrap_or(-1),
-        }),
+        _ => Err(MaintError::failed("mkdir", tree.path(), made)),
     }
 }
 
@@ -418,11 +410,7 @@ pub(crate) async fn owned(
             tree: tree.path().join(name),
             uid: owner,
         }),
-        status => Err(MaintError::Failed {
-            op: "owns",
-            tree: tree.path(),
-            status: status.unwrap_or(-1),
-        }),
+        _ => Err(MaintError::failed("owns", tree.path(), found)),
     }
 }
 
@@ -737,11 +725,7 @@ async fn clear_owned_run_dir(
             tree: tree.path(),
             uid,
         }),
-        status => Err(MaintError::Failed {
-            op: "clear",
-            tree: tree.path(),
-            status: status.unwrap_or(-1),
-        }),
+        _ => Err(MaintError::failed("clear", tree.path(), ended)),
     }
 }
 

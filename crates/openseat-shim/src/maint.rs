@@ -27,6 +27,11 @@
 //! file system (`syncfs`) before it answers 0, so that what it made is on
 //! the disk before the Hub removes the other copy.
 //!
+//! `pack` and `unpack` bring what they write to the disk in steps
+//! (`openseat_shim::archive::WRITE_STEP`): what waits for the disk counts
+//! against the container's memory, and the kernel kills the container when
+//! a slow disk lets it fill.
+//!
 //! The paths are the mounts the Hub gave the container. Each is opened
 //! with `O_NOFOLLOW` on its last part; everything beneath it is reached
 //! through open directories by the library's rules. The exit status
@@ -629,7 +634,9 @@ fn pack(tree: &Path, archive_path: &Path, rest: &[OsString]) -> Result<(), (u8, 
         })?;
     rustix::fs::fchmod(&fd, Mode::from_bits_truncate(0o644))
         .map_err(|e| (PACK_FAULT, format!("cannot give the archive its mode: {e}")))?;
-    let mut out = std::io::BufWriter::new(std::fs::File::from(fd));
+    // In steps, as the memory of the container is bounded.
+    let file = archive::Stepwise::new(std::fs::File::from(fd), archive::to_disk);
+    let mut out = std::io::BufWriter::new(file);
     let rules = if moving {
         archive::Rules::MOVE
     } else {
@@ -828,7 +835,13 @@ fn unpack(
     }
     let dir = open_dir(tree).map_err(failed)?;
     let mut input = std::io::BufReader::new(std::fs::File::from(fd));
-    if let Err(refusal) = archive::unpack_as(&mut input, dir.as_fd(), limits, Some((uid, gid))) {
+    if let Err(refusal) = archive::unpack_by(
+        &mut input,
+        dir.as_fd(),
+        limits,
+        Some((uid, gid)),
+        &mut archive::to_disk,
+    ) {
         let field = match refusal.kind {
             RefusalKind::Content => archive::REFUSED_CONTENT,
             RefusalKind::Limit => archive::REFUSED_LIMIT,
