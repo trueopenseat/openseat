@@ -499,6 +499,7 @@ fn job_of(
         bundle: None,
         disk_limit: None,
         watch: None,
+        cache: None,
         rust: None,
         elixir: Some(ElixirStart {
             phase: if proxy_port.is_some() {
@@ -962,6 +963,7 @@ pub(super) async fn build(
         env_dir,
         build_dir,
         log_path,
+        log_from: 0,
         sink,
         lease,
     };

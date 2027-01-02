@@ -4121,8 +4121,11 @@ impl HubConfig {
     }
 
     fn validate_cache(&self) -> Check {
-        // Until builds use the cache (RS9, tasks V2 to V6): the piece that
-        // turns `curated` on removes this function and its call.
+        // Builds can use the store of crates, but no deployment asks for it
+        // yet, and no helper shows it to a build. What is missing (RS9): the
+        // helper's part (V4), the reuse of `target` (V5), and the scope of a
+        // deployment with its clearing (V6). The piece that ends V6 removes
+        // this function and its call.
         ensure(
             self.cache.strategy != CacheStrategy::Curated,
             CACHE_STRATEGY,

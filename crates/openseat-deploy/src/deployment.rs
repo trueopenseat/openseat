@@ -4826,8 +4826,10 @@ impl<S: Store + 'static> Deployer<S> {
         }
 
         let data = inner.layout.data_dir().to_path_buf();
+        let layout = inner.layout.clone();
         report.temp_dirs = tokio::task::spawn_blocking(move || {
-            let mut removed = 0;
+            // What Rust builds had beside their own directories.
+            let mut removed = openseat_exec::env::crate_store::clear_leftovers(&layout);
             // Build directories: no build survives the Hub.
             for entry in read_dir(&data.join("builds")) {
                 if remove_tree(&entry).is_ok() {

@@ -1609,13 +1609,16 @@ async fn a_deployment_cut_off_by_a_hub_stop_is_marked_interrupted_at_the_next_st
     std::fs::create_dir_all(stray_upload.join("half")).unwrap();
     let stray_build = hub.layout.data_dir().join("builds").join("0193-stray");
     std::fs::create_dir_all(stray_build.join("cache")).unwrap();
+    let stray_crates = hub.layout.cargo_all_crates().join("0193-stray");
+    std::fs::create_dir_all(stray_crates.join("registry")).unwrap();
 
     // The next Hub process, on the same host.
     let next = Hub::on(hub.host.clone(), config());
     let report = next.deployer.recover().await.unwrap();
     assert_eq!(report.deployments, vec![begun.id]);
-    assert_eq!(report.temp_dirs, 2);
+    assert_eq!(report.temp_dirs, 3);
     assert!(!stray_upload.exists());
+    assert!(!stray_crates.exists());
     assert!(!stray_build.exists());
 
     let ended = next.deployment(begun.id).await;
