@@ -515,13 +515,19 @@ With `curated` a Rust build uses
     space**, with the same toolchain, platform, profile, features and vendored
     crates. The project's own code is compiled again each time.
 
+A finished environment is used again too when nothing it was built from has
+changed, but only for the same person, and not after a clearing. So the first
+deployment after the change to `curated` builds, and so does the first one of
+each further person with the same source.
+
 The person is the one who deploys in a browser or with the token of
 `openseat login`. A token made with `openseat tokens create`, a deployment by
 following a Git source, and a rebuild by the operator are nobody's builds: they
 use the crates and compile everything. So do your own with
 `openseat deploy --clean-build`. The log of a deployment that nobody is the
 person of says so. A token of `openseat login` from before this release may not
-say that a person signed in; sign in again to use the cache.
+say that a person signed in, for one who signed in through a provider; sign in
+once more to use the cache.
 
 `openseat cache clear` removes what is kept for a space, of everybody. It stops
 nothing: a build that is running may still go live with what it took from the

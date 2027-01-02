@@ -601,6 +601,10 @@ no node should be ahead of the others.
 a node that names another cookie than the others would send a browser to a
 node the balancer does not read it for.
 
+`strategy` of [`[cache]`](./configuration.md#cache) is compared when it is not
+`none`. Change it as [the table `[rust]`](#changing-the-table-rust). `max_size`
+is only shown when it differs.
+
 ### Changing the table `[rust]`
 
 The nodes cannot take a changed `[rust]` one after the other: a node with
@@ -615,7 +619,8 @@ value is `active`. So the cluster is down for the change:
 3.  Start one node and wait until it is `active`: its values are then the
     cluster's. Start the others.
 
-A node that keeps the older table is refused from then on.
+A node that keeps the older table is refused from then on. `strategy` of
+`[cache]` is changed in the same way.
 
 ## Galaxies
 
