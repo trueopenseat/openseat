@@ -2741,6 +2741,48 @@ async fn a_step_that_takes_too_long_is_given_up() {
     hub.assert_serving(space.id, &first).await;
 }
 
+/// A secret whose key is lost, as in a database that was copied without its
+/// keys, ends the deployment before the build, and the old version serves on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_that_does_not_open_is_said_before_the_build() {
+    use openseat_store::repo::{AccessRepo, IntegrationRepo};
+    let hub = Hub::new().await;
+    let (space, _) = deployed(&hub, "sales").await;
+    let set = hub
+        .deployer
+        .set_secret(space.id, hub.user, "API_KEY", "never shown", false)
+        .await
+        .unwrap();
+    hub.succeeded(&set).await;
+    let version = hub.active_version(space.id).await;
+    let secret = hub.store.list_secrets(space.id).await.unwrap().remove(0);
+    assert!(
+        hub.store
+            .reseal_secret(
+                space.id,
+                "API_KEY",
+                &secret.key_id,
+                "77",
+                &secret.ciphertext
+            )
+            .await
+            .unwrap()
+    );
+    let built = hub.backend.prepares_begun();
+    let project = project("sales", "");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_V2)).await;
+    let ended = hub.finish(begun.id).await;
+    let error = hub
+        .assert_failed(&ended, ErrorCode::StorageDatabaseUnavailable, Phase::Plan)
+        .await;
+    for part in ["`API_KEY`", "id `77`", "set the secret again"] {
+        assert!(error.message.contains(part), "{part}: {}", error.message);
+    }
+    assert!(!error.message.contains("never shown"));
+    assert_eq!(hub.backend.prepares_begun(), built, "nothing is built");
+    hub.assert_serving(space.id, &version).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_streamlit_deployment_finds_its_launch_script_in_the_environment() {
     let hub = Hub::new().await;

@@ -40,6 +40,9 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   `openseat deploy --wait` now waits as long as the deployment before it may take
   (40 minutes with the default limits). Before, the command gave up after one
   minute, and with more than one node the Hub after 30.
+- A secret, or a value the Hub made, that does not open because its key is lost
+  ends a deployment before the build, with the same error as before. It was noticed
+  only after the build.
 
 ### Maintenance containers on a slow disk
 

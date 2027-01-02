@@ -1616,6 +1616,8 @@ impl<S: Store + 'static> Deployer<S> {
         .await?;
         let space = planned.typed(space);
         run.content_type.clone_from(&planned.content_type);
+        self.stored_values_open(&space, &planned.plan, &planned.project.launch.env)
+            .await?;
 
         self.enter(run, DeploymentState::Restoring).await?;
         let restored = step(

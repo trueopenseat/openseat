@@ -1989,7 +1989,8 @@ async fn a_migration_taken_back_that_cannot_be_ended_yet_is_tried_again() {
 
 /// The value that the Hub makes for a release (EL-14) is the migration's
 /// too. One that does not open fails the deployment before anything of the
-/// migration is started, with what to do about it.
+/// migration is started, with what to do about it: before the build, and
+/// also when its key goes while the build runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_migration_has_the_key_that_the_hub_made_or_does_not_start() {
     const NAME: &str = "SECRET_KEY_BASE";
@@ -2005,12 +2006,19 @@ async fn a_migration_has_the_key_that_the_hub_made_or_does_not_start() {
     deployed(&hub, &space, "two").await;
     assert!(hub.fake.run_specs()[1].env[NAME] == made, "another value");
 
-    hub.on_the_database("UPDATE space_generated_values SET key_id = '77'")
-        .await;
     let project = elixir::project("shop", "");
+    let built = hub.backend.prepares_begun();
+    hub.backend.hold_prepare(true);
     let begun = hub
         .begin(space.id, &elixir::files(&project, "three", "migrate"))
         .await;
+    hub.until("the build to begin", || async {
+        hub.backend.prepares_begun() == built + 1
+    })
+    .await;
+    hub.on_the_database("UPDATE space_generated_values SET key_id = '77'")
+        .await;
+    hub.backend.hold_prepare(false);
     let ended = over(&hub, &begun).await;
     assert_eq!(
         ended.error_code,
@@ -2025,6 +2033,23 @@ async fn a_migration_has_the_key_that_the_hub_made_or_does_not_start() {
     ] {
         assert!(said.contains(part), "{part}: {said}");
     }
+    assert_eq!(migrations(&hub, &space).await, 2, "nothing was run");
+
+    // The next one is not built.
+    let begun = hub
+        .begin(space.id, &elixir::files(&project, "three", "migrate"))
+        .await;
+    let ended = over(&hub, &begun).await;
+    assert_eq!(
+        ended.error_code,
+        Some(ErrorCode::StorageDatabaseUnavailable)
+    );
+    let said = message(&hub, &ended);
+    assert!(
+        said.contains("the value the Hub made for `SECRET_KEY_BASE`"),
+        "{said}"
+    );
+    assert_eq!(hub.backend.prepares_begun(), built + 1, "nothing was built");
     assert_eq!(migrations(&hub, &space).await, 2, "nothing was run");
 
     // A secret of that name takes its place, for the migration too.

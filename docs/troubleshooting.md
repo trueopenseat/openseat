@@ -1711,7 +1711,8 @@ at start refuses to start with this code.
 
 A deployment, a change or a start can end with this code and a message of its
 own when a sealed value does not open, for example because the database was
-copied without its keys. A run then ends as `lost` with `run.lost` and the same
+copied without its keys. A deployment asks before its build. A run then ends as
+`lost` with `run.lost` and the same
 message:
 
 *   For a **secret**, the message names it. The operator puts the key file it

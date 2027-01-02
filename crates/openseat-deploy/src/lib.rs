@@ -1181,26 +1181,33 @@ impl<S: Store + 'static> Deployer<S> {
     pub(crate) async fn open_secrets(&self, space: SpaceId) -> Result<BTreeMap<String, String>> {
         let mut opened = BTreeMap::new();
         for secret in self.inner.store.list_secrets(space).await? {
-            let binding = secret_binding(&space.to_string(), &secret.name);
-            let value = self
-                .inner
-                .sealer
-                .open(&secret.key_id, &secret.ciphertext, &binding)
-                .map_err(|e| {
-                    // The stored value cannot be used; only the operator
-                    // can bring the key back.
-                    Error::new(
-                        ErrorCode::StorageDatabaseUnavailable,
-                        format!(
-                            "the secret `{}` cannot be opened ({e}). Restore the key file with \
-                             id `{}` in the keys directory, or set the secret again",
-                            secret.name, secret.key_id
-                        ),
-                    )
-                })?;
+            let value = self.open_secret(&secret)?;
             opened.insert(secret.name, String::from_utf8_lossy(&value).into_owned());
         }
         Ok(opened)
+    }
+
+    /// One secret, opened. The value is wiped when it is dropped.
+    pub(crate) fn open_secret(
+        &self,
+        secret: &openseat_store::model::Secret,
+    ) -> Result<impl std::ops::Deref<Target = Vec<u8>> + use<S>> {
+        let binding = secret_binding(&secret.space_id.to_string(), &secret.name);
+        self.inner
+            .sealer
+            .open(&secret.key_id, &secret.ciphertext, &binding)
+            .map_err(|e| {
+                // The stored value cannot be used; only the operator
+                // can bring the key back.
+                Error::new(
+                    ErrorCode::StorageDatabaseUnavailable,
+                    format!(
+                        "the secret `{}` cannot be opened ({e}). Restore the key file with \
+                         id `{}` in the keys directory, or set the secret again",
+                        secret.name, secret.key_id
+                    ),
+                )
+            })
     }
 
     /// The space's primary address, as stored: the one its instances are

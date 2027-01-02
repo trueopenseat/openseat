@@ -68,9 +68,47 @@ impl<S: Store + 'static> Deployer<S> {
             let stored = stored.ok_or_else(|| {
                 internal(format!("the value the Hub made for `{name}` is not stored"))
             })?;
-            env.insert((*name).to_owned(), self.open_generated_value(&stored)?);
+            let value = self.open_generated_value(&stored)?;
+            env.insert(
+                (*name).to_owned(),
+                String::from_utf8_lossy(&value).into_owned(),
+            );
         }
         Ok(env)
+    }
+
+    /// Whether what is sealed for the space opens, as the end of a deployment
+    /// of `plan` needs it: asked before the build, so that a lost key is not
+    /// noticed only after it. Each value is wiped at once, and nothing is
+    /// made. The start opens them again, for a key can go meanwhile.
+    ///
+    /// `launch` is the plain variables of the space's settings, which win
+    /// over a value of the Hub's as in [`Deployer::generated_env`].
+    pub(crate) async fn stored_values_open(
+        &self,
+        space: &Space,
+        plan: &VersionPlan,
+        launch: &Env,
+    ) -> Result<()> {
+        let of_the_plan = match plan {
+            VersionPlan::Service(plan) => &plan.launch.env,
+            VersionPlan::Job(job) if job.run_on_deploy => &job.run.env,
+            // It starts nothing now. Its secrets can be set before it runs.
+            VersionPlan::Job(_) => return Ok(()),
+        };
+        let secrets = self.inner.store.list_secrets(space.id).await?;
+        for secret in &secrets {
+            self.open_secret(secret)?;
+        }
+        for name in plan.environment().map_or(&[][..], names_for) {
+            let given = launch.contains_key(*name)
+                || of_the_plan.contains_key(*name)
+                || secrets.iter().any(|secret| secret.name == **name);
+            if !given && let Some(stored) = self.generated_value(space, name).await? {
+                self.open_generated_value(&stored)?;
+            }
+        }
+        Ok(())
     }
 
     /// The names of the variables that the Hub's own values give the space's
@@ -137,10 +175,13 @@ impl<S: Store + 'static> Deployer<S> {
         })
     }
 
-    fn open_generated_value(&self, value: &GeneratedValue) -> Result<String> {
+    /// The value is wiped when it is dropped.
+    fn open_generated_value(
+        &self,
+        value: &GeneratedValue,
+    ) -> Result<impl std::ops::Deref<Target = Vec<u8>> + use<S>> {
         let binding = generated_value_binding(&value.space_id.to_string(), &value.name);
-        let opened = self
-            .inner
+        self.inner
             .sealer
             .open(&value.key_id, &value.ciphertext, &binding)
             .map_err(|e| {
@@ -155,7 +196,6 @@ impl<S: Store + 'static> Deployer<S> {
                         value.name, value.key_id
                     ),
                 )
-            })?;
-        Ok(String::from_utf8_lossy(&opened).into_owned())
+            })
     }
 }

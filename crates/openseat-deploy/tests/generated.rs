@@ -526,10 +526,12 @@ async fn a_value_that_does_not_open_is_said_and_a_secret_takes_its_place() {
 
     // A deployment ends, and says what to do. No new value is made.
     let project = project_of("hello", "");
+    let built = hub.backend.prepares_begun();
     let begun = hub.begin(space.id, &files(&project, "# two\n")).await;
     let ended = hub.finish(begun.id).await;
     let error = hub.deployer.deployment_error(&ended).unwrap();
     assert_eq!(error.code, ErrorCode::StorageDatabaseUnavailable);
+    assert_eq!(hub.backend.prepares_begun(), built, "said before the build");
     for part in [
         "`SECRET_KEY_BASE`",
         "set a secret of that name",
