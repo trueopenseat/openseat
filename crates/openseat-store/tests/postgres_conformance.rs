@@ -2261,10 +2261,9 @@ async fn a_certificate_for_another_name_is_refused() {
         settings.tls = tls;
         PgStore::open(&settings, NOW).await.unwrap().close().await;
     }
-    // Another name is refused by verify-full, and by verify-ca too: sqlx
-    // 0.8.6 lets through only rustls's older name error, and rustls 0.23
-    // reports a newer one. If an update of either makes verify-ca accept
-    // the name, this test fails, and the documentation must change.
+    // Another name is refused by verify-full, and by verify-ca too, as the
+    // documentation says: sqlx 0.8.6 did so in either of its modes, and
+    // since sqlx 0.9 the store asks for the name to be checked.
     for tls in [TlsMode::VerifyFull, TlsMode::VerifyCa] {
         let mut settings = case.settings();
         settings.host = other.clone();
@@ -2277,6 +2276,119 @@ async fn a_certificate_for_another_name_is_refused() {
             Ok(_) => panic!("a certificate for another name was accepted"),
         }
     }
+}
+
+/// A certificate renewed in its file is used from the next connection on,
+/// without a restart, by the pools and by the lease's own connection: sqlx
+/// 0.9 would read the file once and keep what it read with the options.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_connection_reads_the_certificate_s_file_again() {
+    let Some(case) = case().await else { return };
+    let Some(ca) = &case.server.ca else {
+        eprintln!("skipped: the server's file names no `tls_ca_file`");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ca.crt");
+    let good = std::fs::read(ca).unwrap();
+    std::fs::write(&file, &good).unwrap();
+    let mut settings = case.settings();
+    settings.ca = Some(file.clone());
+    settings.connect_timeout = Duration::from_secs(5);
+    let store = PgStore::open(&settings, NOW).await.unwrap();
+    assert!(store.ping().await);
+    assert!(store.background().ping().await);
+
+    // What the file holds now is no certificate: no connection is made.
+    std::fs::write(
+        &file,
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    assert!(store.session_for_tests().await.is_err());
+    let mut admin = case.admin().await;
+    sqlx::query("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename = $1")
+        .bind(&case.role)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert!(!store.ping().await);
+    assert!(!store.background().ping().await);
+
+    // The good one again: both connect, though the last try failed.
+    std::fs::write(&file, &good).unwrap();
+    assert!(store.ping().await);
+    assert!(store.background().ping().await);
+    store
+        .session_for_tests()
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    store.close().await;
+}
+
+/// Why no connection is had is told apart: a closed store, every
+/// connection in use, a refused password, and a server that has no
+/// connection left for the role. Each is made to happen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn why_there_is_no_connection_is_told_apart() {
+    let Some(case) = case().await else { return };
+    let mut settings = case.settings();
+    settings.connect_timeout = Duration::from_secs(2);
+    let store = PgStore::open(&settings, NOW).await.unwrap();
+    let mut admin = case.admin().await;
+
+    // Every reader waits for the table, until none is left.
+    sqlx::raw_sql("BEGIN; LOCK TABLE groups")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let asked: Vec<_> = (0..settings.pool_size + 1)
+        .map(|_| {
+            let store = store.clone();
+            tokio::spawn(async move { store.group(group("g").id).await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    sqlx::raw_sql("ROLLBACK").execute(&mut admin).await.unwrap();
+    let mut in_use = 0;
+    for asked in asked {
+        if let Err(e) = asked.await.unwrap() {
+            assert!(
+                e.to_string().contains("no database connection became free"),
+                "{e:?}"
+            );
+            in_use += 1;
+        }
+    }
+    assert!(in_use > 0);
+
+    store.close().await;
+    let e = store.group(group("g").id).await.unwrap_err();
+    assert!(e.to_string().contains("the store is closed"), "{e:?}");
+
+    let mut wrong = case.settings();
+    wrong.password = Some(Password::new("another".to_owned()));
+    let e = PgStore::open(&wrong, NOW).await.err().unwrap();
+    assert!(e.to_string().contains("(SQLSTATE 28P01)"), "{e:?}");
+
+    sqlx::query("SELECT set_config('openseat.role', $1, false)")
+        .bind(&case.role)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "DO $$ BEGIN
+             EXECUTE format('ALTER ROLE %I CONNECTION LIMIT 0', current_setting('openseat.role'));
+         END $$",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let e = PgStore::open(&settings, NOW).await.err().unwrap();
+    assert!(e.to_string().contains("(SQLSTATE 53300)"), "{e:?}");
 }
 
 // ---------------------------------------------------------------------
@@ -2310,6 +2422,21 @@ async fn errors_hold_neither_the_password_nor_a_row_s_values() {
     let e = PgStore::open(&wrong, NOW).await.err().unwrap();
     assert!(matches!(e, StoreError::Unavailable(_)), "{e:?}");
     holds_no_secret("a wrong password", &format!("{e} {e:?}"), &secrets);
+
+    // A password that cannot be used to sign in: sqlx's error names the
+    // character it refuses.
+    for (password, character) in [
+        ("before\u{e000}after", ["\u{e000}", "e000"]),
+        ("before\u{1f600}after", ["\u{1f600}", "1f600"]),
+    ] {
+        let mut refused = case.settings();
+        refused.password = Some(Password::new(password.to_owned()));
+        let e = PgStore::open(&refused, NOW).await.err().unwrap();
+        let text = format!("{e} {e:?}");
+        assert!(text.contains("the password holds a character"), "{text}");
+        holds_no_secret("such a password", &text, &character);
+        holds_no_secret("such a password", &text, &["before"]);
+    }
 
     // A duplicate key.
     let store = case.open().await;
@@ -5357,19 +5484,20 @@ fn no_query_is_built_at_run_time() {
     let module = std::fs::read_to_string(root.join("src/postgres/mod.rs")).unwrap();
     // So does `script`, the one way to a migration's text. Their bodies
     // are the only calls with a text that is not written there, but for a
-    // read that runs again: its text is the one of the query it was given.
+    // query that is made again: its text is the one of a query it was
+    // given, which `SqlStr` says.
     const WRAPPERS: [(&str, &str); 3] = [
         (
             "pub(crate) fn sql<'q>(text: &'static str) -> Query<'q> {",
             "sqlx::query(text)",
         ),
         (
-            "pub(crate) fn script(text: &'static str) -> sqlx::RawSql<'static> {",
+            "pub(crate) fn script(text: &'static str) -> sqlx::RawSql {",
             "sqlx::raw_sql(text)",
         ),
         (
-            "let text = query.sql();",
-            "let same = |arguments: PgArguments| sqlx::query_with(text, arguments);",
+            "pub(crate) fn again(text: sqlx::SqlStr, arguments: PgArguments) -> Query<'static> {",
+            "sqlx::query_with(text, arguments)",
         ),
     ];
     for (signature, _) in WRAPPERS {
@@ -5425,6 +5553,10 @@ fn no_query_is_built_at_run_time() {
                 "{at}: a leaked text"
             );
             assert!(!code.contains("concat!("), "{at}: concat!");
+            assert!(
+                !code.contains("AssertSqlSafe"),
+                "{at}: a text asserted to be safe"
+            );
             if code.trim_start().starts_with("use sqlx") {
                 for bare in ["query", "query_as", "query_scalar", "raw_sql"] {
                     let imported = code
@@ -5475,6 +5607,38 @@ fn no_query_is_built_at_run_time() {
             }
         }
     }
+}
+
+/// The store's own code says of a text made at run time that it is safe in
+/// three places only, each read for what goes into it: the two of
+/// `ident.rs`, and `built` of the SQLite code, whose parts are texts of the
+/// source.
+#[test]
+fn a_text_is_asserted_safe_in_the_known_places_only() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    let mut found = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let name = file.strip_prefix(&root).unwrap().to_string_lossy();
+        for line in text.lines() {
+            let code = line.split("//").next().unwrap_or("");
+            if code.contains("AssertSqlSafe") {
+                found.push(format!("{}: {}", name.replace('\\', "/"), code.trim()));
+            }
+        }
+    }
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            "ident.rs: sqlx::query(sqlx::AssertSqlSafe(built.0.as_str()))",
+            "ident.rs: sqlx::query(sqlx::AssertSqlSafe(built.0.as_str()))",
+            "sqlite/mod.rs: ) -> sqlx::AssertSqlSafe<String> {",
+            "sqlite/mod.rs: sqlx::AssertSqlSafe(text)",
+        ]
+    );
 }
 
 /// The texts of `src/postgres/` that are statements: every string literal
@@ -5535,6 +5699,7 @@ fn statements_of_the_source() -> Vec<(String, String)> {
 
 #[tokio::test]
 async fn every_statement_of_the_source_is_prepared_by_the_server() {
+    use sqlx::SqlSafeStr as _;
     // L-2: each text is parsed and planned against a migrated schema, with
     // no type given for its parameters, as the server sees it first.
     let Some(case) = case().await else { return };
@@ -5544,7 +5709,10 @@ async fn every_statement_of_the_source_is_prepared_by_the_server() {
     assert!(statements.len() > 300, "{} statements", statements.len());
     let mut refused = Vec::new();
     for (file, text) in &statements {
-        if let Err(e) = sqlx::Executor::prepare(&mut conn, text.as_str()).await {
+        if let Err(e) =
+            sqlx::Executor::prepare(&mut conn, sqlx::AssertSqlSafe(text.as_str()).into_sql_str())
+                .await
+        {
             refused.push(format!("{file}: {e}: {text}"));
         }
     }
@@ -5994,7 +6162,10 @@ async fn the_fortieth_migration_undone_gives_the_schema_of_39_back() {
     .unwrap();
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
-        sqlx::raw_sql(&text).execute(&mut conn).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(text))
+            .execute(&mut conn)
+            .await
+            .unwrap();
     }
     let store = PgStore::open_with(&plain.settings(), NOW, Migrations::None)
         .await
@@ -6408,7 +6579,7 @@ async fn the_writes_of_a_galaxys_space_wait_in_the_order_of_the_locks() {
             store.put_offer(&offer).await.unwrap();
         }
         let (mut holder, mut watcher) = (case.admin().await, case.admin().await);
-        sqlx::raw_sql(&format!("BEGIN; {held}"))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("BEGIN; {held}")))
             .execute(&mut holder)
             .await
             .unwrap();
@@ -6465,12 +6636,14 @@ async fn the_writes_of_a_galaxys_space_wait_in_the_order_of_the_locks() {
         }
         assert!(waits, "{name}: does not wait");
         for row in free {
-            let taken = sqlx::raw_sql(&format!("BEGIN; {row} NOWAIT; ROLLBACK"))
-                .execute(&mut watcher)
-                .await;
+            let taken = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "BEGIN; {row} NOWAIT; ROLLBACK"
+            )))
+            .execute(&mut watcher)
+            .await;
             assert!(taken.is_ok(), "{name}: holds {row}: {taken:?}");
         }
-        sqlx::raw_sql(&format!("{does}; COMMIT"))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("{does}; COMMIT")))
             .execute(&mut holder)
             .await
             .unwrap();

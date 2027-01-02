@@ -508,9 +508,10 @@ const CLOSE_WAIT: Duration = Duration::from_secs(10);
 /// Closes `pool`, and answers only once each of its connections is
 /// closed.
 ///
-/// The pool's own `close` can answer while a connection is still open: one
-/// that was on its way back to the pool when the pool was closed is put
-/// among the idle ones after `close` looked there for the last time. It is
+/// The pool's own `close` could, up to sqlx 0.8, answer while a connection
+/// was still open: one that was on its way back to the pool when the pool
+/// was closed was put among the idle ones after `close` looked there for
+/// the last time; sqlx 0.9 waits for it, but without an end. It was
 /// then closed only when the pool is dropped, on a thread of its own, at
 /// no known time. For the writer that is too late: the last connection
 /// that can write moves the write-ahead log into the database file as it
@@ -776,7 +777,7 @@ async fn enforce_references(conn: &mut sqlx::SqliteConnection) -> StoreResult<()
 async fn apply(
     conn: &mut sqlx::SqliteConnection,
     number: i64,
-    sql: &str,
+    sql: &'static str,
     now: Millis,
     adopt: Option<&str>,
 ) -> StoreResult<()> {
@@ -899,7 +900,24 @@ fn repeated_insert<T: PartialEq>(stored: Option<T>, inserted: &T) -> StoreResult
     }
 }
 
-type Query<'q> = sqlx::query::Query<'q, sqlx::Sqlite, SqliteArguments<'q>>;
+/// A statement whose text is put together at run time: `template` with each
+/// name of `parts` replaced by its text. All of it is text of the source,
+/// which the types ask for, so no value and no input can be in it; values
+/// are bound. The one place of this store that says so to sqlx, beside
+/// [`crate::ident`].
+fn built(
+    template: &'static str,
+    parts: &[(&'static str, &'static str)],
+) -> sqlx::AssertSqlSafe<String> {
+    let mut text = template.to_owned();
+    for (name, part) in parts {
+        debug_assert!(text.contains(name), "{name} is not in the statement");
+        text = text.replace(name, part);
+    }
+    sqlx::AssertSqlSafe(text)
+}
+
+type Query<'q> = sqlx::query::Query<'q, sqlx::Sqlite, SqliteArguments>;
 
 /// Runs a query for at most one row.
 async fn fetch_opt<'c, E, T>(
@@ -969,6 +987,8 @@ fn unmatched<T>(stored: Option<T>) -> StoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod refusals;
 
     /// What a cluster showed: in a pod the directory of the database is
     /// root's and the Hub is not root. Nothing is handed over then, and

@@ -134,14 +134,14 @@ pub fn insert_values(table: &str, columns: &[&str]) -> Option<Built> {
 pub(crate) fn pg(
     built: &Built,
 ) -> sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments> {
-    sqlx::query(&built.0)
+    sqlx::query(sqlx::AssertSqlSafe(built.0.as_str()))
 }
 
 /// The query of a built statement, on SQLite.
 pub(crate) fn sqlite(
     built: &Built,
-) -> sqlx::query::Query<'_, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'_>> {
-    sqlx::query(&built.0)
+) -> sqlx::query::Query<'_, sqlx::Sqlite, sqlx::sqlite::SqliteArguments> {
+    sqlx::query(sqlx::AssertSqlSafe(built.0.as_str()))
 }
 
 #[cfg(test)]

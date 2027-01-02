@@ -660,21 +660,23 @@ impl Database {
         let role_password = server.role_password.clone();
         block(|| async {
             let mut conn = PgConnection::connect_with(&options).await.unwrap();
-            sqlx::raw_sql(&format!("CREATE DATABASE {OWN_DATABASE}"))
-                .execute(&mut conn)
-                .await
-                .expect("the database is made");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "CREATE DATABASE {OWN_DATABASE}"
+            )))
+            .execute(&mut conn)
+            .await
+            .expect("the database is made");
             let _ = conn.close().await;
         });
         let options = server.admin_options(OWN_DATABASE);
         block(|| async {
             let mut conn = PgConnection::connect_with(&options).await.unwrap();
             // The password is of the harness's own making: hexadecimal.
-            sqlx::raw_sql(&format!(
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                 "CREATE ROLE {OWN_ROLE} LOGIN PASSWORD '{role_password}';
                  CREATE SCHEMA {OWN_SCHEMA} AUTHORIZATION {OWN_ROLE};
                  ALTER ROLE {OWN_ROLE} SET search_path = {OWN_SCHEMA}"
-            ))
+            )))
             .execute(&mut conn)
             .await
             .expect("the role and the schema are made");
@@ -1077,10 +1079,12 @@ impl Database {
                     let mut conn = PgConnection::connect_with(&options)
                         .await
                         .expect("the administrative role connects");
-                    sqlx::raw_sql(&format!("SET search_path = {OWN_SCHEMA}"))
-                        .execute(&mut conn)
-                        .await
-                        .unwrap();
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                        "SET search_path = {OWN_SCHEMA}"
+                    )))
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
                     let rows = run(&mut conn, &sql).await;
                     let _ = conn.close().await;
                     rows
@@ -1369,11 +1373,15 @@ async fn try_run(
 ) -> Result<Vec<serde_json::Value>, sqlx::Error> {
     let wrapped = match gives(sql).unwrap_or_else(|why| panic!("{why}")) {
         Gives::Nothing => {
-            sqlx::raw_sql(sql).execute(conn).await?;
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(conn)
+                .await?;
             return Ok(Vec::new());
         }
         Gives::Shown => {
-            let rows = sqlx::raw_sql(sql).fetch_all(conn).await?;
+            let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .fetch_all(conn)
+                .await?;
             return Ok(rows
                 .iter()
                 .map(|row| serde_json::json!({ "value": row.try_get::<String, _>(0).unwrap_or_default() }))
@@ -1384,7 +1392,9 @@ async fn try_run(
             format!("WITH q AS ({sql}) SELECT row_to_json(q)::text FROM q")
         }
     };
-    let rows = sqlx::raw_sql(&wrapped).fetch_all(conn).await?;
+    let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(wrapped))
+        .fetch_all(conn)
+        .await?;
     Ok(rows
         .iter()
         .map(|row| {
@@ -1434,7 +1444,9 @@ impl Through {
     pub fn prepared(&mut self, sql: &str, limit: Duration) -> Option<Result<usize, String>> {
         let mut conn = self.conn.take().expect("the connection is still usable");
         let done = self.runtime.block_on(async {
-            let asked = sqlx::query(sql).persistent(true).fetch_all(&mut conn);
+            let asked = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .persistent(true)
+                .fetch_all(&mut conn);
             match tokio::time::timeout(limit, asked).await {
                 Ok(done) => Some((done.map(|rows| rows.len()), conn)),
                 Err(_) => None,

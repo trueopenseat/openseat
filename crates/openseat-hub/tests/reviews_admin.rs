@@ -2120,11 +2120,11 @@ fn the_versions_a_node_cannot_start_are_listed_with_space_number_and_what_is_not
         let mut conn = server
             .admin(openseat_store::testing_postgres::DATABASE)
             .await;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE \"{schema}\".versions SET plan = '{{\"kind\":\"from_the_next_release\"}}' \
              WHERE id = '{}'",
             two.id
-        ))
+        )))
         .execute(&mut conn)
         .await
         .unwrap();

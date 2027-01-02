@@ -188,6 +188,3 @@ The project:
     a small shared machine with the `process` backend only:
     [docs/performance.md](./performance.md). Nothing was measured with
     the `systemd` backend or on the reference host.
-*   One security advisory is accepted in `deny.toml` with its reason: the
-    bundled SQLite (RUSTSEC-2026-0459). The fix needs a newer major
-    version of the database library.

@@ -292,7 +292,7 @@ fn sql(db: &TestDatabase, statement: &str, id: &str) {
                     .block_on(async {
                         use sqlx::Connection;
                         let mut conn = db.admin().await;
-                        sqlx::query(statement)
+                        sqlx::query(sqlx::AssertSqlSafe(statement))
                             .bind(id)
                             .execute(&mut conn)
                             .await
@@ -460,7 +460,10 @@ fn as_administrator(db: &TestDatabase, script: &str) {
                     .block_on(async {
                         use sqlx::Connection;
                         let mut conn = db.admin().await;
-                        sqlx::raw_sql(script).execute(&mut conn).await.unwrap();
+                        sqlx::raw_sql(sqlx::AssertSqlSafe(script))
+                            .execute(&mut conn)
+                            .await
+                            .unwrap();
                         let _ = conn.close().await;
                     })
             })

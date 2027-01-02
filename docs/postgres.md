@@ -60,9 +60,11 @@ printf '%s\n' '…' > /etc/openseat/database.password
 ```
 
 The file holds the password; one line end at its end is removed and
-nothing else. The Hub refuses a file that another user can read or write,
-or that belongs to another user than the Hub's or root. A symbolic link is
-followed and the file it names is checked.
+nothing else. Characters that SCRAM's rules (SASLprep) refuse, such as
+control characters and emojis, cannot be used in it. The Hub refuses a
+file that another user can read or write, or that belongs to another user
+than the Hub's or root. A symbolic link is followed and the file it names
+is checked.
 
 ### Signing in: `pg_hba.conf`
 
@@ -83,9 +85,10 @@ followed and the file it names is checked.
 chain to a trusted CA and name `database.host`. Trusted CAs are the
 system's, and the certificates of `database.tls_ca_file` in addition to
 them. `"verify-ca"` is meant for a certificate that does not name the host;
-with the client library of this release (sqlx 0.8.6 with rustls) the name
-is checked all the same, so a certificate for another name is refused in
-both modes. `"disable"` is accepted only for a Unix socket directory. A
+in this release the name is checked all the same, so a certificate for
+another name is refused in both modes. Every new connection reads the
+files of `tls_ca_file`, `tls_client_cert` and `tls_client_key` again, so a
+renewed certificate needs no restart. `"disable"` is accepted only for a Unix socket directory. A
 client certificate must be X.509 version 3: one made without extensions is
 refused by the client before it is sent.
 
