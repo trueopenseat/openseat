@@ -378,13 +378,13 @@ impl<S: Store + 'static> Deployer<S> {
         self.runs_here(space)?;
         let generation = inner.store.next_cargo_cache_generation(space.id).await?;
         let freed_bytes = self.remove_slots_of(space.id).await;
-        let serving_from_cache = self.serves_from_cache(space).await?;
         inner.events.record(
             Event::new("cache.cleared", self.now())
                 .space(space.id)
                 .actor(user, client)
                 .detail(json!({ "generation": generation, "freed_bytes": freed_bytes })),
         );
+        let serving_from_cache = self.serves_from_cache(space).await?;
         Ok(CacheCleared {
             generation,
             freed_bytes,
