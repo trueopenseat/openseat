@@ -1298,7 +1298,12 @@ fn the_dashboard_changes_integrations_and_backends_by_reviews_and_reads_the_serv
         return;
     }
     require_playwright();
-    let hub = PlainHub::start(ON);
+    // The hosts of the `github` template are listed so that the review of an
+    // integration of it does not depend on what this machine's resolver
+    // answers for them: nothing here calls them.
+    let hub = PlainHub::start(&format!(
+        "{ON}\n[integrations]\nallow_private_hosts = [\"api.github.com\", \"github.com\"]\n"
+    ));
     let cookie = hub.cookie_of("admin");
     let secret = "TOPSECRET-typed-in-the-form";
     // On a database of the cluster a second node is a member, so that a drain
