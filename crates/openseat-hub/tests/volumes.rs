@@ -662,8 +662,16 @@ impl Direct {
     async fn run(&mut self, sql: &str) {
         use sqlx::Executor;
         match self {
-            Direct::Postgres(at) => drop(at.execute(sqlx::raw_sql(sql)).await.unwrap()),
-            Direct::Sqlite(at) => drop(at.execute(sqlx::raw_sql(sql)).await.unwrap()),
+            Direct::Postgres(at) => drop(
+                at.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(sql)))
+                    .await
+                    .unwrap(),
+            ),
+            Direct::Sqlite(at) => drop(
+                at.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(sql)))
+                    .await
+                    .unwrap(),
+            ),
         }
     }
 }

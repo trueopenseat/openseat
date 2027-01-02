@@ -317,8 +317,28 @@ impl<'c> Tx<'c> {
         self.store.inner.hooks.note(self.method, sql);
     }
 
+    /// Records the statement of `query`, when recording: sqlx gives the
+    /// text of a query only in exchange for the query, so the same one is
+    /// made again and given back.
+    #[cfg(feature = "race-hooks")]
+    fn noted<'q>(&self, mut query: Query<'q>) -> TxResult<Query<'q>> {
+        use sqlx::Execute;
+        let arguments = query
+            .take_arguments()
+            .map_err(sqlx::Error::Encode)?
+            .unwrap_or_default();
+        let text = query.sql();
+        self.note(text.as_str());
+        Ok(super::again(text, arguments))
+    }
+
+    #[cfg(not(feature = "race-hooks"))]
+    fn noted<'q>(&self, query: Query<'q>) -> TxResult<Query<'q>> {
+        Ok(query)
+    }
+
     pub(crate) async fn execute(&mut self, query: Query<'_>) -> TxResult<u64> {
-        self.note(sqlx::Execute::sql(&query));
+        let query = self.noted(query)?;
         let changed = query.execute(&mut *self.tx).await?.rows_affected();
         self.ran().await;
         Ok(changed)
@@ -329,7 +349,7 @@ impl<'c> Tx<'c> {
         query: Query<'_>,
         from: fn(&PgRow) -> StoreResult<T>,
     ) -> TxResult<Option<T>> {
-        self.note(sqlx::Execute::sql(&query));
+        let query = self.noted(query)?;
         let row = query.fetch_optional(&mut *self.tx).await?;
         self.ran().await;
         Ok(row.as_ref().map(from).transpose()?)
@@ -340,7 +360,7 @@ impl<'c> Tx<'c> {
         query: Query<'_>,
         from: fn(&PgRow) -> StoreResult<T>,
     ) -> TxResult<T> {
-        self.note(sqlx::Execute::sql(&query));
+        let query = self.noted(query)?;
         let row = query.fetch_one(&mut *self.tx).await?;
         self.ran().await;
         Ok(from(&row)?)
@@ -351,7 +371,7 @@ impl<'c> Tx<'c> {
         query: Query<'_>,
         from: fn(&PgRow) -> StoreResult<T>,
     ) -> TxResult<Vec<T>> {
-        self.note(sqlx::Execute::sql(&query));
+        let query = self.noted(query)?;
         let rows = query.fetch_all(&mut *self.tx).await?;
         self.ran().await;
         Ok(rows.iter().map(from).collect::<StoreResult<Vec<T>>>()?)
@@ -370,7 +390,7 @@ impl<'c> Tx<'c> {
     /// the guard out.
     pub(crate) async fn guard_row(&mut self, query: Query<'_>) -> TxResult<()> {
         if !self.unguarded() {
-            self.note(sqlx::Execute::sql(&query));
+            let query = self.noted(query)?;
             query.fetch_all(&mut *self.tx).await?;
         }
         self.reached(Point::AfterGuard).await;
@@ -412,7 +432,7 @@ impl<'c> Tx<'c> {
         if self.unguarded() {
             return Ok(true);
         }
-        self.note(sqlx::Execute::sql(&query));
+        let query = self.noted(query)?;
         match query.fetch_optional(&mut *self.tx).await? {
             Some(row) => Ok(super::get(&row, "known")?),
             None => Ok(true),
@@ -437,7 +457,7 @@ impl<'c> Tx<'c> {
         if self.unguarded() {
             return Ok(None);
         }
-        self.note(sqlx::Execute::sql(&query));
+        let query = self.noted(query)?;
         let rows = query.fetch_all(&mut *self.tx).await?;
         let ids = rows
             .iter()

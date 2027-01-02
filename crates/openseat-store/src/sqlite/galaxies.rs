@@ -11,8 +11,8 @@ use super::deploys::DEPLOYMENT_OVER;
 use super::roles::{scalar, stored_role};
 use super::spaces::{SPACE, principal_columns, put_rule, space_from};
 use super::{
-    Query, SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, json, map_error, parsed,
-    repeated_insert, unmatched,
+    Query, SqliteStore, built, corrupt, execute, fetch_list, fetch_opt, get, json, map_error,
+    parsed, repeated_insert, unmatched,
 };
 use crate::model::{
     CHANGE_RUNS_AT_MOST_MS, Galaxy, GalaxyMember, IN_A_GALAXY, Millis, MountEnd, MoveEvents,
@@ -734,14 +734,15 @@ pub(super) async fn work_under_way(
     now: Millis,
 ) -> StoreResult<bool> {
     let busy = fetch_opt(
-        sqlx::query(&format!(
+        sqlx::query(built(
             "SELECT 1 WHERE EXISTS (SELECT 1 FROM deployments
                      WHERE space_id = ?1 AND NOT {DEPLOYMENT_OVER})
                     OR EXISTS (SELECT 1 FROM changes
                      WHERE space_id = ?1 AND state NOT IN ('succeeded', 'failed')
                        AND updated_at > ?2)
                     OR EXISTS (SELECT 1 FROM rebuild_spaces
-                     WHERE space_id = ?1 AND state = 'deploying' AND phase IS NOT NULL)"
+                     WHERE space_id = ?1 AND state = 'deploying' AND phase IS NOT NULL)",
+            &[("{DEPLOYMENT_OVER}", DEPLOYMENT_OVER)],
         ))
         .bind(space)
         .bind(now - CHANGE_RUNS_AT_MOST_MS),

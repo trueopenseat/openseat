@@ -210,13 +210,16 @@ mod tests {
         let store = SqliteStore::open(&dir.path().join("hub.db"), 0)
             .await
             .unwrap();
-        let steps = sqlx::query(&format!("EXPLAIN QUERY PLAN {ALL_AFTER}"))
-            .bind("")
-            .bind(0_i64)
-            .bind(1_i64)
-            .fetch_all(&store.readers)
-            .await
-            .unwrap();
+        let steps = sqlx::query(crate::sqlite::built(
+            "EXPLAIN QUERY PLAN {ALL_AFTER}",
+            &[("{ALL_AFTER}", ALL_AFTER)],
+        ))
+        .bind("")
+        .bind(0_i64)
+        .bind(1_i64)
+        .fetch_all(&store.readers)
+        .await
+        .unwrap();
         let steps: Vec<String> = steps.iter().map(|row| row.get("detail")).collect();
         assert_eq!(
             steps,

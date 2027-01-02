@@ -503,9 +503,10 @@ const CLOSE_WAIT: Duration = Duration::from_secs(10);
 /// Closes `pool`, and answers only once each of its connections is
 /// closed.
 ///
-/// The pool's own `close` can answer while a connection is still open: one
-/// that was on its way back to the pool when the pool was closed is put
-/// among the idle ones after `close` looked there for the last time. It is
+/// The pool's own `close` could, up to sqlx 0.8, answer while a connection
+/// was still open: one that was on its way back to the pool when the pool
+/// was closed was put among the idle ones after `close` looked there for
+/// the last time; sqlx 0.9 waits for it, but without an end. It was
 /// then closed only when the pool is dropped, on a thread of its own, at
 /// no known time. For the writer that is too late: the last connection
 /// that can write moves the write-ahead log into the database file as it
@@ -771,7 +772,7 @@ async fn enforce_references(conn: &mut sqlx::SqliteConnection) -> StoreResult<()
 async fn apply(
     conn: &mut sqlx::SqliteConnection,
     number: i64,
-    sql: &str,
+    sql: &'static str,
     now: Millis,
     adopt: Option<&str>,
 ) -> StoreResult<()> {
@@ -894,7 +895,24 @@ fn repeated_insert<T: PartialEq>(stored: Option<T>, inserted: &T) -> StoreResult
     }
 }
 
-type Query<'q> = sqlx::query::Query<'q, sqlx::Sqlite, SqliteArguments<'q>>;
+/// A statement whose text is put together at run time: `template` with each
+/// name of `parts` replaced by its text. All of it is text of the source,
+/// which the types ask for, so no value and no input can be in it; values
+/// are bound. The one place of this store that says so to sqlx, beside
+/// [`crate::ident`].
+fn built(
+    template: &'static str,
+    parts: &[(&'static str, &'static str)],
+) -> sqlx::AssertSqlSafe<String> {
+    let mut text = template.to_owned();
+    for (name, part) in parts {
+        debug_assert!(text.contains(name), "{name} is not in the statement");
+        text = text.replace(name, part);
+    }
+    sqlx::AssertSqlSafe(text)
+}
+
+type Query<'q> = sqlx::query::Query<'q, sqlx::Sqlite, SqliteArguments>;
 
 /// Runs a query for at most one row.
 async fn fetch_opt<'c, E, T>(
@@ -984,6 +1002,73 @@ mod tests {
         assert!(hand_over_needed((1001, 1001), (1000, 1000), false));
     }
     use sqlx::Connection;
+
+    /// What SQLite refuses is told apart by its codes: each refusal is
+    /// made to happen here, by the SQLite that is built in.
+    #[tokio::test]
+    async fn what_sqlite_refuses_is_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = SqliteConnectOptions::new()
+            .filename(dir.path().join("refused.db"))
+            .create_if_missing(true)
+            .busy_timeout(Duration::ZERO);
+        let mut conn = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+             CREATE TABLE b (a INTEGER REFERENCES a (id), filler BLOB);
+             INSERT INTO a (id, name) VALUES (1, 'one')",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        async fn refused(conn: &mut sqlx::SqliteConnection, sql: &'static str) -> StoreError {
+            map_error(sqlx::query(sql).execute(conn).await.unwrap_err())
+        }
+        let why = |e: StoreError| match e {
+            StoreError::Unavailable(why) => why,
+            other => panic!("{other:?}"),
+        };
+        for same in [
+            "INSERT INTO a (id, name) VALUES (2, 'one')",
+            "INSERT INTO a (id, name) VALUES (1, 'two')",
+        ] {
+            let e = refused(&mut conn, same).await;
+            assert!(matches!(e, StoreError::NameTaken), "{e:?}");
+        }
+        let e = refused(&mut conn, "INSERT INTO b (a) VALUES (9)").await;
+        assert!(matches!(e, StoreError::InUse), "{e:?}");
+
+        // Another connection writes: busy.
+        let mut other = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut other)
+            .await
+            .unwrap();
+        let busy = why(refused(&mut conn, "INSERT INTO a (id) VALUES (3)").await);
+        assert!(busy.contains("(SQLite code 5)"), "{busy}");
+        other.close().await.unwrap();
+
+        // No room for more pages, and a connection that only reads.
+        sqlx::query("PRAGMA max_page_count = 1")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        let e = refused(
+            &mut conn,
+            "INSERT INTO b (filler) VALUES (zeroblob(100000))",
+        )
+        .await;
+        assert!(matches!(e, StoreError::NoSpace), "{e:?}");
+        let mut reader = sqlx::SqliteConnection::connect_with(&options.read_only(true))
+            .await
+            .unwrap();
+        let only_read = why(refused(&mut reader, "DELETE FROM b").await);
+        assert!(only_read.contains("(SQLite code 8)"), "{only_read}");
+    }
 
     #[tokio::test]
     async fn a_connection_that_does_not_enforce_references_is_found_out() {

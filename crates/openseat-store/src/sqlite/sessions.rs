@@ -1,7 +1,8 @@
 //! `sessions`, `content_sessions` and `auth_codes`.
 
 use super::{
-    Query, SqliteStore, execute, fetch_opt, get, map_error, parsed, parsed_opt, repeated_insert,
+    Query, SqliteStore, built, execute, fetch_opt, get, map_error, parsed, parsed_opt,
+    repeated_insert,
 };
 use crate::model::{AuthCode, ContentSession, Millis, Session, SessionAddress};
 use crate::repo::{SessionRepo, StoreResult};
@@ -119,8 +120,8 @@ impl SqliteStore {
             "DELETE FROM dashboard_tokens
                 WHERE session_id IN (SELECT id FROM sessions WHERE {condition})",
         ] {
-            let sql = sql.replace("{condition}", condition);
-            execute(which.bind(sqlx::query(&sql)), &mut *tx).await?;
+            let sql = built(sql, &[("{condition}", condition)]);
+            execute(which.bind(sqlx::query(sql)), &mut *tx).await?;
         }
         for table in [
             "auth_codes",
@@ -129,14 +130,18 @@ impl SqliteStore {
             "reviews",
             "review_proofs",
         ] {
-            let sql = format!(
+            let sql = built(
                 "DELETE FROM {table}
-                 WHERE session_id IN (SELECT id FROM sessions WHERE {condition})"
+                 WHERE session_id IN (SELECT id FROM sessions WHERE {condition})",
+                &[("{table}", table), ("{condition}", condition)],
             );
-            execute(which.bind(sqlx::query(&sql)), &mut *tx).await?;
+            execute(which.bind(sqlx::query(sql)), &mut *tx).await?;
         }
-        let sql = format!("DELETE FROM sessions WHERE {condition}");
-        let deleted = execute(which.bind(sqlx::query(&sql)), &mut *tx).await?;
+        let sql = built(
+            "DELETE FROM sessions WHERE {condition}",
+            &[("{condition}", condition)],
+        );
+        let deleted = execute(which.bind(sqlx::query(sql)), &mut *tx).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(deleted)
     }

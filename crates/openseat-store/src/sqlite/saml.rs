@@ -1,6 +1,6 @@
 //! `saml_requests` and `saml_assertions`: sign-ins through SAML providers.
 
-use super::{SqliteStore, StoreError, execute, fetch_opt, get, map_error, sessions};
+use super::{SqliteStore, StoreError, built, execute, fetch_opt, get, map_error, sessions};
 use crate::model::{Millis, SamlCaps, SamlFinish, SamlRequest, Session};
 use crate::repo::{SamlRepo, StoreResult};
 use sqlx::sqlite::SqliteRow;
@@ -244,8 +244,11 @@ impl SamlRepo for SqliteStore {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let mut deleted = 0;
         for table in ["saml_requests", "saml_assertions"] {
-            let sql = format!("DELETE FROM {table} WHERE expires_at <= ?");
-            deleted += execute(sqlx::query(&sql).bind(now), &mut *tx).await?;
+            let sql = built(
+                "DELETE FROM {table} WHERE expires_at <= ?",
+                &[("{table}", table)],
+            );
+            deleted += execute(sqlx::query(sql).bind(now), &mut *tx).await?;
         }
         tx.commit().await.map_err(map_error)?;
         Ok(deleted)

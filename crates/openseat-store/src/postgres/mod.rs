@@ -314,8 +314,11 @@ fn options(settings: &PgSettings) -> StoreResult<PgConnectOptions> {
         .database(&settings.name)
         .application_name(&application_name(&settings.identity))
         .ssl_mode(match settings.tls {
-            TlsMode::VerifyFull => PgSslMode::VerifyFull,
-            TlsMode::VerifyCa => PgSslMode::VerifyCa,
+            // `verify-ca` checks the certificate's name too, as it always
+            // did: sqlx before 0.9 did so whatever its mode, and the
+            // documentation says it. sqlx's own `VerifyCa` takes a
+            // certificate for any name now.
+            TlsMode::VerifyFull | TlsMode::VerifyCa => PgSslMode::VerifyFull,
             TlsMode::Disable => PgSslMode::Disable,
         })
         .options([
@@ -327,11 +330,7 @@ fn options(settings: &PgSettings) -> StoreResult<PgConnectOptions> {
             // lease's own transactions and the copy begin `READ WRITE`,
             // so the server itself refuses a write sent outside them.
             ("default_transaction_read_only", "on".to_owned()),
-            // A space inside an option is escaped for the server.
-            (
-                "default_transaction_isolation",
-                "read\\ committed".to_owned(),
-            ),
+            ("default_transaction_isolation", "read committed".to_owned()),
         ])
         .log_statements(log::LevelFilter::Off)
         .log_slow_statements(log::LevelFilter::Off, Duration::from_secs(1));
@@ -347,6 +346,16 @@ fn options(settings: &PgSettings) -> StoreResult<PgConnectOptions> {
             .ssl_client_key(&client.key);
     }
     Ok(options)
+}
+
+/// `options` for a connection that is made now. sqlx 0.9 reads the trusted
+/// CAs and the client's certificate and key once and keeps them with the
+/// options; every connection is to read them again, as with sqlx 0.8, so
+/// that a certificate renewed in its file is used, and a CA taken out of
+/// its file is no longer trusted, without a restart of the Hub.
+pub(crate) fn for_a_new_connection(options: &PgConnectOptions) -> PgConnectOptions {
+    // Setting a TLS option, even to what it was, drops what was kept.
+    options.clone().ssl_mode(options.get_ssl_mode())
 }
 
 /// What the start checks read, in one statement (`$1` the schema).
@@ -867,7 +876,10 @@ impl PgStore {
     pub(crate) async fn connection(
         &self,
     ) -> StoreResult<sqlx::pool::PoolConnection<sqlx::Postgres>> {
-        self.pool().acquire().await.map_err(map_error)
+        let pool = self.pool();
+        // The pool opens a connection when none is idle.
+        pool.set_connect_options(for_a_new_connection(&self.inner.options));
+        pool.acquire().await.map_err(map_error)
     }
 
     /// Runs a read on a connection of the pool, under the client-side
@@ -892,7 +904,7 @@ impl PgStore {
             .map_err(|e| map_error(sqlx::Error::Encode(e)))?
             .unwrap_or_default();
         let text = query.sql();
-        let same = |arguments: PgArguments| sqlx::query_with(text, arguments);
+        let same = |arguments: PgArguments| again(text.clone(), arguments);
         let answered = tokio::time::timeout(left, async {
             let first = same(arguments.clone()).fetch_all(&mut *conn).await;
             match first {
@@ -945,13 +957,19 @@ pub(crate) type Query<'q> = sqlx::query::Query<'q, sqlx::Postgres, PgArguments>;
 
 /// A script of several statements, as a migration: a text written in the
 /// source (P4).
-pub(crate) fn script(text: &'static str) -> sqlx::RawSql<'static> {
+pub(crate) fn script(text: &'static str) -> sqlx::RawSql {
     sqlx::raw_sql(text)
 }
 
 /// A statement: always a text written in the source (P4).
 pub(crate) fn sql<'q>(text: &'static str) -> Query<'q> {
     sqlx::query(text)
+}
+
+/// The query that had this text and these arguments, once more. A
+/// [`sqlx::SqlStr`] comes from a query that was made already.
+pub(crate) fn again(text: sqlx::SqlStr, arguments: PgArguments) -> Query<'static> {
+    sqlx::query_with(text, arguments)
 }
 
 /// SQLSTATEs the store gives a meaning of its own (C17, C39, P5).
@@ -1218,6 +1236,14 @@ pub(crate) fn classify(e: &sqlx::Error) -> Failure {
         }
         sqlx::Error::Configuration(why) => match why.downcast_ref::<Refused>() {
             Some(refused) => Failure::Store(StoreError::Unsupported(refused.0.clone())),
+            // sqlx names the character of the password it refuses (P5).
+            None if why.to_string().starts_with("Failed to saslprep password") => {
+                Failure::Store(StoreError::Unsupported(
+                    "the password holds a character that cannot be used to sign in, such as a \
+                     control character"
+                        .to_owned(),
+                ))
+            }
             None => Failure::Store(StoreError::Unsupported(format!(
                 "the connection settings were refused: {why}"
             ))),

@@ -1324,13 +1324,19 @@ impl Hub {
                     .connect(&format!("sqlite://{}", path.display()))
                     .await
                     .unwrap();
-                sqlx::query(statement).execute(&pool).await.unwrap();
+                sqlx::query(sqlx::AssertSqlSafe(statement))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
                 pool.close().await;
             }
             StoreAt::Postgres(db) => {
                 use sqlx::Connection;
                 let mut conn = db.admin().await;
-                sqlx::raw_sql(statement).execute(&mut conn).await.unwrap();
+                sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
                 let _ = conn.close().await;
             }
         }
