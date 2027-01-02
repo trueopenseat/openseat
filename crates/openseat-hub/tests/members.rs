@@ -597,6 +597,16 @@ fn a_sqlite_hub_restarted_under_another_node_name_takes_back_the_run_the_earlier
         );
         std::thread::sleep(Duration::from_millis(200));
     }
+    // The row says `running` before the job is started. A Hub that is killed in
+    // between leaves a run that is lost, and rightly so: wait for the job itself.
+    while std::fs::read_to_string(&ticks).map_or(0, |text| text.lines().count()) < 3 {
+        assert!(
+            Instant::now() < deadline,
+            "the job never ran: {}",
+            hub.log()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     hub.kill();
     // The Hub that comes back has another node name.
     let text = std::fs::read_to_string(&path).unwrap();
