@@ -1027,6 +1027,12 @@ async fn a_git_dependency_is_still_fetched() {
     );
     assert!(log.contains("store    3 crates added"), "{log}");
     registry.change_source("2");
+    // The registry wants a token now, which a fetch of its crates is given.
+    let b = registry
+        .builder_with(&toolchain, |settings| {
+            settings.cargo_registries[0].token = true;
+        })
+        .with_secrets_kept(true);
     let (built, log) = cached_build(&registry, &b, &runner, &plan, &bundle).await;
     assert_eq!(
         said(&built.unwrap_or_else(|e| panic!("{e}\n{log}"))),

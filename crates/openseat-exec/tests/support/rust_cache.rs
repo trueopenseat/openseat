@@ -424,6 +424,10 @@ impl BuildRunner for Cached {
         Ok(ended)
     }
 
+    fn keeps_secrets_from_builds(&self) -> bool {
+        true
+    }
+
     fn cache_places(&self, _: BuildId) -> BoxFuture<'_, Result<Option<CachePlaces>>> {
         let places = match &self.no_places {
             Some(e) => Err(e.clone()),
