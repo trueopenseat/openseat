@@ -1059,6 +1059,30 @@ pub trait ForeignBundleRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<bool>> + Send;
 }
 
+/// The generation of a space's Cargo caches (RS-22 and §8 of the design of
+/// Rust applications). What a build may reuse is of one generation; emptying
+/// the cache starts the next. No write here moves a revision of the space.
+pub trait CargoCacheRepo: Send + Sync {
+    /// The generation a space is at: 0 until its cache is first emptied, and
+    /// for a space that does not exist.
+    fn cargo_cache_generation(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// Starts the next generation and answers it. Two calls at once answer
+    /// two numbers. [`StoreError::NotFound`] if the space does not exist.
+    fn next_cargo_cache_generation(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+}
+
+/// A stored generation, which the schema keeps above 0.
+pub(crate) fn cargo_generation(stored: i64) -> StoreResult<u64> {
+    u64::try_from(stored)
+        .map_err(|_| StoreError::Unavailable(format!("a generation of Cargo caches is {stored}")))
+}
+
 /// Values the Hub makes for spaces (EL-14 of the design of Elixir
 /// applications). They are none of the space's secrets: no write here moves
 /// a revision of the space or of its secrets, and no method of the secrets
@@ -4311,6 +4335,7 @@ pub trait Store:
     + SpaceRepo
     + ForeignBundleRepo
     + GeneratedRepo
+    + CargoCacheRepo
     + AddressRepo
     + AccessRepo
     + DeploymentRepo
@@ -4350,6 +4375,7 @@ impl<T> Store for T where
         + SpaceRepo
         + ForeignBundleRepo
         + GeneratedRepo
+        + CargoCacheRepo
         + AddressRepo
         + AccessRepo
         + DeploymentRepo

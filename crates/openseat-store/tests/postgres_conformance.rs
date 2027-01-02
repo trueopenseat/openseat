@@ -512,6 +512,10 @@ cases! {
     crud_secrets_changed_together => conformance::crud::secrets_changed_together,
     generated_a_generated_value_is_stored_once =>
         conformance::generated::a_generated_value_is_stored_once,
+    cargo_caches_a_generation_starts_at_zero_and_only_grows =>
+        conformance::cargo_caches::a_generation_starts_at_zero_and_only_grows,
+    races_two_clearings_at_once_give_two_generations =>
+        conformance::races::two_clearings_at_once_give_two_generations,
     generated_a_value_made_at_once_is_one => conformance::generated::a_value_made_at_once_is_one,
     runs_runs => conformance::runs::runs,
     runs_a_runs_values_are_kept => conformance::runs::a_runs_values_are_kept,
@@ -1569,7 +1573,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
         applied,
         [
             17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
-            39, 40, 41, 42
+            39, 40, 41, 42, 43
         ]
     );
     assert_eq!(
@@ -2633,6 +2637,7 @@ const WRITE_METHODS: &[&str] = &[
     "set_deployment_source",
     "insert_generated_value_if_absent",
     "reseal_generated_value",
+    "next_cargo_cache_generation",
     "reseal_secret",
     "reseal_integration_secret",
     "reseal_connection",
@@ -5855,6 +5860,13 @@ async fn an_older_build_deletes_a_space_with_a_value() {
     let Some(store) = fresh().await else { return };
     let store = openseat_store::HubStore::from(store);
     conformance::generated::an_older_build_deletes_a_space_with_a_value(&store).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_build_deletes_a_space_with_a_generation() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    conformance::cargo_caches::an_older_build_deletes_a_space_with_a_generation(&store).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

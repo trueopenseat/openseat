@@ -475,6 +475,12 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Guard::First(spaces::LOCK_SPACE),
     ),
     ("reseal_generated_value", Kind::R, Guard::None),
+    // cargo_caches.rs
+    (
+        "next_cargo_cache_generation",
+        Kind::S,
+        Guard::First(spaces::LOCK_SPACE),
+    ),
     // hub_socket.rs
     ("put_attachment", Kind::S, Guard::First(spaces::LOCK_SPACE)),
     (

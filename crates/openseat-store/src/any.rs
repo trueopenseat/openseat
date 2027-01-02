@@ -876,6 +876,10 @@ forward! {
         fn list_all_generated_values() -> StoreResult<Vec<GeneratedValue>>;
         fn reseal_generated_value(space: SpaceId, name: &str, old_key_id: &str, key_id: &str, ciphertext: &[u8]) -> StoreResult<bool>;
     }
+    CargoCacheRepo {
+        fn cargo_cache_generation(space: SpaceId) -> StoreResult<u64>;
+        fn next_cargo_cache_generation(space: SpaceId) -> StoreResult<u64>;
+    }
     SpaceRepo {
         fn insert_space(space: &Space) -> StoreResult<()>;
         fn space(id: SpaceId) -> StoreResult<Option<Space>>;

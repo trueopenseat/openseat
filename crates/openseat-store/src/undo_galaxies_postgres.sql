@@ -1,5 +1,6 @@
--- Takes migrations 40 to 42 out of a PostgreSQL database, for the tests of
+-- Takes migrations 40 to 43 out of a PostgreSQL database, for the tests of
 -- an upgrade: see `UNDO_ON_POSTGRES`, and `tests/e2e/upgrade.sh`.
+DROP TABLE cargo_cache_generations;
 DROP TABLE space_generated_values;
 DROP TABLE space_offers;
 DROP TABLE volume_former_users;
@@ -18,4 +19,4 @@ ALTER TABLE space_notify DROP COLUMN owner_kind;
 DELETE FROM roles WHERE kind = 'galaxy';
 ALTER TABLE roles DROP COLUMN space_role;
 UPDATE access_revision SET value = value - 1;
-DELETE FROM schema_migrations WHERE number IN (40, 41, 42);
+DELETE FROM schema_migrations WHERE number IN (40, 41, 42, 43);

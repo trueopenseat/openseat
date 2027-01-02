@@ -4,6 +4,7 @@
 mod accounts;
 mod addresses;
 mod backends;
+mod cargo_caches;
 pub mod copy;
 mod dashboard;
 mod deploys;
@@ -208,6 +209,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (
         42,
         include_str!("../../migrations/sqlite/0042_generated_values.sql"),
+    ),
+    (
+        43,
+        include_str!("../../migrations/sqlite/0043_cargo_caches.sql"),
     ),
 ];
 
