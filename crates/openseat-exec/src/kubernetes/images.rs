@@ -480,9 +480,16 @@ impl Images {
                      built for); configure an interpreter or a tool of the image in \
                      `[[images]]`, so that an image that is not built for `{}` shows",
                     self.architecture
-                ))
+                )
+                .into())
             }
         });
+        let verdict = match verdict {
+            Ok(platform) => Ok(platform),
+            // A program that was slow or killed is no fact of the image.
+            Err(failure) if failure.undecided => return undecided(failure.why),
+            Err(failure) => Err(failure.why),
+        };
         Examined {
             id: Some(id),
             verdict,

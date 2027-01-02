@@ -2117,6 +2117,31 @@ async fn an_image_of_which_no_program_ran_is_not_usable() {
     assert!(images.ids().is_empty(), "no pod may run it");
 }
 
+/// An interpreter that did not answer in time on a busy node is no fact of
+/// the image: nothing is decided, and the next look runs another check pod.
+#[tokio::test]
+async fn an_interpreter_that_was_slow_once_is_looked_at_again() {
+    let slow = json!({"os_release": {"ID": "debian", "VERSION_ID": "13"}, "tools": [],
+        "interpreters": [{"path": "/usr/bin/python3", "ran": false,
+            "error": "did not answer within 10 s", "undecided": true, "output": ""}]});
+    let shown = |answer| Shown {
+        id: Some(IMAGE_ID.to_owned()),
+        answer: Some(answer),
+        ..Shown::default()
+    };
+    let mut world = World::sound();
+    world.images.insert(INDEX.to_owned(), shown(slow));
+    let scripted = Scripted::new(world);
+    let images = images_of(&scripted, vec![image("python", INDEX)]);
+    let found = images.examine(NO_IDS).await.remove(0);
+    assert!(found.undecided && !found.examined, "{found:?}");
+    assert!(found.reason.unwrap().contains("10 s"));
+    let fine = shown(selftest());
+    scripted.world().images.insert(INDEX.to_owned(), fine);
+    let found = images.examine(NO_IDS).await.remove(0);
+    assert_eq!(found.state, ImageState::Usable, "{found:?}");
+}
+
 // ---- What `check` says of a backend beside its protections (6.1-F) ----
 
 /// The examiner of a backend over the scripted cluster, established, and

@@ -577,6 +577,8 @@ pub struct PodmanBackend {
     volumes: volumes::State,
     /// `check --again` (C138(6)): every image id is examined again.
     examine_again: std::sync::atomic::AtomicBool,
+    /// Why self-tests of images decided nothing.
+    undecided_images: Mutex<images::Remembered<String>>,
     /// What examinations of images for programs said that decided nothing.
     undecided_programs: Mutex<images::Remembered<UndecidedPrograms>>,
     /// The ids whose configuration now differs from their record, said
@@ -728,6 +730,7 @@ impl PodmanBackend {
             builds: Arc::new(build::Builds::default()),
             volumes: volumes::State::default(),
             examine_again: std::sync::atomic::AtomicBool::new(false),
+            undecided_images: Mutex::default(),
             undecided_programs: Mutex::default(),
             said: Mutex::new(BTreeSet::new()),
             run_logs: Mutex::new(HashMap::new()),
@@ -1001,7 +1004,7 @@ impl PodmanBackend {
             )
             .await
         {
-            Ok(img::Bounded::Answer(answer)) => answer,
+            Ok(img::Bounded::Answer((answer, _))) => answer,
             Ok(img::Bounded::WaitEnded) => {
                 return Err(Error::new(
                     ErrorCode::BackendImageUnusable,
@@ -4475,8 +4478,26 @@ impl PodmanBackend {
                 .as_ref()
                 .filter(|r| !again && r.inputs == inputs)
                 .map(|r| r.verdict.clone());
+            // Not recorded, and never written as unusable: a later look tries
+            // again (C138(4)).
+            let undecided = |why: String, notes: Vec<String>| {
+                let mut undecided = found_image(
+                    &entry,
+                    Some(found.id.clone()),
+                    None,
+                    Some(format!("its self-test could not run: {why}")),
+                );
+                undecided.undecided = true;
+                undecided.notes = notes;
+                undecided
+            };
+            let slow = lock(&self.undecided_images).get(&found.id, &inputs, Instant::now());
             let verdict = match kept {
                 Some(verdict) => verdict,
+                None if !again && slow.is_some() => {
+                    out.push(undecided(slow.unwrap_or_default(), notes));
+                    continue;
+                }
                 None if !examine => {
                     let mut not_yet = found_image(
                         &entry,
@@ -4502,12 +4523,24 @@ impl PodmanBackend {
                         .await
                     {
                         Ok(answer) => {
-                            let verdict = Verdict::of(img::judge(
-                                answer.as_ref(),
-                                &entry,
-                                (&found.architecture, &found.os),
-                                host,
-                            ));
+                            let arch_and_os = (&*found.architecture, &*found.os);
+                            let verdict =
+                                match img::judge(answer.as_ref(), &entry, arch_and_os, host) {
+                                    Ok(platform) => Verdict::Usable { platform },
+                                    Err(failure) if failure.undecided => {
+                                        lock(&self.undecided_images).put(
+                                            &found.id,
+                                            &inputs,
+                                            Instant::now(),
+                                            failure.why.clone(),
+                                        );
+                                        out.push(undecided(failure.why, notes));
+                                        continue;
+                                    }
+                                    Err(failure) => Verdict::Unusable {
+                                        reason: failure.why,
+                                    },
+                                };
                             if !self.settings.observe {
                                 let record = ImageRecord {
                                     id: found.id.clone(),
@@ -4531,18 +4564,8 @@ impl PodmanBackend {
                                 format!("the self-test of the image `{}`: {why}", image.name),
                             ));
                         }
-                        // Not recorded, and never written as unusable: the
-                        // next look tries again (C138(4)).
                         Err(Undecided::Refused(why) | Undecided::Failed(why)) => {
-                            let mut undecided = found_image(
-                                &entry,
-                                Some(found.id.clone()),
-                                None,
-                                Some(format!("its self-test could not run: {why}")),
-                            );
-                            undecided.undecided = true;
-                            undecided.notes = notes;
-                            out.push(undecided);
+                            out.push(undecided(why, notes));
                             continue;
                         }
                     }

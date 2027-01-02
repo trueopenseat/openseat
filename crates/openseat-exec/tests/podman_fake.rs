@@ -170,6 +170,10 @@ struct Knobs {
     /// What every interpreter's `--version` prints in a self-test (4.3-G);
     /// `None`: the self-test gives no answer (the shim does not run).
     selftest_says: Option<String>,
+    /// Its programs do not answer `--version` in time.
+    selftest_slow: bool,
+    /// It is killed before it answers.
+    selftest_killed: bool,
     /// The bytes a self-test for programs writes to its `--out` (RS10);
     /// `None`: the shim does not know the question.
     programs_say: Option<Vec<u8>>,
@@ -313,6 +317,8 @@ impl Default for Knobs {
             space_removal_cut: None,
             appears_during_removal: None,
             selftest_says: Some("Python 3.12.3".into()),
+            selftest_slow: false,
+            selftest_killed: false,
             programs_say: None,
             programs_status: 0,
             selftest_hangs: false,
@@ -1640,7 +1646,7 @@ impl Fake {
                                                     while let (Some(flag), Some(path)) =
                                                         (it.next(), it.next())
                                                     {
-                                                        let ran = json!({
+                                                        let mut ran = json!({
                                                             "path": path, "ran": true, "status": 0,
                                                             "output": if flag == "--tool" {
                                                                 "uv 0.8.0"
@@ -1648,6 +1654,13 @@ impl Fake {
                                                                 says.as_str()
                                                             },
                                                         });
+                                                        if knobs_now.selftest_slow {
+                                                            ran = json!({
+                                                                "path": path, "ran": false,
+                                                                "error": "did not answer within 10 s",
+                                                                "undecided": true, "output": "",
+                                                            });
+                                                        }
                                                         if flag == "--tool" {
                                                             tools.push(ran);
                                                         } else {
@@ -1676,6 +1689,8 @@ impl Fake {
                                                         Some(_) => knobs_now.programs_status,
                                                         None => 2,
                                                     }
+                                                } else if knobs_now.selftest_killed {
+                                                    137
                                                 } else if knobs_now.selftest_says.is_some() {
                                                     0
                                                 } else {
@@ -6358,6 +6373,51 @@ async fn an_image_that_fails_its_self_test_is_unusable() {
     assert_eq!(found[0].id, None);
     assert_eq!(found[0].state, ImageState::Unusable);
     assert!(bodies_of(&place, "selftest").is_empty());
+}
+
+/// A Python that did not answer in time on a busy host, and a shim that was
+/// killed, are no facts of the image: nothing is recorded. Until now the image
+/// stayed unusable until `check --again`. What was slow is not tried again by
+/// each deployment; a Hub that starts again tries it.
+#[tokio::test]
+async fn a_self_test_that_decided_nothing_is_not_recorded() {
+    use openseat_types::api::images::ImageState;
+    if as_root() {
+        return;
+    }
+    for (slow, tests) in [(true, 1), (false, 2)] {
+        let mut place = Place::new();
+        with_python_image(&mut place);
+        place.fake.set(|k| {
+            k.selftest_slow = slow;
+            k.selftest_killed = !slow;
+            if !slow {
+                k.selftest_says = None;
+            }
+        });
+        let backend = established(&place).await;
+        for _ in 0..2 {
+            let found = backend.images().await.unwrap().remove(0);
+            assert!(found.undecided && found.state == ImageState::Unusable);
+            let why = found.reason.unwrap();
+            assert!(why.contains(if slow { "10 s" } else { "137" }), "{why}");
+        }
+        assert_eq!(bodies_of(&place, "selftest").len(), tests);
+        let id = backend.images_listed().await.unwrap()[0]
+            .id
+            .clone()
+            .unwrap();
+        let dir = place.root.path().join("hub-data/podman-images");
+        assert!(!dir.join(format!("{id}.json")).exists());
+        place.fake.set(|k| {
+            k.selftest_slow = false;
+            k.selftest_killed = false;
+            k.selftest_says = Some("Python 3.12.3".into());
+        });
+        let backend = established(&place).await;
+        let found = backend.images().await.unwrap();
+        assert_eq!(found[0].state, ImageState::Usable, "{found:?}");
+    }
 }
 
 /// The plan of the fixture's `uv.lock` in the place's image.

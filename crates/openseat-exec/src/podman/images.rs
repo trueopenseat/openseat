@@ -110,13 +110,6 @@ pub enum Verdict {
 }
 
 impl Verdict {
-    pub fn of(judged: Result<Platform, String>) -> Verdict {
-        match judged {
-            Ok(platform) => Verdict::Usable { platform },
-            Err(reason) => Verdict::Unusable { reason },
-        }
-    }
-
     pub fn result(&self) -> Result<Platform, String> {
         match self {
             Verdict::Usable { platform } => Ok(platform.clone()),
@@ -353,33 +346,37 @@ pub fn same_version(configured: &str, reported: &str) -> bool {
 /// evidence. Unusable: another architecture or system than the host's, no
 /// answer (the shim does not run in the image), an interpreter that did
 /// not run, failed, or reports another version than its record, or a
-/// tool that did not run or failed.
+/// tool that did not run or failed. What is not decided ([`Failure`]) is
+/// never recorded.
 pub fn judge(
     answer: Option<&Value>,
     image: &ImageConfig,
     found: (&str, &str),
     host: (&str, &str),
-) -> Result<Platform, String> {
+) -> Result<Platform, Failure> {
     let arch = runtime_arch(found.0);
     if arch != host.0 {
         return Err(format!(
             "the runtime reports it built for `{arch}`, and this host is `{}`; build the image \
              for the host's architecture",
             host.0
-        ));
+        )
+        .into());
     }
     if found.1 != host.1 {
         return Err(format!(
             "the runtime reports it built for the system `{}`, and this host runs `{}`",
             clean_word(found.1),
             host.1
-        ));
+        )
+        .into());
     }
     let Some(answer) = answer else {
         return Err(
             "its self-test gave no answer: the Hub's shim does not run in it (the image needs \
              a C library the shim runs with, and no entry point of its own)"
-                .to_owned(),
+                .to_owned()
+                .into(),
         );
     };
     let results = |key: &str| -> Vec<Value> { answer[key].as_array().cloned().unwrap_or_default() };
@@ -388,20 +385,22 @@ pub fn judge(
             .find(|r| r["path"].as_str() == Some(path))
             .cloned()
     };
-    let failed = |result: &Value| -> Option<String> {
-        if result["ran"].as_bool() != Some(true) {
-            return Some(format!(
+    let failed = |what: String, result: &Value| -> Option<Failure> {
+        let ran = result["ran"].as_bool() == Some(true);
+        let status = result["status"].as_i64();
+        let why = match status {
+            Some(0) if ran => return None,
+            Some(status) if ran => format!("ended `--version` with {status}"),
+            None if ran => "was ended by a signal at `--version`".to_owned(),
+            _ => format!(
                 "does not run there ({})",
                 cut(result["error"].as_str().unwrap_or("no reason given"), 200)
-            ));
-        }
-        match result["status"].as_i64() {
-            Some(0) => None,
-            status => Some(format!(
-                "ended `--version` with {}",
-                status.map_or("no status".to_owned(), |s| s.to_string())
-            )),
-        }
+            ),
+        };
+        Some(Failure {
+            why: format!("{what} {why}"),
+            undecided: result["undecided"].as_bool() == Some(true) || (ran && status.is_none()),
+        })
     };
     let interpreters = results("interpreters");
     for (language, list) in [("Python", &image.python), ("R", &image.r)] {
@@ -410,10 +409,11 @@ pub fn judge(
             let Some(result) = find(&interpreters, &path) else {
                 return Err(format!(
                     "its self-test did not report the {language} interpreter `{path}`"
-                ));
+                )
+                .into());
             };
-            if let Some(why) = failed(&result) {
-                return Err(format!("the {language} interpreter `{path}` {why}"));
+            if let Some(failure) = failed(format!("the {language} interpreter `{path}`"), &result) {
+                return Err(failure);
             }
             let output = result["output"].as_str().unwrap_or_default();
             match reported_version(output) {
@@ -424,7 +424,8 @@ pub fn judge(
                          configuration says `{}`; correct `[[images]]` or the image",
                         found.unwrap_or("none"),
                         wanted.version
-                    ));
+                    )
+                    .into());
                 }
             }
         }
@@ -434,10 +435,10 @@ pub fn judge(
         let program = tool_program(name, dir);
         let path = program.to_string_lossy();
         let Some(result) = find(&tools, &path) else {
-            return Err(format!("its self-test did not report the tool `{path}`"));
+            return Err(format!("its self-test did not report the tool `{path}`").into());
         };
-        if let Some(why) = failed(&result) {
-            return Err(format!("the tool `{name}` at `{path}` {why}"));
+        if let Some(failure) = failed(format!("the tool `{name}` at `{path}`"), &result) {
+            return Err(failure);
         }
     }
     let release = &answer["os_release"];
@@ -847,7 +848,9 @@ impl SelfTest<'_> {
     }
 
     /// Runs the self-test of `image` in the id `image_id`: its answer
-    /// (`None` when it gave none) or why it could not run.
+    /// (`None` when it gave none) or why it could not run. A shim that was
+    /// killed before it answered, or could not write its answer, says nothing
+    /// of the image: that is [`Undecided::Failed`].
     pub async fn run(
         &self,
         image_id: &str,
@@ -873,7 +876,14 @@ impl SelfTest<'_> {
             answer_bytes: MAX_ANSWER_BYTES,
         };
         match self.run_bounded(image_id, image_env, args, bounds).await? {
-            Bounded::Answer(answer) => Ok(answer),
+            Bounded::Answer((None, status)) if status == 1 || status > 128 => {
+                Err(Undecided::Failed(format!(
+                    "the shim ended with the status {status} before it answered: it was killed, \
+                     perhaps for want of memory, or the disk of the backend's data directory is \
+                     full"
+                )))
+            }
+            Bounded::Answer((answer, _)) => Ok(answer),
             Bounded::TooLarge => Ok(None),
             Bounded::WaitEnded => Err(Undecided::Unavailable(format!(
                 "the self-test did not end within {} s",
@@ -890,15 +900,16 @@ impl SelfTest<'_> {
         image_env: ImageEnv,
         args: impl FnOnce(&str) -> Vec<String>,
         bounds: Bounds,
-    ) -> Result<Bounded<Option<Value>>, Undecided> {
+    ) -> Result<Bounded<(Option<Value>, i32)>, Undecided> {
         let found = self.run_raw(image_id, image_env, args, bounds).await?;
         Ok(match found {
-            Bounded::Answer(ended) => Bounded::Answer(
+            Bounded::Answer(ended) => Bounded::Answer((
                 String::from_utf8_lossy(&ended.answer)
                     .lines()
                     .filter_map(|l| serde_json::from_str::<Value>(l).ok())
                     .find(|v| v.get("arch").is_some()),
-            ),
+                ended.status,
+            )),
             Bounded::TooLarge => Bounded::TooLarge,
             Bounded::WaitEnded => Bounded::WaitEnded,
         })
@@ -1106,6 +1117,7 @@ mod tests {
         assert!(
             judge(None, &image(), AMD64, HOST)
                 .unwrap_err()
+                .why
                 .contains("shim")
         );
         let wrong = judge(
@@ -1114,13 +1126,14 @@ mod tests {
             AMD64,
             HOST,
         );
-        assert!(wrong.unwrap_err().contains("3.11.9"));
+        assert!(wrong.unwrap_err().why.contains("3.11.9"));
         let mut gone = answer("", "x86_64");
         gone["interpreters"][0] =
             json!({"path": "/usr/bin/python3.12", "ran": false, "error": "No such file"});
         assert!(
             judge(Some(&gone), &image(), AMD64, HOST)
                 .unwrap_err()
+                .why
                 .contains("does not run")
         );
         let mut tool = answer("Python 3.12.3", "x86_64");
@@ -1128,8 +1141,35 @@ mod tests {
         assert!(
             judge(Some(&tool), &image(), AMD64, HOST)
                 .unwrap_err()
+                .why
                 .contains("uv")
         );
+    }
+
+    /// A `--version` that did not answer in time or was ended by a signal
+    /// says nothing of the image; one that fails, or a file that is not
+    /// there, does.
+    #[test]
+    fn a_program_that_was_slow_once_decides_nothing() {
+        let undecided = |list: &str, result: Value| {
+            let mut said = answer("Python 3.12.3", "x86_64");
+            let path = said[list][0]["path"].clone();
+            said[list][0] = result;
+            said[list][0]["path"] = path;
+            judge(Some(&said), &image(), AMD64, HOST)
+                .unwrap_err()
+                .undecided
+        };
+        for list in ["interpreters", "tools"] {
+            let slow = json!({"ran": false, "error": "10 s", "undecided": true});
+            assert!(undecided(list, slow));
+            assert!(undecided(list, json!({"ran": true, "status": null})));
+            assert!(!undecided(list, json!({"ran": true, "status": 1})));
+            assert!(!undecided(
+                list,
+                json!({"ran": false, "error": "No such file"})
+            ));
+        }
     }
 
     /// [C138(3)] The architecture and the system are the runtime's
@@ -1141,9 +1181,9 @@ mod tests {
     fn the_architecture_is_the_runtimes_word() {
         let said_host = answer("Python 3.12.3", "x86_64");
         let other = judge(Some(&said_host), &image(), ("arm64", "linux"), HOST);
-        assert!(other.unwrap_err().contains("aarch64"));
+        assert!(other.unwrap_err().why.contains("aarch64"));
         let windows = judge(Some(&said_host), &image(), ("amd64", "windows"), HOST);
-        assert!(windows.unwrap_err().contains("windows"));
+        assert!(windows.unwrap_err().why.contains("windows"));
         let said_other = answer("Python 3.12.3", "riscv64");
         let platform = judge(Some(&said_other), &image(), AMD64, HOST).unwrap();
         assert_eq!(platform.arch, "x86_64");
