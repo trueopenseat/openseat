@@ -454,6 +454,12 @@ Environment builds, which run during the `restore` phase.
 
 The `process` backend does not enforce `cpu` and `memory`.
 
+On a `systemd` backend an environment of any kind may hold 2,000,000 files,
+directories and links at most, and 128 levels of directories. No key changes
+this. A build that made more fails with `openseat-helper refused (Refused): the
+tree has more entries (files, directories and links) than the 2000000 that are
+allowed`.
+
 ## `[builds.rust]`
 
 The limits of a Rust build, which has two steps: fetching the crates, and

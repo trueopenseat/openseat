@@ -162,6 +162,8 @@ mod tests {
             space: SpaceId::new(),
             slot: String::new(),
             generation: 1,
+            own: Default::default(),
+            log_from: 0,
             fixed,
             taken: Flag::default(),
             spoiled: Flag::default(),
