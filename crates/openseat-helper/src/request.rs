@@ -2498,7 +2498,7 @@ impl Helper {
         let user = self.free_id(&data, &name)?;
         // From here on the id is in use, as the owner of this directory
         // ([`own_ids`]), and the environment is another request's no more.
-        files::create_dir(&envs, key_component(key), user, 0o700)?;
+        let environment = files::create_dir(&envs, key_component(key), user, 0o700)?;
         drop(guard);
         // The files without the lock, for a kept `target` directory has many.
         // Other requests about this build wait (`working_on`). Its directory
@@ -2516,9 +2516,12 @@ impl Helper {
         );
         let _guard = self.lock()?;
         // A request about another build that names the same environment may
-        // have removed it: then the id is not held any more.
-        let held =
-            files::stat_at(&envs, key_component(key))?.is_some_and(|stat| stat.st_uid == user.uid);
+        // have removed it, and another one made it again: then the id may be
+        // that one's.
+        let environment = files::stat_fd(&environment)?;
+        let held = files::stat_at(&envs, key_component(key))?.is_some_and(|stat| {
+            (stat.st_dev, stat.st_ino) == (environment.st_dev, environment.st_ino)
+        });
         if !held {
             return Err(Refusal::refused(
                 "the environment directory was removed while the build was prepared",

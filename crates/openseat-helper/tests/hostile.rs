@@ -2626,21 +2626,39 @@ fn other_requests_go_on_while_a_build_is_prepared() {
     let (one, two) = (world.uid_of(&dir), world.uid_of(&second_dir));
     assert!(one != two && one != HUB.uid && two != HUB.uid);
 
-    // The environment goes meanwhile, through a request about another build:
-    // the id could be someone else's now, and the build is not given to it.
+    // The environment goes meanwhile, through a request about another build,
+    // and a third build is prepared with it. One id is left, so it gets the
+    // id of this one, which must not have it too.
+    let (filler, filler_key, _) = hub_build(&world, "uv.lock");
+    world.helper.on_move_step(|_, _| {});
+    world.done(prepare(filler, &filler_key));
     let (build, key, dir) = hub_build(&world, "uv.lock");
+    let (third, _, third_dir) = hub_build(&world, "uv.lock");
     let weak = Arc::downgrade(&world);
-    let remove = Operation::RemoveBuild {
-        build_id: BuildId::new(),
-        environment_key: key.clone(),
-    };
+    let (remove, again) = (
+        Operation::RemoveBuild {
+            build_id: BuildId::new(),
+            environment_key: key.clone(),
+        },
+        prepare(third, &key),
+    );
+    let once = Mutex::new(false);
     world.helper.on_move_step(move |step, _| {
-        if step == MoveStep::BuildGiven {
-            weak.upgrade().unwrap().done(remove.clone());
+        if step == MoveStep::BuildGiven && !std::mem::replace(&mut once.lock().unwrap(), true) {
+            let world = weak.upgrade().unwrap();
+            world.done(remove.clone());
+            world.done(again.clone());
         }
     });
     world.refused(prepare(build, &key), Refused, "was removed");
     assert_eq!(world.uid_of(&dir), HUB.uid);
+    assert_ne!(world.uid_of(&third_dir), HUB.uid);
+    for (build_id, environment_key) in [(filler, filler_key), (third, key)] {
+        world.done(Operation::RemoveBuild {
+            build_id,
+            environment_key,
+        });
+    }
 
     // A tree that is refused leaves neither the environment nor the id held.
     world.helper.on_move_step(|_, _| {});
