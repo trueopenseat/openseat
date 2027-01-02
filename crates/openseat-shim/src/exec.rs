@@ -4,7 +4,7 @@
 //! ```text
 //! shim exec --env <dir>/env --log <file> [--deadline <secs>] [--exit <dir>/exit]
 //!           [--watch <bytes>:<entries>:<dir>]... [--watch-every <ms>] -- <command...>
-//! shim relay --socket <proxy socket> --port <port> --log <file> [--env <dir>/env]
+//! shim relay [--socket <proxy socket> --port <port>] --log <file> [--env <dir>/env]
 //!            [--deadline <secs>] [--exit <dir>/exit] -- <build command...>
 //! ```
 //!
@@ -34,7 +34,9 @@
 //!     container was given them (C93) when the file does not set them;
 //!     nothing else of the shim's environment is passed on.
 //! 4.  The mask becomes 0007 (C95).
-//! 5.  For `relay`: the relay listens on `127.0.0.1:<port>` (C8).
+//! 5.  For `relay`: the relay listens on `127.0.0.1:<port>` (C8). Without
+//!     `--socket` and `--port` nothing listens: such a step of a build
+//!     reaches no network (RS-10).
 //! 6.  The command starts in a process group of its own, with standard
 //!     input from `/dev/null`.
 //!
@@ -98,7 +100,8 @@ pub struct Options {
     /// A file holding the moving deadline and the clock its writer used.
     pub deadline_file: Option<PathBuf>,
     pub exit: Option<PathBuf>,
-    /// For `relay`: the proxy's socket and the port to listen on.
+    /// For `relay`: the proxy's socket and the port to listen on; `None`
+    /// for a step that has no relay.
     pub relay: Option<(PathBuf, u16)>,
     /// The trees measured while the workload runs (C140(2)).
     pub watch: Vec<Watched>,
@@ -126,7 +129,7 @@ const WATCH_EVERY_RANGE: std::ops::RangeInclusive<u64> = 10..=600_000;
 pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
     let mode = if relaying { "relay" } else { "exec" };
     let usage = if relaying {
-        "`relay` takes --socket <path> --port <port> --log <file> [--env <file>] \
+        "`relay` takes [--socket <path> --port <port>] --log <file> [--env <file>] \
          [--deadline <secs>] [--deadline-file <file>] [--exit <file>] \
          [--watch <bytes>:<entries>:<dir>]... [--watch-every <ms>] -- <command>"
     } else {
@@ -254,15 +257,22 @@ pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
         ),
     };
     let relay = if relaying {
-        let Some(socket) = path("--socket")? else {
-            return Err(format!("`--socket` is missing; {usage}"));
-        };
-        let port = get("--port")
-            .and_then(|v| v.to_str())
-            .and_then(|t| t.parse::<u16>().ok())
-            .filter(|p| *p >= 1024)
-            .ok_or("`--port` is not an unprivileged port")?;
-        Some((socket, port))
+        match (path("--socket")?, get("--port")) {
+            (None, None) => None,
+            (Some(socket), Some(port)) => {
+                let port = port
+                    .to_str()
+                    .and_then(|t| t.parse::<u16>().ok())
+                    .filter(|p| *p >= 1024)
+                    .ok_or("`--port` is not an unprivileged port")?;
+                Some((socket, port))
+            }
+            _ => {
+                return Err(format!(
+                    "`--socket` and `--port` are given together or not at all; {usage}"
+                ));
+            }
+        }
     } else {
         None
     };

@@ -29,6 +29,7 @@
 //!     descriptors;
 //! *   [`sweep`]: the shim as the reaper of its descendants, and the
 //!     ending of every process it leaves;
+//! *   [`take_program`]: the one file a build of a Rust program hands over;
 //! *   [`wire`]: the frames of the launcher–agent socket of the Kubernetes
 //!     kind (stage 6, §4 "Messages"), with their JSON written by hand.
 //!
@@ -65,6 +66,7 @@ pub mod outlog;
 pub mod relay;
 pub mod signals;
 pub mod sweep;
+pub mod take_program;
 pub mod volume;
 pub mod walk;
 pub mod watch;

@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! shim exec --env <dir>/env --log <file> [--deadline <secs>] [--exit <dir>/exit] -- <command...>
-//! shim relay --socket <proxy socket> --port 3128 --log <file> [--exit ...] -- <build command...>
+//! shim relay [--socket <proxy socket> --port 3128] --log <file> [--exit ...] -- <build command...>
+//! shim take-program --from <file> --env <tree> --name <bin> --max-bytes <n>
 //! shim maint empty <tree> | clear <tree> [<uid>] | mkdir <path> <uid> <gid> <mode> | check-dir <path> <uid> <gid> <mode>
 //!          | owns <path> <uid> <gid> [<name> <uid> <gid>]... | remove <parent> <name>
 //!          | finish-build <tree> | pack <tree> <archive> | unpack <archive> <tree> <uid> <gid>
@@ -13,6 +14,8 @@
 //!          | procs | signal | stay <s> | seq <probe> [+ <probe>]...
 //! shim cargo-credential <name>
 //! shim selftest [--out <file>] [--interpreter <path>...] [--tool <path>...]
+//! shim selftest [--out <file>] --programs [--toolchain <cargo>...] [--library-dir <dir>...]
+//!               [--linker <path>...] [--config <path>...] [--certificates <path>...]
 //! ```
 //!
 //! Each mode is described in its module. Status 2 means the command line
@@ -25,12 +28,13 @@
 //! unblocks the signals and then becomes the command. The binary is static (musl) and built with
 //! `panic = "abort"`; it is written not to panic on anything it reads.
 
-use openseat_shim::{cargo_credential, exec, launcher, signals};
+use openseat_shim::{cargo_credential, exec, launcher, signals, take_program};
 use std::ffi::OsString;
 use std::process::ExitCode;
 
 mod maint;
 mod probe;
+mod programs;
 mod selftest;
 
 /// JSON text for the modes that print an object.
@@ -68,7 +72,7 @@ mod json {
     }
 }
 
-const USAGE: &str = "usage: shim exec|relay|maint|probe|selftest|cargo-credential ...; see the shim's documentation";
+const USAGE: &str = "usage: shim exec|relay|take-program|maint|probe|selftest|cargo-credential ...; see the shim's documentation";
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -96,6 +100,7 @@ fn main() -> ExitCode {
     let status = match mode.to_str() {
         Some("exec") => exec::exec(rest),
         Some("relay") => exec::relay(rest),
+        Some("take-program") => take_program::run(rest),
         Some("maint") => maint::run(rest),
         Some("probe") => probe::run(rest),
         Some("selftest") => selftest::run(rest),

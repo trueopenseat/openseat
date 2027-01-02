@@ -2,7 +2,11 @@
 //!
 //! ```text
 //! shim selftest [--out <file>] [--interpreter <path>...] [--tool <path>...]
+//! shim selftest [--out <file>] --programs ...
 //! ```
+//!
+//! The second form answers what the builds of Rust programs need to know of
+//! an image: see [`crate::programs`].
 //!
 //! Prints one JSON object on standard output, or appends it as one line
 //! to `--out`'s file (opened with `O_WRONLY | O_APPEND | O_NOFOLLOW`, as
@@ -30,7 +34,7 @@ use openseat_shim::signals::{self, Group};
 use openseat_shim::sweep;
 use rustix::fs::{FileType, Mode, OFlags};
 use rustix::process::{WaitId, WaitIdOptions};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::Stdio;
@@ -135,19 +139,53 @@ fn has_ended(pid: u32) -> bool {
     )
 }
 
+/// What a program of the image answered.
+pub struct Said {
+    /// Why it has no answer: it cannot be run, or did not end in time.
+    pub failed: Option<String>,
+    /// The status it ended with; `None` for a signal.
+    pub status: Option<i32>,
+    /// What it printed, the first bytes of each.
+    pub out: Vec<u8>,
+    pub err: Vec<u8>,
+}
+
 /// What `<path> --version` printed and how it ended.
 fn version(path: &OsString) -> String {
     let shown = json::string(&path.to_string_lossy());
+    let said = ask(path, &["--version"], VERSION_BYTES);
+    let mut printed = said.out;
+    printed.extend(said.err);
+    printed.truncate(usize::try_from(VERSION_BYTES).unwrap_or(4096));
+    let printed = json::string(String::from_utf8_lossy(&printed).trim());
+    match said.failed {
+        None => format!(
+            "{{\"path\":{shown},\"ran\":true,\"status\":{},\"output\":{printed}}}",
+            said.status.map_or("null".to_owned(), |c| c.to_string())
+        ),
+        Some(why) => format!(
+            "{{\"path\":{shown},\"ran\":false,\"error\":{},\"output\":{printed}}}",
+            json::string(&why)
+        ),
+    }
+}
+
+/// Runs `path` with `args` within [`VERSION_TIME`] and keeps at most `most`
+/// bytes of each of its two outputs.
+pub fn ask(path: &OsStr, args: &[&str], most: u64) -> Said {
+    let not_run = |e: std::io::Error| Said {
+        failed: Some(e.to_string()),
+        status: None,
+        out: Vec::new(),
+        err: Vec::new(),
+    };
     // A path that cannot be run is said here: started through the shim's
     // mode `start` (`signals::unblocked`), it would be a status.
     if let Err(e) = rustix::fs::access(path, rustix::fs::Access::EXEC_OK) {
-        return format!(
-            "{{\"path\":{shown},\"ran\":false,\"error\":{}}}",
-            json::string(&std::io::Error::from(e).to_string())
-        );
+        return not_run(e.into());
     }
     let child = signals::unblocked(path)
-        .arg("--version")
+        .args(args)
         .env_clear()
         .envs(
             ["PATH", "LANG"]
@@ -161,12 +199,7 @@ fn version(path: &OsString) -> String {
         .spawn();
     let mut child = match child {
         Ok(child) => child,
-        Err(e) => {
-            return format!(
-                "{{\"path\":{shown},\"ran\":false,\"error\":{}}}",
-                json::string(&e.to_string())
-            );
-        }
+        Err(e) => return not_run(e),
     };
     // Read both, each on its own thread, so that neither pipe fills. What
     // they read comes back through a channel, so that waiting for it is
@@ -177,7 +210,7 @@ fn version(path: &OsString) -> String {
         let _ = std::thread::Builder::new().spawn(move || {
             let mut out = Vec::new();
             if let Some(pipe) = pipe {
-                let _ = pipe.take(VERSION_BYTES).read_to_end(&mut out);
+                let _ = pipe.take(most).read_to_end(&mut out);
             }
             let _ = sent.send((n, out));
         });
@@ -255,18 +288,18 @@ fn version(path: &OsString) -> String {
         }
     }
     let [out, err] = read;
-    let mut printed = out.unwrap_or_default();
-    printed.extend(err.unwrap_or_default());
-    printed.truncate(usize::try_from(VERSION_BYTES).unwrap_or(4096));
-    let printed = json::string(String::from_utf8_lossy(&printed).trim());
-    match (answered, status) {
-        (true, Some(status)) => format!(
-            "{{\"path\":{shown},\"ran\":true,\"status\":{},\"output\":{printed}}}",
-            status.code().map_or("null".to_owned(), |c| c.to_string())
-        ),
-        _ => format!(
-            "{{\"path\":{shown},\"ran\":false,\"error\":\"did not answer within 10 s\",\"output\":{printed}}}"
-        ),
+    let failed = match (answered, status) {
+        (true, Some(_)) => None,
+        _ => Some(format!(
+            "did not answer within {} s",
+            VERSION_TIME.as_secs()
+        )),
+    };
+    Said {
+        failed,
+        status: status.and_then(|s| s.code()),
+        out: out.unwrap_or_default(),
+        err: err.unwrap_or_default(),
     }
 }
 
@@ -282,6 +315,17 @@ pub fn run(args: &[OsString]) -> u8 {
         }
         _ => args,
     };
+    if let [flag, rest @ ..] = args
+        && flag == "--programs"
+    {
+        return match crate::programs::Asked::read(rest) {
+            Ok(asked) => tell(out, || crate::programs::look(&asked)),
+            Err(why) => {
+                eprintln!("openseat-shim: {why}");
+                2
+            }
+        };
+    }
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let list = match flag.to_str() {
@@ -301,6 +345,27 @@ pub fn run(args: &[OsString]) -> u8 {
         };
         list.push(path.clone());
     }
+    tell(out, || {
+        let release: Vec<String> = os_release()
+            .iter()
+            .map(|(k, v)| format!("{}:{}", json::string(k), json::string(v)))
+            .collect();
+        let interpreters: Vec<String> = interpreters.iter().map(version).collect();
+        let tools: Vec<String> = tools.iter().map(version).collect();
+        let line = format!(
+            "{{\"os_release\":{{{}}},\"arch\":{},\"interpreters\":[{}],\"tools\":[{}]}}\n",
+            release.join(","),
+            json::string(std::env::consts::ARCH),
+            interpreters.join(","),
+            tools.join(",")
+        );
+        line.into_bytes()
+    })
+}
+
+/// Writes what `look` finds into the file `out`, or to the standard output.
+fn tell(out: Option<OsString>, look: impl FnOnce() -> Vec<u8>) -> u8 {
+    use std::io::Write;
     // The file is opened before anything runs, so that a wrong one ends
     // the self-test at once.
     let out = match out.as_ref().map(open_out).transpose() {
@@ -315,31 +380,17 @@ pub fn run(args: &[OsString]) -> u8 {
             return 1;
         }
     };
-    // What a `--version` leaves behind becomes this process's child, so
-    // that it can be ended (`sweep`).
+    // What a program leaves behind becomes this process's child, so that it
+    // can be ended (`sweep`).
     sweep::become_reaper();
-    let release: Vec<String> = os_release()
-        .iter()
-        .map(|(k, v)| format!("{}:{}", json::string(k), json::string(v)))
-        .collect();
-    let interpreters: Vec<String> = interpreters.iter().map(version).collect();
-    let tools: Vec<String> = tools.iter().map(version).collect();
-    let line = format!(
-        "{{\"os_release\":{{{}}},\"arch\":{},\"interpreters\":[{}],\"tools\":[{}]}}\n",
-        release.join(","),
-        json::string(std::env::consts::ARCH),
-        interpreters.join(","),
-        tools.join(",")
-    );
-    match out {
-        Some(mut file) => {
-            use std::io::Write;
-            if let Err(e) = file.write_all(line.as_bytes()) {
-                eprintln!("openseat-shim: cannot write the self-test's answer: {e}");
-                return 1;
-            }
-        }
-        None => print!("{line}"),
+    let answer = look();
+    let written = match out {
+        Some(mut file) => file.write_all(&answer),
+        None => std::io::stdout().write_all(&answer),
+    };
+    if let Err(e) = written {
+        eprintln!("openseat-shim: cannot write the self-test's answer: {e}");
+        return 1;
     }
     0
 }
