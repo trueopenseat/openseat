@@ -36,6 +36,26 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 - The builder can keep the crates that Rust builds download, by checksum, and
   compile later builds from them without asking the registry. No deployment
   uses it yet: builds run as before.
+- `openseat-helper` can show a Rust build its scratch directory and the kept
+  crates at fixed places, and move a `target/` directory between builds of a
+  space. Its protocol is now version 11; requests for everything else are written
+  as before. A Hub with an older helper builds without the cache and says so in
+  the build's log. See
+  [docs/security-review.md](./docs/security-review.md#the-helper-and-the-cache-of-rust-builds-protocol-11-2027-01-02).
+- The builder can also keep the `target/` directory of a build whose compile
+  succeeded, or ended with an error in the project's own crates, for the next
+  build of the same person in the same space with the same toolchain, platform,
+  profile, features and vendored crates. A build that fails with a cache on a full
+  disk, because a file could not be written, or because a dependency does not
+  compile with what was kept, is made once more without it. No deployment uses it
+  yet.
+- On a `systemd` backend an environment of any kind (Python, R, Elixir, Rust)
+  may now have 2,000,000 files, directories and links at most. A build that made
+  more fails, and the message says "the tree has more entries (files, directories
+  and links) than the 2000000 that are allowed". See
+  [docs/configuration.md](./docs/configuration.md#builds).
+- On a `systemd` backend what a cancelled build leaves is removed also when the
+  helper is still at work on its files.
 - Migration 43 adds the table `cargo_cache_generations`, which stays empty for
   now. See
   [docs/upgrade.md](./docs/upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-52e2).

@@ -3,6 +3,9 @@
 //! its directories at the same two paths while a phase runs, and the Hub has
 //! them at their own places between the phases.
 
+#![allow(dead_code)]
+
+use super::tls_stand_in::stand_in_with;
 use super::toolchain::TestToolchain;
 use openseat_exec::backend::{BoxFuture, Interpreter};
 use openseat_exec::env::cargo_lock::CargoRegistry;
@@ -54,7 +57,7 @@ fn run(command: &mut Command) -> String {
 
 /// The source of a crate: `one`, which has a build script that looks at all
 /// of its files, `two`, and `winonly`, which no build here compiles.
-fn krate(dir: &Path, name: &str) {
+pub fn krate(dir: &Path, name: &str) {
     write(
         &dir.join("Cargo.toml"),
         &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
@@ -83,6 +86,11 @@ pub struct Registry {
 
 impl Registry {
     pub async fn start() -> Registry {
+        Registry::start_with(None).await
+    }
+
+    /// With a token, a request without it is answered 401.
+    pub async fn start_with(token: Option<String>) -> Registry {
         let tmp = tempfile::tempdir().unwrap();
         let mut crates = Vec::new();
         for name in ["one", "two", "winonly"] {
@@ -111,15 +119,32 @@ impl Registry {
         let asked: Arc<Mutex<Vec<String>>> = Arc::default();
         let gone: Arc<Mutex<Option<String>>> = Arc::default();
         let (seen, missing) = (Arc::clone(&asked), Arc::clone(&gone));
-        let (authority, port) = super::stand_in_with(move |port| {
+        let (authority, port) = stand_in_with(move |port| {
             Arc::new(move |head: &str| {
                 let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
                 seen.lock().unwrap().push(path.clone());
+                if let Some(token) = &token {
+                    let given = head.lines().find_map(|line| {
+                        let (name, value) = line.split_once(": ")?;
+                        name.eq_ignore_ascii_case("authorization").then(|| value.trim())
+                    });
+                    if given != Some(token.as_str()) {
+                        return (
+                            "401 Unauthorized".to_owned(),
+                            vec![(
+                                "WWW-Authenticate".to_owned(),
+                                "Cargo login_url=\"https://localhost/login\"".to_owned(),
+                            )],
+                            Vec::new(),
+                        );
+                    }
+                }
                 let ok = |body: Vec<u8>| ("200 OK".to_owned(), Vec::new(), body);
                 let none = || ("404 Not Found".to_owned(), Vec::new(), Vec::new());
                 if path == "/corp/config.json" {
                     return ok(format!(
-                        "{{\"dl\":\"https://localhost:{port}/dl/{{crate}}/{{version}}/download\",\"api\":null}}"
+                        "{{\"dl\":\"https://localhost:{port}/dl/{{crate}}/{{version}}/download\",\"api\":null,\"auth-required\":{}}}",
+                        token.is_some()
                     )
                     .into_bytes());
                 }
@@ -199,8 +224,13 @@ impl Registry {
     /// The project with a git dependency besides. `git` is led from its
     /// `https` address to a repository of this machine.
     pub fn project_with_git(&self) -> PathBuf {
+        self.project_with_git_of(|repository| krate(repository, "gitdep"))
+    }
+
+    /// The same, with the dependency that `make` writes.
+    pub fn project_with_git_of(&self, make: impl FnOnce(&Path)) -> PathBuf {
         let repository = self.tmp.path().join("gitdep");
-        krate(&repository, "gitdep");
+        make(&repository);
         let git = |args: &[&str]| {
             run(Command::new("git")
                 .arg("-C")
@@ -266,6 +296,17 @@ impl Registry {
         let at = |name: &str| self.tmp.path().join(name);
         let env = [("SSL_CERT_FILE", at("ca.pem").display().to_string())];
         let mut settings = BuildSettings {
+            extra_env: env.map(|(name, value)| (name.to_owned(), value)).into(),
+            ..self.settings(toolchain, false)
+        };
+        change(&mut settings);
+        EnvBuilder::new(Layout::new(at("data"), at("run")), settings)
+    }
+
+    /// The settings of builds that use the registry. `token` is whether the
+    /// fetch is shown one.
+    pub fn settings(&self, toolchain: &TestToolchain, token: bool) -> BuildSettings {
+        BuildSettings {
             rust: vec![Interpreter {
                 version: toolchain.release.clone(),
                 path: toolchain.cargo.clone(),
@@ -273,16 +314,13 @@ impl Registry {
             cargo_registries: vec![CargoRegistry {
                 name: "corp".into(),
                 index: self.index(),
-                token: false,
+                token,
             }],
             proxy_ports: vec![self.port],
             allowed_hosts: vec!["localhost".into(), "git.example.test".into()],
-            extra_env: env.map(|(name, value)| (name.to_owned(), value)).into(),
             timeout: Duration::from_secs(300),
             ..BuildSettings::default()
-        };
-        change(&mut settings);
-        EnvBuilder::new(Layout::new(at("data"), at("run")), settings)
+        }
     }
 }
 
@@ -301,6 +339,9 @@ pub struct Cached {
     pub no_crates: Option<Error>,
     /// Whether the compile never ends, and that it has begun.
     pub hangs: Option<Arc<tokio::sync::Notify>>,
+    /// Has the next build say that its project is copied, and wait, before it
+    /// takes the kept `target` directory.
+    pub waits: Mutex<Option<[Arc<tokio::sync::Notify>; 2]>>,
 }
 
 impl Cached {
@@ -316,11 +357,26 @@ impl Cached {
             no_places: None,
             no_crates: None,
             hangs: None,
+            waits: Mutex::default(),
         }
     }
 
     pub fn kept(&self) -> bool {
         self.target.exists()
+    }
+
+    /// Sets the times of everything in the kept `target` directory.
+    pub fn date_kept(&self, time: std::time::SystemTime) {
+        fn set(path: &Path, time: std::time::SystemTime) {
+            if path.is_dir() {
+                for entry in std::fs::read_dir(path).unwrap() {
+                    set(&entry.unwrap().path(), time);
+                }
+            }
+            let file = std::fs::File::open(path).unwrap();
+            file.set_modified(time).unwrap();
+        }
+        set(&self.target, time);
     }
 
     fn pairs(&self, job: &BuildJob) -> Vec<(PathBuf, PathBuf)> {
@@ -383,6 +439,11 @@ impl BuildRunner for Cached {
         compile: &BuildJob,
         close: BoxFuture<'_, Result<()>>,
     ) -> Result<BuildOutcome> {
+        let waits = self.waits.lock().unwrap().take();
+        if let Some([copied, go]) = waits {
+            copied.notify_one();
+            go.notified().await;
+        }
         if let Some(fetch) = fetch {
             let start = fetch.rust.as_ref().unwrap();
             self.fetches
@@ -409,6 +470,16 @@ impl BuildRunner for Cached {
         if lasts && self.target.exists() {
             let _ = std::fs::remove_dir_all(&target);
             copy(&self.target, &target);
+            // As the runner of systemd does.
+            let cache = compile.cache.as_ref().unwrap();
+            let build = self.layout.build(compile.build_id);
+            let kept = cache.target.as_ref().unwrap();
+            if kept.make_ready(&build).is_ok() {
+                kept.taken.set();
+            } else {
+                std::fs::remove_dir_all(&target).unwrap();
+                std::fs::create_dir(&target).unwrap();
+            }
         }
         let ended = match self.phase(compile).await? {
             BuildOutcome::Failed { step, code } => BuildOutcome::Failed {
@@ -417,7 +488,25 @@ impl BuildRunner for Cached {
             },
             other => other,
         };
-        if lasts && ended == BuildOutcome::Succeeded {
+        let by_its_own = || {
+            let target = compile
+                .cache
+                .as_ref()
+                .and_then(|cache| cache.target.as_ref());
+            target.is_some_and(|target| target.only_its_own_failed(&compile.log))
+        };
+        let keeps = match &ended {
+            BuildOutcome::Succeeded => true,
+            BuildOutcome::Failed { step: 1, code } => *code == Some(101) && by_its_own(),
+            _ => false,
+        };
+        let taken = (compile.cache.as_ref())
+            .and_then(|cache| cache.target.as_ref())
+            .is_some_and(|target| target.taken.get());
+        if taken && !keeps {
+            let _ = std::fs::remove_dir_all(&self.target);
+        }
+        if lasts && keeps {
             let _ = std::fs::remove_dir_all(&self.target);
             copy(&target, &self.target);
         }

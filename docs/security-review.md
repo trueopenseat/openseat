@@ -1768,6 +1768,157 @@ Not run: the host test in the packaged helper's sandbox (`host_systemd.rs`)
 and the published page of `tests/e2e/install.sh`, which need a booted
 systemd. The other tests give `openat2` the same answer with a seccomp filter.
 
+## The helper and the cache of Rust builds (protocol 11, 2027-01-02)
+
+A Rust build with a cache uses crates and a `target/` directory that the Hub
+kept. Without a cache the requests and the units are as before, and a test pins
+them.
+
+### What a request can choose
+
+Three operations are new: `collect_crates`, `take_target` and `keep_target`. They
+carry a build's id, a space's id and a slot, which is 64 lower-case hexadecimal
+characters and nothing else. `start_build` has a new word for a Rust build that
+says which of the two fixed places below the unit has. No request carries a
+path. The helper makes each path from its own configuration.
+
+### Two fixed places in the unit
+
+Cargo compiles everything again when the path of a directory changed. So the
+unit of a cached build sees its scratch directory at `/openseat-build/scratch`,
+in place of its path on the host, and the crates that the Hub unpacked for it at
+`/openseat-build/crates`, read-only. They are two binds, and the rest of the
+sandbox is the same, which a test compares.
+
+*   The source of each is opened first without following a link. The crates'
+    directory, and each one above it in the cache, must belong to the Hub's user,
+    with no mount on the way. systemd mounts by name later, so the first program
+    of every command compares what it finds at both places with the numbers the
+    helper read, as it does for the other directories.
+*   Nothing else of the data directory is shown: the cache's own directories are
+    the Hub's user's alone (mode 0700).
+*   A unit is refused when another of its directories is in or around
+    `/openseat-build`.
+*   As before, `/proc/self/mountinfo` names where a mount comes from. That now
+    includes the crates' directory, whose name holds the build's own id.
+
+### Crates
+
+`collect_crates` copies the archives that the fetch phase downloaded to a
+directory of the Hub's user. It runs while no unit of the build does. It opens
+directories by handle, and takes a file only when it is a regular one of the
+build's user with one name. It copies 5,000 files, 200 MiB each and 2 GiB in all
+at most, and gives each a number for a name. A file that is mostly holes is left
+out. The helper does not judge what is in
+them: the Hub compares their checksums with the lockfile.
+
+### `target/`
+
+What a build leaves in `target/` is the output of hostile code, and a later build
+runs it. The helper never does, and neither does the Hub. It is kept for a slot
+below its space's directory, and a later build gets it only through that space's
+id and that slot, which the Hub derives.
+
+*   `take_target` works before the build's directory is given to a build. It
+    renames the kept directory, which must be the Hub's user's, over the empty one
+    in the scratch directory. So one build has it, never two.
+*   `keep_target` works after the unit has ended. Everything must belong to the
+    build's user. A file with a set-user-id bit, a socket, a pipe, a device or a
+    mount is refused, as is a tree that is larger than `[builds.rust] disk` or has
+    more than 500,000 entries. Cargo gives the program a second name by a hard
+    link. Changing the owner of such a file would change one outside the tree, so
+    it is copied, and the other name keeps the file.
+*   A copy cannot fill the disk. A file to be copied is refused when it is mostly
+    holes, and a copy leaves free what the watch of a build keeps free.
+*   A tree may be 127 directories deep, one less than `prepare_build` accepts, so
+    what is kept can always be given to the next build. Of one directory no more
+    names are read than the tree may still have entries. `prepare_build` accepts
+    2,000,000.
+*   A directory that is refused stays in the scratch directory and is removed with
+    it. It is renamed to its slot only when all of it is the Hub's user's.
+
+Requests about one build wait for each other. A copy of a large directory holds
+no lock of the other builds, and neither does `prepare_build` while it gives the
+files to the build's user. The user is chosen under the lock, and the directory of
+the environment, which is made in the same step, keeps the id from everyone else.
+The build's own directory stays the Hub's until the end, so the user cannot reach
+what is his already. Then, under the lock again, the helper looks whether that
+environment is still the one it made, and gives the directory only then.
+`finish_build` and `remove_build` hold the lock for as long as before.
+
+The helper ends the work on a build's files after five minutes, and the Hub waits
+ten. A directory that could not be kept fails no build.
+
+A taken-over Hub can hand a `target/` to a build of another space. It owns the
+bundles and the kept directories and could do so without the helper.
+
+### Which build gets which `target/`
+
+The Hub names the slot: SHA-256 over the strategy, the scope (the person), the
+generation of the space's cache, the toolchain with all that `rustc -vV` says,
+the platform with its C library, the profile, the features and the digest of the
+vendored crates. The space is the one that the build is for, and nothing of a
+bundle names it. A build of nobody in particular has no slot.
+
+*   A `target/` is kept after a compile with the crates it was asked to use that
+    Cargo ended itself: with success, or with an error (status 101) when every
+    crate that the log names as failed is one that the project itself holds, so
+    that a typing error does not cost everything that was compiled. Any other
+    build loses the one it took.
+*   Another crate that fails may fail for the directory: a build script that
+    writes into its own source is not run again, and the next build has that
+    source anew. A build that took a directory and ends so is made once more
+    without the cache.
+*   The log is written by hostile code too. A line forged there can cost the
+    directory or one more build, or keep a directory that makes the later
+    builds of the same person in the same space fail, until the cache is cleared.
+    Nobody else gets it.
+*   Right before it is kept, the Hub asks whether the generation is still the
+    space's. So a clearing during a build wins. No answer within ten seconds, and
+    nobody to ask, are "no".
+*   A clearing between that question and the move can leave a directory of an old
+    generation. No build asks for it again, and the cleaner has to remove it.
+*   A build that may have failed for its cache is made once more without it. The
+    reasons are the disk limit, a full disk, a failed fetch for the store, a
+    taken directory that could not be given to the build, the case above, and a
+    compile whose log says that a file system is read-only or a permission was
+    denied. A hostile project can cause that second try, in the time that one
+    build has.
+
+### The program is the build's own
+
+Cargo takes a crate of the project as compiled when its files are not newer than
+what `target/` notes. A build copies its project before it takes the directory. If
+another one compiled in between, or on a node whose clock is ahead, Cargo would
+give that one's program for this build's. So after a directory was taken, and
+before anything is given to the build's user, the Hub looks at the time of
+everything in it, by handles and following no link. It gives every file and
+directory of the project one time that is later than all of them and than now.
+
+*   A directory with a time more than a day ahead is not used. The same holds when
+    a time cannot be read or set. The build then starts with an empty one.
+*   For a crate with a build script that names no files, Cargo asks whether the
+    newest time is the same as at the last build, not whether it is later. Such a
+    script runs again in any case: `build.rs` is newer than what was compiled of it.
+*   Crates in the project by a path, and the files a build script names
+    (`rerun-if-changed`), are files of the project and get the time too.
+*   Vendored crates keep their one fixed time: their digest is in the slot. The
+    crates of a registry are known by their checksums, and a git source by its
+    commit, which is in the path of its files.
+*   Not covered: a build script that names a file of the host, such as a library
+    in `/usr`. Cargo sees a change of it only when its time is later.
+
+### What was seen on a booted systemd
+
+The host tests in `crates/openseat-exec/tests/host_rust.rs` ran with systemd 255
+in namespaces of a machine without the controllers `memory`, `pids` and `cpu`:
+the second build compiled the project alone, also with a `target/` whose times were
+ahead, a file left in `target/` was found
+by the same person in the same space and generation and by nobody else, and the
+token of a registry reached the fetch and not the compile. In the unit `/`,
+`/openseat-build` and the crates could not be written. Not seen: a limit of the
+disk or of memory on a cached build.
+
 ## The helper's units of an Elixir build (protocol 10, 2026-12-31)
 
 An Elixir build is two requests `start_build` with the procedure

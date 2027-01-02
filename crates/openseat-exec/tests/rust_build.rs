@@ -2,6 +2,8 @@
 
 #[path = "support/rust_cache.rs"]
 mod rust_cache;
+#[path = "support/tls_stand_in.rs"]
+mod tls_stand_in;
 #[path = "support/toolchain.rs"]
 mod toolchain;
 #[path = "support/vendor_fixture.rs"]
@@ -16,6 +18,7 @@ use openseat_types::plan::EnvironmentPlan;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tls_stand_in::stand_in_with;
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -400,87 +403,6 @@ async fn stand_in_index() -> (String, u16) {
         })
     })
     .await
-}
-
-/// What a stand-in answers to a request: the status line's text, further
-/// headers and the body. It is given the request's head.
-type Answer =
-    std::sync::Arc<dyn Fn(&str) -> (String, Vec<(String, String)>, Vec<u8>) + Send + Sync>;
-
-/// The stand-in with answers of the caller's, who is told the port first.
-async fn stand_in_with(make: impl FnOnce(u16) -> Answer) -> (String, u16) {
-    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, SanType};
-    use std::sync::Arc;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .expect("a loopback port can be bound");
-    let port = listener.local_addr().unwrap().port();
-    let ca_key = KeyPair::generate().unwrap();
-    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params
-        .distinguished_name
-        .push(rcgen::DnType::CommonName, "stand-in authority");
-    let ca = ca_params.self_signed(&ca_key).unwrap();
-    let key = KeyPair::generate().unwrap();
-    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    params
-        .distinguished_name
-        .push(rcgen::DnType::CommonName, "stand-in index");
-    params
-        .subject_alt_names
-        .push(SanType::DnsName("localhost".try_into().unwrap()));
-    let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.der().clone()],
-            rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
-        )
-        .unwrap();
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-    let answer = make(port);
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                return;
-            };
-            let acceptor = acceptor.clone();
-            let answer = Arc::clone(&answer);
-            tokio::spawn(async move {
-                let Ok(mut tls) = acceptor.accept(stream).await else {
-                    return;
-                };
-                let mut head = Vec::new();
-                let mut chunk = [0u8; 1024];
-                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                    match tls.read(&mut chunk).await {
-                        Ok(0) | Err(_) => return,
-                        Ok(n) => head.extend_from_slice(&chunk[..n]),
-                    }
-                }
-                let text = String::from_utf8_lossy(&head).into_owned();
-                let (status, headers, body) = answer(&text);
-                let mut reply = format!("HTTP/1.1 {status}\r\n");
-                for (name, value) in headers {
-                    reply.push_str(&format!("{name}: {value}\r\n"));
-                }
-                reply.push_str(&format!(
-                    "Content-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                ));
-                let mut reply = reply.into_bytes();
-                reply.extend_from_slice(&body);
-                let _ = tls.write_all(&reply).await;
-                let _ = tls.shutdown().await;
-            });
-        }
-    });
-    (ca.pem(), port)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -967,6 +889,183 @@ async fn the_second_build_fetches_nothing_from_the_registry() {
     assert!(log.contains("Compiling app v"), "{log}");
     for other in ["Compiling one v", "Compiling two v"] {
         assert!(!log.contains(other), "{log}");
+    }
+}
+
+/// The program a build returns is its own, also when the `target` directory it
+/// takes was kept after its project was copied, or by a clock that is ahead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_earlier_program_is_never_taken_for_the_builds_own() {
+    own_program("").await;
+}
+
+/// A build script that names no files is judged by other times than a crate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_earlier_build_scripts_output_is_never_taken_for_the_builds_own() {
+    own_program(
+        "fn main() {\n    let note = std::fs::read_to_string(\"note.txt\").unwrap();\n    \
+         println!(\"cargo::rustc-env=NOTE={note}\");\n}\n",
+    )
+    .await;
+}
+
+async fn own_program(script: &str) {
+    let Some(toolchain) = toolchain::toolchain_or_skip("an_earlier_program_is_never") else {
+        return;
+    };
+    let registry = rust_cache::Registry::start().await;
+    let bundle = registry.project(script);
+    let source = |text: &str| {
+        let note = match script {
+            "" => format!("\"{text}\""),
+            _ => "env!(\"NOTE\")".to_owned(),
+        };
+        let main = format!("fn main() {{ println!(\"{text} {{}}\", {note}); }}\n");
+        std::fs::write(bundle.join("src/main.rs"), main).unwrap();
+        std::fs::write(bundle.join("note.txt"), text).unwrap();
+    };
+    let b = registry.builder_with(&toolchain, |settings| settings.max_rust_concurrent = 2);
+    let runner = rust_cache::Cached::new(&registry);
+    let plan = plan("app", None, &[]);
+    let build = || async {
+        let spec = b
+            .plan_with_cache(&plan, &bundle, runner.space, rust_cache::cache())
+            .unwrap();
+        let (sink, lines) = LogSink::collect();
+        let built = b.prepare(spec, sink, &runner).await;
+        let log = lines.lock().unwrap().join("\n");
+        (said(&built.unwrap_or_else(|e| panic!("{e}\n{log}"))), log)
+    };
+    source("first");
+    assert_eq!(build().await.0, "first first");
+
+    // One copies its project, another compiles and keeps, the one takes.
+    source("older");
+    let signs = [(); 2].map(|()| std::sync::Arc::new(tokio::sync::Notify::new()));
+    *runner.waits.lock().unwrap() = Some(signs.clone());
+    let [copied, go] = signs;
+    let other = async {
+        copied.notified().await;
+        source("later");
+        let (said, _) = build().await;
+        go.notify_one();
+        said
+    };
+    let ((older, log), later) = tokio::join!(build(), other);
+    assert_eq!(
+        (older.as_str(), later.as_str()),
+        ("older older", "later later")
+    );
+    // And it had the directory.
+    assert!(!log.contains("Compiling one v"), "{log}");
+
+    // Kept by a clock that is ahead, twice at the same time.
+    let now = std::time::SystemTime::now();
+    let ahead = now + std::time::Duration::from_secs(3600);
+    for text in ["ahead", "again"] {
+        runner.date_kept(ahead);
+        source(text);
+        let (said, log) = build().await;
+        assert_eq!(said, format!("{text} {text}"), "{log}");
+        assert!(!log.contains("Compiling one v"), "{log}");
+    }
+    // So far ahead that it is not used.
+    runner.date_kept(now + std::time::Duration::from_secs(400 * 24 * 3600));
+    source("far");
+    let (said, log) = build().await;
+    assert_eq!(said, "far far", "{log}");
+    assert!(log.contains("Compiling one v"), "{log}");
+}
+
+/// What a dependency is, whose build script writes into its own source and names
+/// no files.
+fn writes_into_its_source(dir: &Path) {
+    let files = [
+        (
+            "build.rs",
+            "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    \
+             std::fs::write(format!(\"{out}/../../begun\"), \"\").unwrap();\n    \
+             std::thread::sleep(std::time::Duration::from_secs(3));\n    \
+             std::fs::write(\"src/gen.rs\", \"pub const NAME: &str = \\\"two\\\";\").unwrap();\n}\n",
+        ),
+        ("src/lib.rs", "mod r#gen;\npub use r#gen::NAME;\n"),
+    ];
+    for (name, text) in files {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+}
+
+/// D28: a dependency's build script has run, and the project's own crate fails
+/// before the dependency is compiled. What the script wrote into its source is
+/// not there in the next build, which must not fail for it. An error of the
+/// project alone costs nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dependency_that_writes_into_its_source_does_not_fail_every_later_build() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("a_dependency_that_writes_into") else {
+        return;
+    };
+    for vendored in [false, true] {
+        let registry = rust_cache::Registry::start().await;
+        let (bundle, plan) = if vendored {
+            let bundle = registry.vendored_project();
+            writes_into_its_source(&bundle.join("vendor/two"));
+            let mut plan = plan("app", None, &[]);
+            if let EnvironmentPlan::RustCargo { vendor, .. } = &mut plan {
+                *vendor = Some("vendor".into());
+            }
+            (bundle, plan)
+        } else {
+            let bundle = registry.project_with_git_of(|dir| {
+                rust_cache::krate(dir, "gitdep");
+                writes_into_its_source(dir);
+            });
+            (bundle, plan("app", None, &[]))
+        };
+        let b = registry.builder(&toolchain);
+        let runner = rust_cache::Cached::new(&registry);
+        let build = || cached_build(&registry, &b, &runner, &plan, &bundle);
+        let again = "it is made once more without the cache";
+
+        // The project's own build script fails while the dependency's runs.
+        let fails = "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    \
+                     while !std::path::Path::new(&format!(\"{out}/../../begun\")).exists() {\n        \
+                     std::thread::sleep(std::time::Duration::from_millis(50));\n    }\n    \
+                     panic!(\"a mistake\");\n}\n";
+        std::fs::write(bundle.join("build.rs"), fails).unwrap();
+        let (built, log) = build().await;
+        built.unwrap_err();
+        assert!(
+            log.contains("failed to run custom build command for `app"),
+            "{log}"
+        );
+        assert!(!log.contains(again), "{log}");
+        // The corrected source builds at the next deployment.
+        std::fs::write(bundle.join("build.rs"), "fn main() {}\n").unwrap();
+        let (built, log) = build().await;
+        let text = said(&built.unwrap_or_else(|e| panic!("{vendored} {e}\n{log}")));
+        let wanted = if vendored {
+            "one two 1"
+        } else {
+            "one two gitdep 1"
+        };
+        assert_eq!(text, wanted, "{log}");
+        assert_eq!(log.matches(again).count(), 1, "{log}");
+
+        // A typing error keeps what was compiled, and is not tried again.
+        registry.change_source("2");
+        let (built, log) = build().await;
+        built.unwrap_or_else(|e| panic!("{e}\n{log}"));
+        assert!(!log.contains(again) && runner.kept(), "{log}");
+        std::fs::write(bundle.join("src/main.rs"), "fn main() { nothing }\n").unwrap();
+        let (built, log) = build().await;
+        built.unwrap_err();
+        assert!(!log.contains(again) && runner.kept(), "{log}");
+        assert!(!log.contains("Compiling one v"), "{log}");
+        registry.change_source("3");
+        let (built, log) = build().await;
+        built.unwrap_or_else(|e| panic!("{e}\n{log}"));
+        assert!(!log.contains("Compiling one v"), "{log}");
     }
 }
 

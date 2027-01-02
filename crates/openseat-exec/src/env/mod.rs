@@ -20,6 +20,7 @@ pub mod prebuilt;
 pub mod python_uv;
 pub mod r_renv;
 pub mod rust_cargo;
+mod target_times;
 pub mod toolchain;
 mod two_phase;
 
@@ -624,7 +625,39 @@ pub struct JobCache {
     /// Whether the `target` directory may be kept after the build. Ask it when
     /// the compile has succeeded: it is decided right before the compile.
     pub target_lasts: Flag,
+    /// The kept `target` directory this build may take, and where its own is
+    /// kept. `None` for a build of the scope `private`.
+    pub target: Option<JobTarget>,
 }
+
+/// A kept `target` directory. The Hub derives all of it: the space is the one
+/// that the build is for, and never comes from the bundle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobTarget {
+    pub space: SpaceId,
+    /// See [`rust_cargo::target_slot`].
+    pub slot: String,
+    /// The generation that is part of the slot. The directory is kept only
+    /// while it is the space's.
+    pub generation: u64,
+    /// The directory of vendored crates in the project, whose files keep the
+    /// one time they have: their digest is in the slot.
+    pub fixed: Option<PathBuf>,
+    /// The packages of the lockfile that the project itself holds, and where
+    /// this build begins in its log: see [`JobTarget::only_its_own_failed`].
+    pub own: Arc<BTreeSet<String>>,
+    pub log_from: u64,
+    /// Set by the runner when it gave the build a kept directory.
+    pub taken: Flag,
+    /// Set by the runner when it could not begin for what it took, or may have
+    /// taken: the build is made without a cache.
+    pub spoiled: Flag,
+}
+
+/// Asked right before a `target` directory is kept: is this generation still
+/// the space's? A clearing of the cache raises it, and a build that began
+/// before must leave nothing. No answer is "no".
+pub type StillCurrent = Arc<dyn Fn(SpaceId, u64) -> BoxFuture<'static, bool> + Send + Sync>;
 
 /// Something found out during a build, which starts as `false`.
 #[derive(Clone, Debug, Default)]

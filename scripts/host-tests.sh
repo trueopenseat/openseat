@@ -504,14 +504,19 @@ if [ -n "$inner" ]; then
   shadow_mode=$(stat -c %a /etc/shadow)
   # Both are put back on any exit, also when a step below fails.
   # The directory of the member's lock is removed with them.
-  # So is `openseat-mix` in the package's place, when the script put it there.
+  # So are `openseat-mix` and the shim in the package's place, when the script
+  # put them there, and the token of the test registry.
   placed_mix=
-  remove_mix() {
-    [ -n "$placed_mix" ] || return 0
-    rm -f "$placed_mix"
-    rmdir "$(dirname "$placed_mix")" 2>/dev/null || true
+  placed_shim=
+  remove_placed() {
+    rm -rf /run/openseat-test-token
+    for program in "$placed_mix" "$placed_shim"; do
+      [ -n "$program" ] || continue
+      rm -f "$program"
+      rmdir "$(dirname "$program")" 2>/dev/null || true
+    done
   }
-  trap 'chmod "$shadow_mode" /etc/shadow; stop_all; rm -rf /run/openseat-test-lock /run/openseat-test-pam; remove_mix' EXIT
+  trap 'chmod "$shadow_mode" /etc/shadow; stop_all; rm -rf /run/openseat-test-lock /run/openseat-test-pam; remove_placed' EXIT
 
   # Stops and resets only the units of the namespaces `t` and `hostile`
   # (`openseat-ns-*`), never the default prefix's. The helpers stop before
@@ -624,6 +629,21 @@ TOML
   # Two helpers must never give the same user id to two units.
   config "$state/hub.toml" "$state/data" "$state/bin/uv" "$t_first" "$t_last" t "$t_volumes"
   config "$state/hostile-build.toml" "$state/hostile-data" "$state/bin/hostile-build-step" "$h_first" "$h_last" hostile "$h_volumes"
+  # A private registry of crates, for a test of Rust builds on the second
+  # helper, which reads the token. The test gives the builds the address, and
+  # serves it. The token is new for each run, and never printed.
+  rm -rf /run/openseat-test-token
+  install -d -o root -g root -m 0700 /run/openseat-test-token
+  OPENSEAT_HOST_REGISTRY_TOKEN="tk-$(head -c 24 /dev/urandom | base64 | tr -d '/+=\n')"
+  export OPENSEAT_HOST_REGISTRY_TOKEN
+  (umask 077; printf '%s\n' "$OPENSEAT_HOST_REGISTRY_TOKEN" > /run/openseat-test-token/corp)
+  cat >> "$state/hostile-build.toml" <<TOML
+
+[[repositories.cargo_registries]]
+name = "corp"
+index = "sparse+https://localhost/corp/"
+token_file = "/run/openseat-test-token/corp"
+TOML
 
   # What an earlier run left in the runtime directories.
   for dir in /run/openseat-ns-t /run/openseat-ns-hostile /run/openseat-ns-t-helper /run/openseat-ns-hostile-helper \
@@ -667,6 +687,15 @@ TOML
   elif [ -n "$elixir_config" ]; then
     placed_mix=$installed_mix
     install -D -o root -g root -m 0755 "$target/debug/openseat-mix" "$installed_mix"
+  fi
+  # Cargo runs the shim from the package's place to read the token of a
+  # registry. An installation's own is used, and not touched.
+  installed_shim=/usr/lib/openseat/shim
+  if [ -e "$installed_shim" ]; then
+    say "NOTE: $installed_shim is there already, and the builds of the tests run it"
+  elif [ -n "$rust_config" ]; then
+    placed_shim=$installed_shim
+    install -D -o root -g root -m 0755 "$target/debug/shim" "$installed_shim"
   fi
   # What an operator behind a TLS-inspecting network sets on the helper's unit.
   pass=()
@@ -815,7 +844,8 @@ fi
 # Outside: build, find or boot a systemd, go inside.
 cd "$repo"
 say "building"
-cargo build -q -p openseat-helper -p openseat-hub -p openseat-cli -p openseat-pam -p openseat-mix
+cargo build -q -p openseat-helper -p openseat-hub -p openseat-cli -p openseat-pam -p openseat-mix \
+  -p openseat-shim
 state=$work/run-$(date +%Y%m%d-%H%M%S)-$$
 mkdir -p "$state"
 chmod 0755 "$work" "$state"
