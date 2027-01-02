@@ -110,8 +110,10 @@ Content:
     Rendered files are served without byte ranges.
 *   `rust` and `script-rust`: built and run on a `systemd` or `process`
     backend, and not yet on `podman` or `kubernetes`. A private Cargo registry
-    that needs a token works on `systemd` only. Uploaded programs are for Linux
-    with glibc, or static.
+    that needs a token works on `systemd` only, and so does the
+    [cache](./configuration.md#cache) of builds. With it, a crate that writes
+    into its own source builds only in a second try without it. Uploaded
+    programs are for Linux with glibc, or static.
 *   `elixir`: built on a `systemd` or `process` backend only, and tested with
     Elixir 1.18, Erlang/OTP 27 and Phoenix 1.8 on x86_64. Packages that use
     `rustler_precompiled` do not build on a `systemd` backend, and packages of
