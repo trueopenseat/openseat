@@ -260,6 +260,7 @@ fn the_programs_answer_has_toolchains_libraries_and_the_c_library() {
     std::fs::write(at("certificates"), "a certificate").unwrap();
     std::fs::write(at("empty"), "").unwrap();
     script(&at("cc"), "true");
+    script(&at("ld.so"), "true");
     let (line, rest) = answer(&[
         "selftest",
         "--programs",
@@ -271,6 +272,10 @@ fn the_programs_answer_has_toolchains_libraries_and_the_c_library() {
         text(&at("nocc")),
         "--linker",
         text(&at("cc")),
+        "--loader",
+        text(&at("ld.so")),
+        "--loader",
+        text(&at("empty")),
         "--library-dir",
         text(&at("lib/none")),
         "--library-dir",
@@ -291,6 +296,8 @@ fn the_programs_answer_has_toolchains_libraries_and_the_c_library() {
         r#""output":"rustc 1.97.0 -vV\nrelease: 1.97.0\n""#,
         r#""libraries":["libc.so.6","libgood.so","libgood.so.1"],"libraries_cut":false"#,
         &format!(r#""linkers":["{}"]"#, text(&at("cc"))),
+        &format!(r#""loaders":["{}"]"#, text(&at("ld.so"))),
+        r#""libraries_late":false"#,
         &format!(r#""configs":["{}"]"#, text(&at(".cargo/config.toml"))),
         &format!(r#""certificates":["{}"]"#, text(&at("certificates"))),
         &format!(
@@ -304,6 +311,7 @@ fn the_programs_answer_has_toolchains_libraries_and_the_c_library() {
         assert!(line.contains(part), "{part} is not in {line}");
     }
     assert!(!line.contains("noise"), "{line}");
+    assert!(!line.contains("undecided"), "{line}");
     assert_eq!(rest, libc);
     // Without a C library nothing follows the line; into `--out` it goes
     // as it goes to the standard output.
@@ -403,7 +411,84 @@ fn the_answer_is_bounded() {
     assert!(line.contains(r#""libraries_cut":true"#));
     assert_eq!(line.matches(".so\"").count(), 8192);
     assert_eq!(line.matches('x').count() / 1024, 64);
-    assert!(line.contains("did not answer within 10 s"));
+    assert!(line.contains(r#""error":"did not answer within 10 s","undecided":true"#));
     assert!(line.contains(r#""libc":null"#));
     assert!(rest.is_empty());
+}
+
+/// What may be otherwise the next time is marked as such, in both forms: a
+/// program ended by a signal. What is the image's own is not: a file that is
+/// not there, one of no form the system runs, and a status.
+#[test]
+fn an_answer_says_what_it_does_not_decide() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    script(&at("killed/cargo"), "kill -9 $$");
+    script(&at("killed/rustc"), "exit 3");
+    script(&at("text/cargo"), "true");
+    std::fs::write(at("text/cargo"), "no program").unwrap();
+    std::fs::write(at("text/rustc"), "#!/none/interpreter\n").unwrap();
+    let executable = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(at("text/rustc"), executable).unwrap();
+    for (cargo, decided, undecided) in [
+        ("killed/cargo", 1, 1),
+        ("text/cargo", 2, 0),
+        ("none/cargo", 2, 0),
+    ] {
+        let (cargo, rustc) = (at(cargo), at(cargo).with_file_name("rustc"));
+        let (line, _) = answer(&["selftest", "--programs", "--toolchain", text(&cargo)]);
+        assert_eq!(
+            line.matches(r#""undecided":true"#).count(),
+            undecided,
+            "{line}"
+        );
+        assert_eq!(
+            line.matches(r#""ran":"#).count(),
+            decided + undecided,
+            "{line}"
+        );
+        let (line, _) = answer(&[
+            "selftest",
+            "--interpreter",
+            text(&cargo),
+            "--interpreter",
+            text(&rustc),
+        ]);
+        assert_eq!(
+            line.matches(r#""undecided":true"#).count(),
+            undecided,
+            "{line}"
+        );
+    }
+}
+
+/// The answer's file is on the host's disk and open to every program of the
+/// image: none makes it, or another file, larger than 64 MiB, and the shim
+/// says that its own answer did not go in.
+#[test]
+fn a_program_of_the_image_cannot_fill_the_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("answer");
+    let most = 64 << 20;
+    script(
+        &dir.path().join("python3"),
+        &format!(
+            "ulimit -f unlimited; head -c 100000000 /dev/zero >> {}",
+            text(&out)
+        ),
+    );
+    std::fs::copy(dir.path().join("python3"), dir.path().join("cargo")).unwrap();
+    let (python, cargo) = (dir.path().join("python3"), dir.path().join("cargo"));
+    for args in [
+        ["--interpreter", text(&python)],
+        ["--toolchain", text(&cargo)],
+    ] {
+        std::fs::write(&out, "").unwrap();
+        let mut all = vec!["selftest", "--out", text(&out)];
+        all.extend((args[0] == "--toolchain").then_some("--programs"));
+        all.extend(args);
+        let output = shim(&all);
+        assert_eq!(std::fs::metadata(&out).unwrap().len(), most, "{output:?}");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+    }
 }

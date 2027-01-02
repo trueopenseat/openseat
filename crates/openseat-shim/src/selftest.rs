@@ -27,6 +27,15 @@
 //! any group or session), when they are over is reported as not answering
 //! (`"ran":false`). Whatever it started is ended after each program
 //! (`sweep`).
+//!
+//! What may be otherwise the next time has `"undecided":true` beside it: a
+//! program that did not answer in time, was ended by a signal, or could not
+//! be started for want of something the host gives (memory, processes). The
+//! Hub records none of it as what the image is.
+//!
+//! No file the self-test or a program it runs writes grows past
+//! [`MAX_FILE`]: the answer's file is on the host's disk, and every program
+//! here can write into it.
 
 use crate::json;
 use nix::sys::signal::Signal;
@@ -45,6 +54,9 @@ use std::time::{Duration, Instant};
 const VERSION_TIME: Duration = Duration::from_secs(10);
 /// How much of its output is kept.
 const VERSION_BYTES: u64 = 4096;
+/// The largest file written here (`RLIMIT_FSIZE`). It is more than any
+/// answer, and the image's programs cannot raise it again.
+pub const MAX_FILE: u64 = 64 << 20;
 /// The most keys of `os-release` printed.
 const MAX_KEYS: usize = 64;
 
@@ -143,6 +155,9 @@ fn has_ended(pid: u32) -> bool {
 pub struct Said {
     /// Why it has no answer: it cannot be run, or did not end in time.
     pub failed: Option<String>,
+    /// Whether this says nothing of the image: it may be otherwise the next
+    /// time.
+    pub undecided: bool,
     /// The status it ended with; `None` for a signal.
     pub status: Option<i32>,
     /// What it printed, the first bytes of each.
@@ -158,16 +173,62 @@ fn version(path: &OsString) -> String {
     printed.extend(said.err);
     printed.truncate(usize::try_from(VERSION_BYTES).unwrap_or(4096));
     let printed = json::string(String::from_utf8_lossy(&printed).trim());
+    let undecided = undecided_field(said.undecided);
     match said.failed {
         None => format!(
-            "{{\"path\":{shown},\"ran\":true,\"status\":{},\"output\":{printed}}}",
+            "{{\"path\":{shown},\"ran\":true,\"status\":{},\"output\":{printed}{undecided}}}",
             said.status.map_or("null".to_owned(), |c| c.to_string())
         ),
         Some(why) => format!(
-            "{{\"path\":{shown},\"ran\":false,\"error\":{},\"output\":{printed}}}",
+            "{{\"path\":{shown},\"ran\":false,\"error\":{},\"output\":{printed}{undecided}}}",
             json::string(&why)
         ),
     }
+}
+
+/// The field of an answer that is not one about the image.
+pub fn undecided_field(undecided: bool) -> &'static str {
+    if undecided { ",\"undecided\":true" } else { "" }
+}
+
+/// Whether an error that kept a program from starting is the image's: the
+/// file is not there, not to be run, or of no form the system runs.
+fn of_the_image(errno: Option<i32>) -> bool {
+    use rustix::io::Errno;
+    errno.is_some_and(|errno| {
+        [
+            Errno::NOENT,
+            Errno::NOTDIR,
+            Errno::ACCESS,
+            Errno::PERM,
+            Errno::LOOP,
+            Errno::NAMETOOLONG,
+            Errno::ISDIR,
+            Errno::NOEXEC,
+            Errno::LIBBAD,
+        ]
+        .iter()
+        .any(|known| known.raw_os_error() == errno)
+    })
+}
+
+/// The error the shim's mode `start` said when it could not become the
+/// program: its text, and its number.
+fn not_started(status: Option<i32>, err: &[u8]) -> Option<(String, Option<i32>)> {
+    if !matches!(status, Some(126 | 127)) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(err);
+    let why = text
+        .lines()
+        .next()?
+        .strip_prefix("openseat-shim: cannot run `")?
+        .rsplit_once("`: ")?
+        .1;
+    let errno = why
+        .rsplit_once("(os error ")
+        .and_then(|(_, rest)| rest.strip_suffix(')')?.parse().ok());
+    Some((why.to_owned(), errno))
 }
 
 /// Runs `path` with `args` within [`VERSION_TIME`] and keeps at most `most`
@@ -175,6 +236,7 @@ fn version(path: &OsString) -> String {
 pub fn ask(path: &OsStr, args: &[&str], most: u64) -> Said {
     let not_run = |e: std::io::Error| Said {
         failed: Some(e.to_string()),
+        undecided: !of_the_image(e.raw_os_error()),
         status: None,
         out: Vec::new(),
         err: Vec::new(),
@@ -287,19 +349,28 @@ pub fn ask(path: &OsStr, args: &[&str], most: u64) -> Said {
             }
         }
     }
-    let [out, err] = read;
-    let failed = match (answered, status) {
-        (true, Some(_)) => None,
-        _ => Some(format!(
-            "did not answer within {} s",
-            VERSION_TIME.as_secs()
-        )),
+    let [out, err] = read.map(Option::unwrap_or_default);
+    let (answered, code) = match (answered, status) {
+        (true, Some(status)) => (true, status.code()),
+        _ => (false, None),
+    };
+    let (failed, undecided) = match not_started(code, &err) {
+        Some((why, errno)) => (Some(why), !of_the_image(errno)),
+        None if answered => (None, code.is_none()),
+        None => (
+            Some(format!(
+                "did not answer within {} s",
+                VERSION_TIME.as_secs()
+            )),
+            true,
+        ),
     };
     Said {
         failed,
-        status: status.and_then(|s| s.code()),
-        out: out.unwrap_or_default(),
-        err: err.unwrap_or_default(),
+        undecided,
+        status: code,
+        out,
+        err,
     }
 }
 
@@ -363,6 +434,26 @@ pub fn run(args: &[OsString]) -> u8 {
     })
 }
 
+/// Sets [`MAX_FILE`] for this process and all it starts. A write past it
+/// fails here instead of ending the shim: its signal is blocked.
+fn bound_files() -> std::io::Result<()> {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let most = getrlimit(Resource::Fsize)
+        .maximum
+        .map_or(MAX_FILE, |now| now.min(MAX_FILE));
+    setrlimit(
+        Resource::Fsize,
+        Rlimit {
+            current: Some(most),
+            maximum: Some(most),
+        },
+    )?;
+    let mut signal = nix::sys::signal::SigSet::empty();
+    signal.add(Signal::SIGXFSZ);
+    signal.thread_block()?;
+    Ok(())
+}
+
 /// Writes what `look` finds into the file `out`, or to the standard output.
 fn tell(out: Option<OsString>, look: impl FnOnce() -> Vec<u8>) -> u8 {
     use std::io::Write;
@@ -380,6 +471,10 @@ fn tell(out: Option<OsString>, look: impl FnOnce() -> Vec<u8>) -> u8 {
             return 1;
         }
     };
+    if let Err(e) = bound_files() {
+        eprintln!("openseat-shim: cannot limit the size of the files written here: {e}");
+        return 1;
+    }
     // What a program leaves behind becomes this process's child, so that it
     // can be ended (`sweep`).
     sweep::become_reaper();

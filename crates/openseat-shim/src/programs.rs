@@ -3,6 +3,7 @@
 //! ```text
 //! shim selftest [--out <file>] --programs [--toolchain <cargo>...] [--library-dir <dir>...]
 //!               [--linker <path>...] [--config <path>...] [--certificates <path>...]
+//!               [--loader <path>...]
 //! ```
 //!
 //! The shim reports and the Hub judges. The answer is one JSON object on a
@@ -10,13 +11,15 @@
 //!
 //! *   `toolchains`: for each `cargo` named, whether it is rustup's, which is
 //!     then not run, or else what `cargo -V` and the `rustc -vV` beside it
-//!     printed on their standard output (the first 64 KiB, given 10 s each);
-//! *   `linkers`, `configs`, `certificates`: those of the paths named that
-//!     are there: a program that can be run, anything at all, a regular file
-//!     that is not empty;
+//!     printed on their standard output (the first 64 KiB, given 10 s each),
+//!     with `"undecided":true` as [`crate::selftest`] has it;
+//! *   `linkers`, `loaders`, `configs`, `certificates`: those of the paths
+//!     named that are there: a program that can be run (the first two),
+//!     anything at all, a regular file that is not empty;
 //! *   `libraries`: the names of the 64-bit libraries of this architecture in
-//!     the directories named, at most [`MAX_LIBRARIES`]; `libraries_cut` says
-//!     that there are more;
+//!     the directories named, at most [`MAX_LIBRARIES`], looked for during
+//!     [`SCAN_TIME`]; `libraries_cut` says that there are more, and
+//!     `libraries_late` that it was the time that ended;
 //! *   `libc`: the path and the size of the first `libc.so.6` among them that
 //!     is at most [`MAX_LIBC`] bytes, or null.
 //!
@@ -37,11 +40,14 @@ use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// The most names of libraries in an answer.
 const MAX_LIBRARIES: usize = 8192;
 /// The most entries of one directory looked at.
 const MAX_ENTRIES: usize = 65_536;
+/// How long the libraries are looked for.
+const SCAN_TIME: Duration = Duration::from_secs(10);
 /// The largest C library handed over.
 const MAX_LIBC: u64 = 16 << 20;
 /// How much of a program's output is kept.
@@ -58,6 +64,7 @@ pub struct Asked {
     linkers: Vec<OsString>,
     configs: Vec<OsString>,
     certificates: Vec<OsString>,
+    loaders: Vec<OsString>,
 }
 
 impl Asked {
@@ -71,10 +78,12 @@ impl Asked {
                 Some("--linker") => &mut asked.linkers,
                 Some("--config") => &mut asked.configs,
                 Some("--certificates") => &mut asked.certificates,
+                Some("--loader") => &mut asked.loaders,
                 _ => {
                     return Err(format!(
                         "`selftest --programs` takes `--toolchain`, `--library-dir`, `--linker`, \
-                         `--config` and `--certificates`, each with a path, not `{}`",
+                         `--config`, `--certificates` and `--loader`, each with a path, not \
+                         `{}`",
                         pair.first()
                             .map(|flag| flag.to_string_lossy())
                             .unwrap_or_default()
@@ -106,14 +115,16 @@ pub fn look(asked: &Asked) -> Vec<u8> {
     };
     // The files first: what the programs are is then not theirs to change.
     let linkers = list(&asked.linkers, can_run);
+    let loaders = list(&asked.loaders, can_run);
     let configs = list(&asked.configs, |path| path.symlink_metadata().is_ok());
     let certificates = list(&asked.certificates, |path| {
         open(path)
             .and_then(|file| file.metadata().ok())
             .is_some_and(|m| m.len() > 0)
     });
-    let (libraries, cut) = libraries(&asked.library_dirs);
-    let libraries: Vec<String> = libraries.iter().map(|name| json::string(name)).collect();
+    let found = libraries(&asked.library_dirs, Instant::now() + SCAN_TIME);
+    let (cut, late) = (found.cut, found.late);
+    let libraries: Vec<String> = found.names.iter().map(|name| json::string(name)).collect();
     let (libc, bytes) = match libc(&asked.library_dirs) {
         Some((path, bytes)) => (
             format!(
@@ -127,9 +138,9 @@ pub fn look(asked: &Asked) -> Vec<u8> {
     };
     let toolchains: Vec<String> = asked.toolchains.iter().map(toolchain).collect();
     let mut answer = format!(
-        "{{\"arch\":{},\"toolchains\":[{}],\"linkers\":[{linkers}],\"configs\":[{configs}],\
-         \"certificates\":[{certificates}],\"libraries\":[{}],\"libraries_cut\":{cut},\
-         \"libc\":{libc}}}\n",
+        "{{\"arch\":{},\"toolchains\":[{}],\"linkers\":[{linkers}],\"loaders\":[{loaders}],\
+         \"configs\":[{configs}],\"certificates\":[{certificates}],\"libraries\":[{}],\
+         \"libraries_cut\":{cut},\"libraries_late\":{late},\"libc\":{libc}}}\n",
         json::string(std::env::consts::ARCH),
         toolchains.join(","),
         libraries.join(","),
@@ -159,12 +170,16 @@ fn toolchain(cargo: &OsString) -> String {
 
 fn said(said: Said) -> String {
     let output = json::string(&String::from_utf8_lossy(&said.out));
+    let undecided = selftest::undecided_field(said.undecided);
     match said.failed {
         None => format!(
-            "{{\"ran\":true,\"status\":{},\"output\":{output}}}",
+            "{{\"ran\":true,\"status\":{},\"output\":{output}{undecided}}}",
             said.status.map_or("null".to_owned(), |c| c.to_string())
         ),
-        Some(why) => format!("{{\"ran\":false,\"error\":{}}}", json::string(&why)),
+        Some(why) => format!(
+            "{{\"ran\":false,\"error\":{}{undecided}}}",
+            json::string(&why)
+        ),
     }
 }
 
@@ -217,16 +232,28 @@ fn root() -> Option<OwnedFd> {
     rustix::fs::open("/", flags, Mode::empty()).ok()
 }
 
-/// The names of the libraries of `dirs`, and whether there are more.
-fn libraries(dirs: &[OsString]) -> (BTreeSet<String>, bool) {
-    let mut found = BTreeSet::new();
+/// The names of libraries.
+#[derive(Default)]
+struct Libraries {
+    names: BTreeSet<String>,
+    /// There may be more.
+    cut: bool,
+    /// The time ended before all were looked at.
+    late: bool,
+}
+
+/// The names of the libraries of `dirs`, looked for until `limit`.
+fn libraries(dirs: &[OsString], limit: Instant) -> Libraries {
+    let mut found = Libraries::default();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
         for (n, entry) in entries.flatten().enumerate() {
-            if n >= MAX_ENTRIES {
-                return (found, true);
+            found.late = Instant::now() >= limit;
+            found.cut = found.late || n >= MAX_ENTRIES;
+            if found.cut {
+                return found;
             }
             // A name that is not plain text is no library a program of a
             // publisher can ask for.
@@ -235,18 +262,19 @@ fn libraries(dirs: &[OsString]) -> (BTreeSet<String>, bool) {
             };
             if !name.contains(".so")
                 || !name.bytes().all(|b| b.is_ascii_graphic())
-                || found.contains(&name)
+                || found.names.contains(&name)
                 || library(&entry.path()).is_none()
             {
                 continue;
             }
-            if found.len() >= MAX_LIBRARIES {
-                return (found, true);
+            if found.names.len() >= MAX_LIBRARIES {
+                found.cut = true;
+                return found;
             }
-            found.insert(name);
+            found.names.insert(name);
         }
     }
-    (found, false)
+    found
 }
 
 /// Opens `path` if it begins as a 64-bit ELF file of this architecture.
@@ -283,4 +311,25 @@ fn libc(dirs: &[OsString]) -> Option<(String, Vec<u8>)> {
         file.take(MAX_LIBC).read_to_end(&mut bytes).ok()?;
         Some((path.to_string_lossy().into_owned(), bytes))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory that is slow or without an end does not hold the
+    /// self-test: what was found until the limit is said, and that it is not
+    /// all.
+    #[test]
+    fn the_libraries_are_looked_for_during_a_limited_time() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..3 {
+            std::fs::write(dir.path().join(format!("lib{n}.so")), "text").unwrap();
+        }
+        let dirs = [dir.path().as_os_str().to_owned()];
+        let over = libraries(&dirs, Instant::now());
+        assert!(over.cut && over.late);
+        let in_time = libraries(&dirs, Instant::now() + SCAN_TIME);
+        assert!(!in_time.cut && !in_time.late);
+    }
 }
