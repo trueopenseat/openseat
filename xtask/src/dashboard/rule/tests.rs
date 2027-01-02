@@ -232,6 +232,47 @@ fn each_evasion_is_refused() {
     }
     // Found by the review of this rule.
     for (door, file, text, why) in [
+        (Macros, SCREEN, "use openseat_types::ui;", "another `ui`"),
+        (
+            Macros,
+            SCREEN,
+            "use openseat_types::ui::ui;",
+            "another `ui`",
+        ),
+        (
+            Macros,
+            SCREEN,
+            "use openseat_types::{names::ui, x};",
+            "another `ui`",
+        ),
+        (
+            Macros,
+            SCREEN,
+            "use openseat_types::ui::{self, x};",
+            "another `ui`",
+        ),
+        (Macros, SCREEN, "use ::ui::ui;", "another `ui`"),
+        (Macros, SCREEN, "use crate::ui;", "another `ui`"),
+        (
+            Macros,
+            SCREEN,
+            "use crate::screens::ui::ui;",
+            "another `ui`",
+        ),
+        (Macros, SCREEN, "use self::ui::ui;", "another `ui`"),
+        (Macros, SCREEN, "use super::x::ui::ui;", "another `ui`"),
+        (
+            Macros,
+            SCREEN,
+            "use {openseat_types::{x, ui}};",
+            "another `ui`",
+        ),
+        (
+            Macros,
+            SCREEN,
+            "fn f() -> impl X + use<> { use openseat_types::ui; }",
+            "another `ui`",
+        ),
         (
             Attributes,
             SCREEN,
@@ -829,6 +870,11 @@ pub fn space<'a>(rows: Vec<Row>, name: &'a str) -> impl IntoView {
         "const A: [&str; 3] = [\"No data: try again\", \"Metadata: \", \"Data: 3 rows\"];",
         "const A: &str = \"A Worker calls a Function in an Instant\";",
         "fn f(one: One, once: Once) { one.only(once.ongoing()) }",
+        "use crate::ui::ui; use crate::ui::{Button, ui};",
+        "use super::super::ui::ui; use super::{ui::ui, x::{y, z}};",
+        "use super::{ui::{self as _, ui}, y};",
+        "fn f<'a>(a: &'a A) -> impl IntoView + use<'a> { ui! { <p>{format!(\"\")}</p> } }",
+        "fn f() -> impl IntoView + use<> { (1, vec) }",
     ] {
         assert_eq!(with(SCREEN, text), [], "{text}");
     }
@@ -904,6 +950,11 @@ fn a_door_in_openseat_types_is_refused() {
     let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
     for (a, b, why) in [
         (
+            "[dependencies]\n",
+            "[lib]\npath = \"x.txt\"\n[dependencies]\n",
+            "`lib`",
+        ),
+        (
             "[package]\n",
             "[package]\nbuild = \"b.rs\"\n",
             "`package.build`",
@@ -916,7 +967,7 @@ fn a_door_in_openseat_types_is_refused() {
         (
             "[dependencies]\n",
             "[lib]\nproc-macro = true\n[dependencies]\n",
-            "`lib.proc-macro`",
+            "`lib`",
         ),
         (
             "[dependencies]\n",
@@ -957,12 +1008,37 @@ fn a_door_in_openseat_types_is_refused() {
             "#[cfg_attr(all(), macro_export)] macro_rules! x { () => {} }",
             "macro_export",
         ),
-        ("include!(\"x.inc\");", "`include!`"),
+        ("include!(\"x.inc\");", "(`include`)"),
         ("#[path = \"x.txt\"] mod x;", "`path`"),
         ("impl X { pub fn checked_href(&self) {} }", "`checked_href`"),
         ("pub use std::print as format;", "another `format`"),
         ("pub use x::vec;", "another `vec`"),
         ("extern crate x;", "`extern`"),
+        // Five ways that the second review found.
+        (
+            "#[cfg_attr(all(), path = \"x.txt\")] mod x;",
+            "another name (`path`)",
+        ),
+        ("#[r#path = \"x.txt\"] mod x;", "`r#path`"),
+        ("r#include!(\"x.txt\");", "`r#include`"),
+        (
+            "use core::include as inc; inc!(\"x.txt\");",
+            "is not read (`include`)",
+        ),
+        (
+            "#[r#macro_export] macro_rules! x { () => {} }",
+            "`r#macro_export`",
+        ),
+        ("use std::include_str as t;", "(`include_str`)"),
+        ("use std::{include_bytes as b};", "(`include_bytes`)"),
+        ("#![cfg_attr(all(), path = \"x\")]", "another name (`path`)"),
+        (
+            "macro_rules! m { ($a:ident) => { #[$a = \"x\"] mod x; } }",
+            "`$`",
+        ),
+        ("m! { path = \"x.txt\" }", "another name (`path`)"),
+        ("pub use std::println as ui;", "another `ui`"),
+        ("pub use x::{y::ui};", "another `ui`"),
     ] {
         let found = types::check_source(&tokens::read(text).unwrap());
         assert!(
@@ -984,6 +1060,10 @@ fn a_door_in_openseat_types_is_refused() {
     std::fs::write(base.join("build.rs"), "fn main() {}").unwrap();
     let problems = types::check(&base).unwrap_err();
     assert_eq!(problems[0].what, "a build script");
+    std::fs::remove_file(base.join("build.rs")).unwrap();
+    std::fs::write(base.join("src/x.txt"), "").unwrap();
+    let problems = types::check(&base).unwrap_err();
+    assert_eq!(problems[0].what, "a file that is not Rust");
     std::fs::remove_dir_all(base).unwrap();
 }
 

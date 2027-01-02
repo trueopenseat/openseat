@@ -726,7 +726,7 @@ fn check_names(file: &str, tokens: &[Token], at: usize, found: &mut Found) {
             Door::Names,
             format!("of `leptos` only {} are used", LEPTOS.join(", ")),
         ),
-        "use" => {
+        "use" if rest.first() != Some(&Token::Sign('<')) => {
             let end = rest.iter().position(|t| *t == Token::Sign(';'));
             let item = &rest[..end.unwrap_or(rest.len())];
             let renamed = item.windows(2).any(
@@ -735,7 +735,7 @@ fn check_names(file: &str, tokens: &[Token], at: usize, found: &mut Found) {
             if renamed {
                 found.add(Door::Names, "a `use` with another name (`as`)".to_owned());
             }
-            for name in macros_brought(item) {
+            for name in macros_brought(rest, |path| is_our_ui(file, path)) {
                 found.add(
                     Door::Macros,
                     format!("a `use` that brings another `{name}`"),
@@ -768,35 +768,87 @@ fn use_before(tokens: &[Token], at: usize) -> Option<&[Token]> {
     for from in (0..at).rev() {
         match &tokens[from] {
             Token::Sign(';') => return None,
-            Token::Name(word) if word == "use" => return Some(&tokens[from..at]),
+            Token::Name(word) if word == "use" => {
+                let import = tokens[from + 1] != Token::Sign('<');
+                return import.then(|| &tokens[from..at]);
+            }
             _ => {}
         }
     }
     None
 }
 
-/// The names of [`MACROS`] that the item of a `use` brings: what is called by
-/// them would then be something else. A `*` brings none: of `leptos::prelude`
-/// that was read in the pinned release, and our own crates give no macro away.
-pub fn macros_brought(item: &[Token]) -> Vec<&str> {
+/// What a `use` that begins at `rest` brings: the path of each name, and the name
+/// by which it is called then. `use<'a>` in a type is not an import. A `*` gives
+/// no name: of `leptos::prelude` that was read in the pinned release, and our own
+/// crates give no macro away.
+pub fn imports(rest: &[Token]) -> Vec<(Vec<&str>, &str)> {
     let mut found = Vec::new();
-    for (at, token) in item.iter().enumerate() {
-        let Token::Name(name) = token else { continue };
-        let brought = match &item[at + 1..] {
-            [] | [Token::Sign(',') | Token::Close(_), ..] => true,
-            [Token::Name(word), ..] => word == "as",
-            // `vec::{self, …}`
-            [Token::Sign(':'), Token::Sign(':'), list @ ..] => {
-                matches!(list, [Token::Open('{'), ..])
-                    && list[..=end_of(list)].contains(&Token::Name("self".to_owned()))
-            }
-            _ => false,
-        };
-        if brought && name != "ui" && MACROS.contains(&name.as_str()) {
-            found.push(name.as_str());
-        }
+    if rest.first() != Some(&Token::Sign('<')) {
+        let end = rest.iter().position(|t| *t == Token::Sign(';'));
+        imports_of(&rest[..end.unwrap_or(rest.len())], &[], &mut found);
     }
     found
+}
+
+fn imports_of<'a>(list: &'a [Token], above: &[&'a str], found: &mut Vec<(Vec<&'a str>, &'a str)>) {
+    let mut path = above.to_vec();
+    let mut name = None;
+    let mut at = 0;
+    while at < list.len() {
+        match &list[at] {
+            Token::Sign(',') => {
+                found.extend(name.take().map(|name| (path, name)));
+                path = above.to_vec();
+            }
+            Token::Name(word) if word == "as" => {
+                if let Some(Token::Name(other)) = list.get(at + 1) {
+                    name = Some(other.as_str());
+                }
+                at += 1;
+            }
+            Token::Name(word) if word == "self" && !path.is_empty() => {
+                name = path.last().copied();
+            }
+            Token::Name(word) => {
+                path.push(word);
+                name = Some(word);
+            }
+            // `::ui::ui` begins with the name of a crate.
+            Token::Sign(':') if path.is_empty() => path.push("::"),
+            Token::Open(_) => {
+                let end = at + end_of(&list[at..]);
+                imports_of(&list[at + 1..end], &path, found);
+                name = None;
+                at = end;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    found.extend(name.map(|name| (path, name)));
+}
+
+/// The names of [`MACROS`] that a `use` brings: what is called by them would then
+/// be something else. `ours` are the paths at which `ui` is our own.
+pub fn macros_brought(rest: &[Token], ours: impl Fn(&[&str]) -> bool) -> Vec<&str> {
+    imports(rest)
+        .into_iter()
+        .filter(|(path, name)| MACROS.contains(name) && !(*name == "ui" && ours(path)))
+        .map(|(_, name)| name)
+        .collect()
+}
+
+/// `ui::ui` of `lib.rs`, `crate::ui::ui` and `super::ui::ui`, and the line of
+/// `ui.rs` that gives it to the others.
+fn is_our_ui(file: &str, path: &[&str]) -> bool {
+    match path {
+        ["ui"] => file == UI,
+        ["ui", "ui"] => file == LIB,
+        ["crate", "ui", "ui"] => true,
+        [above @ .., "ui", "ui"] => above.iter().all(|part| *part == "super"),
+        _ => false,
+    }
 }
 
 /// Whether what follows `leptos` is a part of it that is used: one, or a list.

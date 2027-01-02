@@ -15,6 +15,9 @@
 #   a file that it changed;
 # - with the variables HOME, PATH and LANG alone.
 #
+# It does not make the result true: a hostile crate runs as the same user, and can
+# overwrite what the build writes, or the comparison's own result, in the DIRs.
+#
 # `probe` tries each of these doors, first outside, where it has to be open (else
 # the trial would prove nothing), then behind the wall, where it has to be shut.
 # It tries the addresses WALL_ADDRESS and WALL_NAME (host:port). On a machine

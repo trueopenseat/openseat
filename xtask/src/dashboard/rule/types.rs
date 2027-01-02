@@ -56,16 +56,12 @@ pub fn check_manifest(text: &str) -> Vec<Problem> {
     };
     let mut problems = Vec::new();
     let mut refuse = |what: String| problems.push(problem("Cargo.toml", what));
-    for (section, key) in [
-        ("package", "build"),
-        ("package", "links"),
-        ("lib", "proc-macro"),
-    ] {
-        if table.get(section).and_then(|s| s.get(key)).is_some() {
-            refuse(format!("`{section}.{key}`"));
+    for key in ["build", "links"] {
+        if table.get("package").and_then(|s| s.get(key)).is_some() {
+            refuse(format!("`package.{key}`"));
         }
     }
-    for key in ["build-dependencies", "patch", "replace"] {
+    for key in ["lib", "build-dependencies", "patch", "replace"] {
         if table.contains_key(key) {
             refuse(format!("`{key}`"));
         }
@@ -120,37 +116,58 @@ fn walk(dir: &Path, below: &str, read: &mut Read, problems: &mut Vec<Problem>) {
                 }
                 Err(e) => problems.push(problem(&name, e)),
             }
+        } else {
+            problems.push(problem(&name, "a file that is not Rust".to_owned()));
         }
     }
 }
 
 pub fn check_source(tokens: &[Token]) -> Vec<String> {
     let mut found = Vec::new();
+    let in_attribute = attributes(tokens);
     for (at, token) in tokens.iter().enumerate() {
         let Token::Name(name) = token else { continue };
         let rest = &tokens[at + 1..];
         let before = at.checked_sub(1).map(|i| &tokens[i]);
+        if name.starts_with("r#") {
+            found.push(format!("`{name}`, a name that is spelt another way"));
+        }
+        let gets_text = matches!(rest, [Token::Sign('='), Token::Text(_), ..]);
         match name.as_str() {
             "macro_export" => found.push("a macro for other crates (`macro_export`)".to_owned()),
             "checked_href" => found.push("`checked_href` is the dashboard's".to_owned()),
             "extern" => found.push("`extern`".to_owned()),
-            "path" if before == Some(&Token::Open('[')) => {
+            // In an attribute, or given to a macro that puts it into one.
+            "path"
+                if in_attribute[at] && rest.first() == Some(&Token::Sign('='))
+                    || gets_text && !is_variable(before) =>
+            {
                 found.push("a source under another name (`path`)".to_owned());
             }
-            "include" if rest.first() == Some(&Token::Sign('!')) => {
-                found.push("a source that is not read (`include!`)".to_owned());
+            _ if in_attribute[at]
+                && before == Some(&Token::Sign('$'))
+                && rest.first() == Some(&Token::Sign('=')) =>
+            {
+                found.push("an attribute whose name is a `$` of a macro".to_owned());
+            }
+            // A text, which is never read as Rust.
+            "include_str"
+                if matches!(
+                    rest,
+                    [
+                        Token::Sign('!'),
+                        Token::Open('('),
+                        Token::Text(_),
+                        Token::Close(')'),
+                        ..
+                    ]
+                ) => {}
+            "include" | "include_str" | "include_bytes" => {
+                found.push(format!("a source that is not read (`{name}`)"));
             }
             "use" => {
-                let end = rest.iter().position(|t| *t == Token::Sign(';'));
-                let item = &rest[..end.unwrap_or(rest.len())];
-                for name in tokens::macros_brought(item) {
-                    found.push(format!("a `use` that brings another `{name}`"));
-                }
-                let renamed = item.windows(2).find_map(|pair| match pair {
-                    [Token::Name(a), Token::Name(b)] if a == "as" => Some(b),
-                    _ => None,
-                });
-                if let Some(name) = renamed.filter(|name| tokens::MACROS.contains(&name.as_str())) {
+                // This crate has no `ui`.
+                for name in tokens::macros_brought(rest, |_| false) {
                     found.push(format!("a `use` that brings another `{name}`"));
                 }
             }
@@ -158,4 +175,22 @@ pub fn check_source(tokens: &[Token]) -> Vec<String> {
         }
     }
     found
+}
+
+fn is_variable(before: Option<&Token>) -> bool {
+    matches!(before, Some(Token::Name(word)) if word == "let" || word == "mut")
+}
+
+/// For each token whether it stands in the brackets of `#[…]` or `#![…]`.
+fn attributes(tokens: &[Token]) -> Vec<bool> {
+    let mut inside = vec![false; tokens.len()];
+    for at in 0..tokens.len() {
+        let open = match &tokens[at..] {
+            [Token::Sign('#'), Token::Open('['), ..] => at + 1,
+            [Token::Sign('#'), Token::Sign('!'), Token::Open('['), ..] => at + 2,
+            _ => continue,
+        };
+        inside[open..=open + tokens::end_of(&tokens[open..])].fill(true);
+    }
+    inside
 }

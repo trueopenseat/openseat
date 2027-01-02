@@ -1,4 +1,4 @@
-//! What `dashboard.yml` has to keep to. About forty crates run code while the
+//! What `dashboard.yml` has to keep to. More than fifty crates run code while the
 //! dashboard is compiled, so its jobs have nothing to take and no way to send
 //! it, and everything that runs such code stands behind the wall. The file is
 //! read as the lines it has; a form that is not known here is refused.
@@ -20,6 +20,54 @@ const OUTSIDE: &[&str] = &[
     "cargo fetch --locked",
     "cargo clippy --version",
     "mkdir target",
+    CHANGES,
+    PASSED,
+];
+
+const CHANGES: &str = "scripts/dashboard-changes.sh";
+
+/// The last job: the results of the first job, its answer, and the build's result.
+const PASSED: &str =
+    "test \"$RESULT\" = \"success true success\" || test \"$RESULT\" = \"success false skipped\"";
+
+/// The lines that decide whether something runs or counts, each by its job, and
+/// each exactly once. Another `if:` or `continue-on-error:` is refused.
+const DECIDES: &[(&str, &str)] = &[
+    ("changes", "relevant: ${{ steps.changes.outputs.relevant }}"),
+    ("changes", "id: changes"),
+    ("build", "needs: changes"),
+    (
+        "build",
+        "if: ${{ needs.changes.outputs.relevant == 'true' }}",
+    ),
+    ("build", "if: ${{ !cancelled() }}"),
+    ("build", "id: files"),
+    ("build", "if: ${{ failure() }}"),
+    (
+        "build",
+        "if: ${{ failure() && steps.files.outcome == 'success' }}",
+    ),
+    ("dashboard-rust", "needs: [changes, build]"),
+    ("dashboard-rust", "if: ${{ always() }}"),
+    (
+        "dashboard-rust",
+        "RESULT: ${{ needs.changes.result }} ${{ needs.changes.outputs.relevant }} ${{ needs.build.result }}",
+    ),
+    (
+        "other-processor",
+        "if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}",
+    ),
+    ("other-processor", "continue-on-error: true"),
+];
+
+/// Every line that has one of these keys is in [`DECIDES`].
+const KEYS: &[&str] = &[
+    "if",
+    "needs",
+    "id",
+    "relevant",
+    "RESULT",
+    "continue-on-error",
 ];
 
 /// The actions, each at a commit. None of them keeps a cache.
@@ -62,6 +110,14 @@ pub fn check(text: &str) -> Vec<String> {
     let permissions = lines.iter().filter(|l| l.trim() == "permissions:").count();
     if permissions != 1 || !text.contains("\npermissions:\n  contents: read\n\n") {
         problems.push("the permissions are not `contents: read` alone".to_owned());
+    }
+
+    problems.extend(decides(&lines));
+    for (job, command) in [("changes", CHANGES), ("dashboard-rust", PASSED)] {
+        let run = format!("run: {command}");
+        if !by_job(&lines).any(|(j, line)| j == job && line == run) {
+            problems.push(format!("the job `{job}` does not run `{command}`"));
+        }
     }
 
     let steps = match steps(&lines) {
@@ -132,6 +188,41 @@ pub fn check(text: &str) -> Vec<String> {
         problems.push("there is no command".to_owned());
     }
     problems.iter().map(|p| format!("{FILE}: {p}")).collect()
+}
+
+/// Each line of the jobs with its job, without blanks and the `- ` of a list.
+fn by_job<'a>(lines: &[&'a str]) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let mut job = "";
+    lines.iter().map(move |line| {
+        let text = line.trim();
+        if line.len() - line.trim_start().len() == 2 {
+            job = text.trim_end_matches(':');
+        }
+        (job, text.trim_start_matches("- "))
+    })
+}
+
+fn decides(lines: &[&str]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for &(job, want) in DECIDES {
+        let count = by_job(lines).filter(|one| *one == (job, want)).count();
+        if count != 1 {
+            problems.push(format!("`{want}` stands {count} times in the job `{job}`"));
+        }
+    }
+    for (job, line) in by_job(lines) {
+        // A key may also stand in quotes or within `{ … }`.
+        let words = line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        let plain = line.split_once(':').map_or("", |(key, _)| key.trim());
+        let key = KEYS.contains(&plain)
+            || line.contains("continue-on-error")
+            || line.starts_with(['"', '\'', '{', '?', '&', '*', '!', '<'])
+                && words.into_iter().any(|word| KEYS.contains(&word));
+        if key && !DECIDES.contains(&(job, line)) {
+            problems.push(format!("`{line}` decides something in the job `{job}`"));
+        }
+    }
+    problems
 }
 
 struct Step<'a> {
@@ -209,8 +300,10 @@ fn steps<'a>(lines: &[&'a str]) -> Result<Vec<Step<'a>>, String> {
 #[cfg(test)]
 mod tests {
     use super::super::place::INPUTS;
+    use super::super::tests::empty;
     use super::super::{COMMITTED, repository};
     use super::*;
+    use std::os::unix::fs::symlink;
 
     fn real() -> String {
         std::fs::read_to_string(repository().unwrap().join(FILE)).unwrap()
@@ -382,6 +475,213 @@ mod tests {
         }
     }
 
+    /// The workflow's last job can be required: it comes for every pull request and
+    /// passes only for a build that passed or that was not needed.
+    #[test]
+    fn what_decides_is_what_we_know() {
+        for (a, b, why) in [
+            (
+                "      - name: The committed files are",
+                "      - continue-on-error: true\n        name: The committed files are",
+                "`continue-on-error: true` decides",
+            ),
+            (
+                "    timeout-minutes: 20\n    steps:",
+                "    timeout-minutes: 20\n    continue-on-error: true\n    steps:",
+                "`continue-on-error: true` decides",
+            ),
+            (
+                "      - name: The committed files are",
+                "      - if: false\n        name: The committed files are",
+                "`if: false` decides",
+            ),
+            (
+                "      - name: The committed files are",
+                "      - \"if\": false\n        name: The committed files are",
+                "`\"if\": false` decides",
+            ),
+            (
+                "if: ${{ always() }}",
+                "if: ${{ !cancelled() }}",
+                "stands 0 times",
+            ),
+            ("    if: ${{ always() }}\n", "", "stands 0 times"),
+            (
+                "needs: [changes, build]",
+                "needs: [changes]",
+                "stands 0 times",
+            ),
+            (
+                "relevant == 'true'",
+                "relevant != 'false'",
+                "stands 0 times",
+            ),
+            (
+                "\"success false skipped\"",
+                "\"failure  skipped\"",
+                "does not run",
+            ),
+            (
+                "run: scripts/dashboard-changes.sh",
+                "run: id",
+                "does not run",
+            ),
+            (
+                "failure() && steps.files.outcome == 'success'",
+                "failure()",
+                "stands 0 times",
+            ),
+        ] {
+            let problems = changed(a, b);
+            assert!(problems.contains(why), "{b}: {problems}");
+        }
+        assert!(real().contains("\n  pull_request:\n  workflow_dispatch:\n"));
+    }
+
+    /// The last job's line, for what the jobs before it may give.
+    #[test]
+    fn the_last_job_passes_only_for_a_build_that_passed_or_was_not_needed() {
+        for changes in ["success", "failure", "cancelled", "skipped"] {
+            for relevant in ["true", "false", ""] {
+                for build in ["success", "failure", "cancelled", "skipped"] {
+                    let passed = std::process::Command::new("bash")
+                        .args(["-e", "-c", PASSED])
+                        .env("RESULT", format!("{changes} {relevant} {build}"))
+                        .status()
+                        .unwrap()
+                        .success();
+                    let want = matches!(
+                        (changes, relevant, build),
+                        ("success", "true", "success") | ("success", "false", "skipped")
+                    );
+                    assert_eq!(passed, want, "{changes} {relevant} {build}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_job_sees_a_change_of_an_input() {
+        let base = empty("workflow-changes");
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .current_dir(&base)
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.org"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{args:?}: {done:?}");
+        };
+        let script = repository().unwrap().join(CHANGES);
+        let output = base.join("output");
+        let answer = |event: &str| {
+            let _ = std::fs::remove_file(&output);
+            let done = std::process::Command::new(&script)
+                .current_dir(&base)
+                .env("GITHUB_EVENT_NAME", event)
+                .env("GITHUB_OUTPUT", &output)
+                .output()
+                .unwrap();
+            let text = std::fs::read_to_string(&output).unwrap_or_default();
+            (done.status.success(), text)
+        };
+        let write = |path: &str, text: &str| {
+            let path = base.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        git(&["init", "-q", "-b", "main"]);
+        write("dashboard/core/src/old.rs", "one\ntwo\nthree\n");
+        write("README.md", "");
+        git(&["add", "README.md", "dashboard"]);
+        git(&["commit", "-q", "-m", "a"]);
+        assert_eq!(answer("pull_request"), (false, String::new()), "no merge");
+        assert_eq!(answer("push"), (true, "relevant=true\n".to_owned()));
+        for (path, want) in [
+            ("docs/a.md", false),
+            ("dashboard/src/dom.ts", false),
+            ("crates/openseat-hub/src/lib.rs", false),
+            ("crates/openseat-hub/dashboard/more/x.css", false),
+            ("dashboard/core/src/more.rs", true),
+            ("dashboard/Cargo.lock", true),
+            ("crates/openseat-types/src/id.rs", true),
+            ("crates/openseat-hub/dashboard/rust/app.js", true),
+            ("crates/openseat-hub/dashboard/app.css", true),
+            ("xtask/src/main.rs", true),
+            ("scripts/dashboard-changes.sh", true),
+            ("Cargo.toml", true),
+            ("rust-toolchain.toml", true),
+            (FILE, true),
+            // Moved away from the inputs.
+            ("old.rs", true),
+        ] {
+            git(&["checkout", "-q", "-b", "change", "main"]);
+            if path == "old.rs" {
+                git(&["mv", "dashboard/core/src/old.rs", path]);
+            } else {
+                write(path, "x");
+                git(&["add", path]);
+            }
+            git(&["commit", "-q", "-m", "b"]);
+            // A second commit, which changes nothing of it.
+            git(&["commit", "-q", "--allow-empty", "-m", "c"]);
+            git(&["checkout", "-q", "main"]);
+            git(&["checkout", "-q", "--detach"]);
+            git(&["merge", "-q", "--no-ff", "-m", "m", "change"]);
+            let (done, text) = answer("pull_request");
+            assert!(done, "{path}");
+            assert_eq!(text, format!("relevant={want}\n"), "{path}");
+            git(&["checkout", "-q", "main"]);
+            git(&["branch", "-q", "-D", "change"]);
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn only_the_built_files_are_uploaded() {
+        let dir = empty("workflow-files").canonicalize().unwrap();
+        let site = dir.join("site");
+        let script = repository().unwrap().join("scripts/dashboard-files.sh");
+        let check = |site: &std::path::Path| {
+            let done = std::process::Command::new(&script).arg(site).output();
+            done.unwrap().status.success()
+        };
+        let fresh = || {
+            let _ = std::fs::remove_dir_all(&site);
+            std::fs::create_dir(&site).unwrap();
+            for name in [
+                "app.js",
+                "app.wasm",
+                "index.html",
+                "manifest.toml",
+                "theme-init.js",
+            ] {
+                std::fs::write(site.join(name), "").unwrap();
+            }
+        };
+        assert!(!check(&site), "no folder");
+        fresh();
+        assert!(check(&site));
+        std::fs::write(site.join("more"), "").unwrap();
+        assert!(!check(&site), "another file");
+        fresh();
+        std::fs::create_dir(site.join("app")).unwrap();
+        assert!(!check(&site), "a folder");
+        fresh();
+        std::fs::remove_file(site.join("app.js")).unwrap();
+        assert!(!check(&site), "a missing file");
+        symlink("/etc/passwd", site.join("app.js")).unwrap();
+        assert!(!check(&site), "a link");
+        std::fs::remove_file(site.join("app.js")).unwrap();
+        std::fs::write(dir.join("other"), "").unwrap();
+        std::fs::hard_link(dir.join("other"), site.join("app.js")).unwrap();
+        assert!(!check(&site), "a second name");
+        fresh();
+        symlink(&site, dir.join("link")).unwrap();
+        assert!(!check(&dir.join("link")), "a link to the folder");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A change of what the build reads, or of what it is compared with, starts
     /// the workflow.
     #[test]
@@ -396,8 +696,14 @@ mod tests {
                     .collect()
             })
             .collect();
-        assert_eq!(lists.len(), 2, "a push and a pull request");
-        assert_eq!(lists[0], lists[1]);
+        assert_eq!(lists.len(), 1, "a push");
+        let script = std::fs::read_to_string(repository().unwrap().join(CHANGES)).unwrap();
+        let asked: Vec<String> = script
+            .lines()
+            .filter_map(|l| l.strip_prefix("  \":(glob")?.strip_suffix('"'))
+            .map(|l| l.replacen(",exclude)", "!", 1).replacen(')', "", 1))
+            .collect();
+        assert_eq!(asked, lists[0], "the list of {CHANGES}");
         let covered = |path: &str| {
             lists[0]
                 .iter()
