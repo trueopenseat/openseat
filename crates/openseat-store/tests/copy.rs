@@ -725,8 +725,12 @@ mod on_postgres {
         store.close().await;
         drop(store);
 
-        let (_made, target) = fresh(server).await;
+        let (made, target) = fresh(server).await;
         copy_into(&source, &target).await.unwrap();
+        target.close().await;
+        // The copy's own handle gave its lease back, and writes no more: the
+        // Hub that starts on the copy is another.
+        let target = PgStore::open(&made.settings(), NOW).await.unwrap();
         assert_eq!(target.cargo_cache_generation(sales.id).await, Ok(3));
         assert_eq!(target.cargo_cache_generation(api.id).await, Ok(0));
         assert_eq!(target.next_cargo_cache_generation(sales.id).await, Ok(4));

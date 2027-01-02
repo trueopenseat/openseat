@@ -215,6 +215,14 @@ pub const TABLES: &[TableSpec] = &[
         ],
     },
     TableSpec {
+        name: "cargo_cache_generations",
+        key: &["space_id"],
+        columns: &[
+            col("space_id", Text, true),
+            col("generation", Integer, false),
+        ],
+    },
+    TableSpec {
         name: "changes",
         key: &["id"],
         columns: &[
@@ -913,14 +921,6 @@ pub const TABLES: &[TableSpec] = &[
             col("stopped_reason", Text, false),
             col("poll_requested_at", Integer, false),
             col("early_polled_at", Integer, false),
-        ],
-    },
-    TableSpec {
-        name: "cargo_cache_generations",
-        key: &["space_id"],
-        columns: &[
-            col("space_id", Text, true),
-            col("generation", Integer, false),
         ],
     },
     TableSpec {
