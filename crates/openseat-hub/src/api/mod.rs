@@ -9,6 +9,7 @@ pub mod attachments;
 pub mod auth;
 pub mod backends;
 pub mod bundles;
+pub mod caches;
 pub mod changes;
 pub mod content_types;
 pub mod deployments;
@@ -340,7 +341,17 @@ pub fn asked(caller: &Caller, space: &openseat_store::model::Space) -> openseat_
         sets_visibility: caller.p.may_set_who_opens(&space.name),
         client: Some(caller.ctx.client),
         owner: Some(space.owner),
+        // A person by a session, or by the token of `openseat login`. A token
+        // made for a program names nobody, whoever made it: what it builds is
+        // not for the builds of that person (C3).
+        person: person_of(&caller.p),
+        clean_build: false,
     }
+}
+
+fn person_of(p: &Principal) -> Option<UserId> {
+    let in_person = p.session.is_some() || p.dashboard.is_some() || p.login_token;
+    in_person.then_some(p.user.id)
 }
 
 /// Whether the credential covers `space.deploy_binary` in the space: only
@@ -730,7 +741,7 @@ async fn unrouted() -> Response {
 pub fn router(app: Arc<App>) -> Router {
     use types::{
         access as t_access, addresses as t_addresses, admin as t_admin, auth as t_auth,
-        bundles as t_bundles, changes as t_changes, content_types as t_types,
+        bundles as t_bundles, caches as t_caches, changes as t_changes, content_types as t_types,
         deployments as t_deployments, device as t_device, foreign_bundles as t_foreign,
         galaxies as t_galaxies, groups as t_groups, hooks as t_hooks, hub_socket as t_hub,
         identities as t_identities, instances as t_instances, integrations as t_integrations,
@@ -780,6 +791,7 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_schedules::RESUME, schedules::resume)
         .mount(&t_instances::LIST, instances::list)
         .mount(&t_instances::RESTART, instances::restart)
+        .mount(&t_caches::CLEAR, caches::clear)
         .mount(&t_logs::LOGS, logs::logs)
         .mount(&t_logs::EVENTS, logs::events)
         .mount(&t_logs::HUB_EVENTS, logs::hub_events)
@@ -949,6 +961,7 @@ mod tests {
             session: None,
             token: None,
             signed_in_at: None,
+            login_token: false,
             session_signed_in_at: None,
             session_started_at: None,
             dashboard: signed_in_at.map(|_| openseat_auth::DashboardSession {
@@ -959,6 +972,22 @@ mod tests {
             source_addr: None,
             roles: openseat_auth::permissions::RoleSnapshot::seeded(),
         }
+    }
+
+    /// C3: what a made token builds is for nobody's later builds.
+    #[test]
+    fn a_token_made_for_a_program_names_no_person() {
+        use openseat_store::model::ServerRole::Publisher;
+        let made = principal(Publisher, Some(Vec::new()), None);
+        assert_eq!(person_of(&made), None);
+        let mut login = made.clone();
+        login.login_token = true;
+        assert_eq!(person_of(&login), Some(login.user.id));
+        let mut session = made.clone();
+        session.session = Some(openseat_types::id::SessionId::new());
+        assert_eq!(person_of(&session), Some(session.user.id));
+        let dashboard = principal(Publisher, None, Some(1));
+        assert_eq!(person_of(&dashboard), Some(dashboard.user.id));
     }
 
     /// The node of a pod (`GET /spaces/{name}/instances`) is shown to what

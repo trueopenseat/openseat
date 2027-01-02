@@ -37,29 +37,35 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   error and the Hub's log say whether the runtime recorded a kill for memory,
   and what the operator can do.
 
-### Groundwork for a cache of Rust builds
+### A cache of Rust builds
 
-- The configuration has the optional table `[cache]` with `strategy` and
-  `max_size`. The only strategy in this release is `none`, the default, and
-  nothing changes: any other is refused at start. `openseat-hub check` shows the
-  strategy on a Hub that lists a Rust toolchain. See
+- With `strategy = "curated"` in the new table `[cache]`, a Rust build on a
+  `systemd` backend uses the crates that were downloaded before, by checksum, and
+  what Cargo compiled in the last build of the same person in the same space with
+  the same toolchain, platform, profile, features and vendored crates. The default
+  is `none`, and then nothing changes. `max_size` (20 GiB) is the most that all of
+  it takes on the disk. On a Hub without that kind it has no effect, and
+  `openseat-hub check` says why. See
   [docs/configuration.md](./docs/configuration.md#cache).
-- The builder can keep the crates that Rust builds download, by checksum, and
-  compile later builds from them without asking the registry. No deployment
-  uses it yet: builds run as before.
+- `openseat cache clear` removes what is kept for a space, and
+  `openseat deploy --clean-build` builds once without it. Both need
+  `space.deploy`. New: the route `POST /api/v1/spaces/{name}/cache/clear`, the
+  review `cache_clear`, the event `cache.cleared` and the field `clean_build` of a
+  deployment. A build that began with kept files and failed names both commands.
+- What is kept is removed with its space. What builds that were cut off left,
+  on any node of a cluster, goes within an hour or two.
+- **Cluster:** turn `curated` on when all nodes run this release: a node of the
+  release before refuses it at start, and the strategy must be the same on all.
 - `openseat-helper` can show a Rust build its scratch directory and the kept
   crates at fixed places, and move a `target/` directory between builds of a
   space. Its protocol is now version 11; requests for everything else are written
   as before. A Hub with an older helper builds without the cache and says so in
   the build's log. See
   [docs/security-review.md](./docs/security-review.md#the-helper-and-the-cache-of-rust-builds-protocol-11-2027-01-02).
-- The builder can also keep the `target/` directory of a build whose compile
-  succeeded, or ended with an error in the project's own crates, for the next
-  build of the same person in the same space with the same toolchain, platform,
-  profile, features and vendored crates. A build that fails with a cache on a full
-  disk, because a file could not be written, or because a dependency does not
-  compile with what was kept, is made once more without it. No deployment uses it
-  yet.
+- A `target/` is kept when the compile succeeded, or ended with an error in the
+  project's own crates. A build that fails with a cache on a full disk, because a
+  file could not be written, or because a dependency does not compile with what
+  was kept, is made once more without it.
 - On a `systemd` backend an environment of any kind (Python, R, Elixir, Rust)
   may now have 2,000,000 files, directories and links at most. A build that made
   more fails, and the message says "the tree has more entries (files, directories
@@ -67,8 +73,8 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   [docs/configuration.md](./docs/configuration.md#builds).
 - On a `systemd` backend what a cancelled build leaves is removed also when the
   helper is still at work on its files.
-- Migration 43 adds the table `cargo_cache_generations`, which stays empty for
-  now. See
+- Migration 43 adds the table `cargo_cache_generations`: how often the cache
+  of each space was cleared. See
   [docs/upgrade.md](./docs/upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-52e2).
 
 ### The database library is a newer one

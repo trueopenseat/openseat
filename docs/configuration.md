@@ -493,16 +493,68 @@ helper is restarted.
 
 ## `[cache]`
 
-What one build may reuse of another. The table is optional and is for Rust
-builds alone: those of Python, R and Elixir, and every build on a `process`
-backend, use `none`.
+What one build may reuse of another. The table is optional and is for the Rust
+builds of a `systemd` backend alone: those of Python, R and Elixir, and every
+build on a `process` backend, use `none`.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `strategy` | `"none"` | `"none"` | `none`: a build reuses nothing that another one downloaded or compiled. A finished environment is used again when nothing it was built from has changed. No other strategy is in this release, and any other value is refused at start. |
-| `max_size` | size | `"20GiB"` | The most a cache may take on the disk. It has no effect with `none`. |
+| `strategy` | `"none"` or `"curated"` | `"none"` | `none`: a build reuses nothing that another one downloaded or compiled. A finished environment is used again when nothing it was built from has changed. `curated`: see below. |
+| `max_size` | size | `"20GiB"` | The most that everything kept may take on the disk, the crates and the compiled files of all spaces together. It has no effect with `none`. |
 
-`openseat-hub check` shows the strategy that is in effect.
+`openseat-hub check` shows the strategy that is in effect, and why it has no
+effect on a Hub that has no `systemd` backend: on `process` every build runs as
+the Hub's own user, so nothing would keep what one person's build left from
+another's.
+
+With `curated` a Rust build uses
+
+*   the crates that any build of the Hub downloaded, each compared with the
+    checksum in the lockfile at every use; and
+*   what Cargo compiled in the last build of the **same person** in the **same
+    space**, with the same toolchain, platform, profile, features and vendored
+    crates. The project's own code is compiled again each time.
+
+The person is the one who deploys in a browser or with the token of
+`openseat login`. A token made with `openseat tokens create`, a deployment by
+following a Git source, and a rebuild by the operator are nobody's builds: they
+use the crates and compile everything. So do your own with
+`openseat deploy --clean-build`. The log of a deployment that nobody is the
+person of says so. A token of `openseat login` from before this release may not
+say that a person signed in; sign in again to use the cache.
+
+`openseat cache clear` removes what is kept for a space, of everybody. It stops
+nothing: a build that is running may still go live with what it took from the
+cache, and rolling back to an earlier version brings back what was built with the
+cache. The same holds after `strategy` was set to `none`. See
+[cli.md](./cli.md#openseat-cache).
+
+### The size
+
+The Hub removes what is more than `max_size` before and after each build that
+uses the cache, and once an hour: first what was compiled, then the crates, and
+of each the longest unused first. When what one build compiled is larger than
+`max_size` by itself, it is removed and the deployment's log says so; nothing
+else goes in its place, and the next build compiles everything.
+
+*   What was taken out of the cache and could not be removed from the disk yet
+    takes room besides. Nothing else is removed for it; each of the three tries it
+    again first, and the Hub's log says how much it is.
+*   One deployment can go over `max_size` while it runs. What it uses is counted
+    only when it is kept: until then its disk is limited by
+    [`[builds.rust] disk`](#buildsrust).
+*   When the disk of the data directory has less free space than the 1 GiB or 5 %,
+    whichever is smaller, at which a build is stopped, each of those three goes on
+    until that much is free or the cache is empty. A disk that fills in between is
+    not watched for this.
+*   What was compiled for a space is not kept beyond the space. It stays when the
+    space moves to another node of a cluster, whose members share the directory,
+    and when the space comes to a galaxy or leaves one: each part is still only
+    for the person whose build made it.
+*   With `none`, the hourly clean-up removes what an earlier `curated` left.
+
+Every node of a cluster must have the same `strategy`. Turn `curated` on when
+all nodes run this release: one of the release before refuses it at start.
 
 ## `[builds.elixir]`
 

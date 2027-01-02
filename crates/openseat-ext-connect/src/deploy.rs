@@ -56,6 +56,7 @@ pub async fn deploy(caller: &Caller<'_>, guid: &str, body: &[u8]) -> Result<Valu
         bundle_id: None,
         foreign_bundle_id: Some(id),
         keep_settings: true,
+        clean_build: false,
         from_source: None,
         wait: false,
     };

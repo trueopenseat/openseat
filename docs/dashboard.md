@@ -666,7 +666,8 @@ backend's list by its name, which carries the instance's id, so an instance left
 on the backend its space moved from still shows its pod. The phase, the node and
 the restarts are the cluster's words and reach the page as text.
 
-**Not here.** Caches have no API and are left out. Rebuilding images and
+**Not here.** Clearing the cache of a space's Rust builds stays with the command
+line (`openseat cache clear`). Rebuilding images and
 reloading, detecting and checking a content type stay with the command line
 (`openseat admin`).
 

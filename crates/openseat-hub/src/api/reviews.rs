@@ -238,6 +238,8 @@ pub enum Stored {
     SourceUnfollow {
         was: SourceFacts,
     },
+    /// What the Rust builds of the space keep for later ones cleared.
+    CacheClear {},
     /// The space's mail settings set: both lists as they would be stored,
     /// beside the lists it has now and the revision of those, which the
     /// route is given as its `If-Match`.
@@ -1237,6 +1239,7 @@ pub fn strength_of(stored: &[Stored]) -> Strength {
             Stored::SourceSet { .. } => Strength::Strong,
             Stored::SourceClear { .. }
             | Stored::SourceUnfollow { .. }
+            | Stored::CacheClear {}
             | Stored::MailSet { .. }
             | Stored::NotifyClear { .. } => Strength::Confirm,
             // Every change of an account, a group or a role is strong (design
@@ -1632,7 +1635,8 @@ fn need_of(change: &ReviewChange) -> ChangeNeed {
         ReviewChange::Rollback { .. }
         | ReviewChange::SourceSet { .. }
         | ReviewChange::SourceClear {}
-        | ReviewChange::SourceUnfollow {} => ChangeNeed::Space(Perm::SpaceDeploy),
+        | ReviewChange::SourceUnfollow {}
+        | ReviewChange::CacheClear {} => ChangeNeed::Space(Perm::SpaceDeploy),
         ReviewChange::Access { .. } => ChangeNeed::Space(Perm::SpaceAccessManage),
         ReviewChange::AddressAdd { .. }
         | ReviewChange::AddressRemove { .. }
@@ -1711,7 +1715,8 @@ fn needs_of_stored(change: &Stored) -> Vec<ChangeNeed> {
         Stored::Rollback { .. }
         | Stored::SourceSet { .. }
         | Stored::SourceClear { .. }
-        | Stored::SourceUnfollow { .. } => ChangeNeed::Space(Perm::SpaceDeploy),
+        | Stored::SourceUnfollow { .. }
+        | Stored::CacheClear {} => ChangeNeed::Space(Perm::SpaceDeploy),
         Stored::Access { .. } => ChangeNeed::Space(Perm::SpaceAccessManage),
         Stored::AddressAdd { .. }
         | Stored::AddressRemove { .. }
@@ -2134,6 +2139,7 @@ pub async fn create(
     let mut source: Option<Stored> = None;
     let mut mail: Option<Stored> = None;
     let mut notify: Option<Stored> = None;
+    let mut cache: Option<Stored> = None;
     let mut delete = false;
     let mut rollback: Option<Stored> = None;
     let mut named: Vec<String> = Vec::new();
@@ -2401,6 +2407,12 @@ pub async fn create(
                     .await?,
                 );
             }
+            ReviewChange::CacheClear {} => {
+                if cache.is_some() {
+                    return Err(bad("a review clears the cache of a space once").into());
+                }
+                cache = Some(Stored::CacheClear {});
+            }
             ReviewChange::NotifyClear {} => {
                 if notify.is_some() {
                     return Err(bad("a review clears the notification of a space once").into());
@@ -2546,6 +2558,7 @@ pub async fn create(
     stored.extend(source);
     stored.extend(mail);
     stored.extend(notify);
+    stored.extend(cache);
     stored.extend(secrets);
     if delete {
         stored.push(Stored::DeleteSpace);
@@ -4297,6 +4310,13 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                  deployed from it, and it stops following it.",
                 source_text(was)
             )),
+            Stored::CacheClear {} => lines.push(
+                "What earlier Rust builds of the space compiled is removed, for everybody. The \
+                 next build compiles everything again. What serves goes on. A deployment that is \
+                 under way is not stopped, and what it builds may still go live. Rolling back \
+                 to an earlier version brings back what was built with the cache."
+                    .to_owned(),
+            ),
             Stored::SourceUnfollow { was } => lines.push(format!(
                 "The space stops following its Git source, {}: the Hub no longer deploys when \
                  the ref moves. The space can still be deployed from the source by hand.",
@@ -5910,6 +5930,11 @@ async fn performed(
                     .await
                     .map_err(error_of)
             }
+            Stored::CacheClear {} => {
+                super::caches::clear(State(app.clone()), caller(), Path(row.space_name.clone()))
+                    .await
+                    .map_err(error_of)
+            }
             Stored::SourceUnfollow { .. } => {
                 super::sources::unfollow(State(app.clone()), caller(), Path(row.space_name.clone()))
                     .await
@@ -6144,6 +6169,7 @@ fn route_of(change: &Stored) -> Option<&'static Route> {
         Stored::SourceClear { .. } => &types::sources::DELETE,
         Stored::SourceUnfollow { .. } => &types::sources::UNFOLLOW,
         Stored::MailSet { .. } => &types::mail::PUT,
+        Stored::CacheClear {} => &types::caches::CLEAR,
         Stored::NotifyClear { .. } => &types::hooks::NOTIFY_DELETE,
         Stored::UserCreate { .. }
         | Stored::UserRole { .. }
@@ -6270,6 +6296,7 @@ mod tests {
             ReviewChange::SourceUnfollow {} => "source_unfollow",
             ReviewChange::MailSet { .. } => "mail_set",
             ReviewChange::NotifyClear {} => "notify_clear",
+            ReviewChange::CacheClear {} => "cache_clear",
             ReviewChange::UserCreate { .. } => "user_create",
             ReviewChange::UserRole { .. } => "user_role",
             ReviewChange::UserDisable { .. } => "user_disable",
@@ -6298,7 +6325,7 @@ mod tests {
         }
     }
 
-    const ALL_KINDS: [&str; 45] = [
+    const ALL_KINDS: [&str; 46] = [
         "volume_create",
         "volume_update",
         "volume_delete",
@@ -6324,6 +6351,7 @@ mod tests {
         "source_unfollow",
         "mail_set",
         "notify_clear",
+        "cache_clear",
         "user_create",
         "user_role",
         "user_disable",
@@ -6378,6 +6406,7 @@ mod tests {
                 "t_instances::RESTART",
                 none("a restart is not a change of the space's data"),
             ),
+            ("t_caches::CLEAR", Words::Of(Confirm, &["cache_clear"])),
             ("t_access::PUT", Words::Of(Strong, &["access"])),
             ("t_addresses::ADD", Words::Of(Strong, &["address_add"])),
             (
@@ -7130,6 +7159,7 @@ mod tests {
             "source_unfollow" => Stored::SourceUnfollow {
                 was: source_facts_of(),
             },
+            "cache_clear" => Stored::CacheClear {},
             "notify_clear" => Stored::NotifyClear {
                 space: "s".into(),
                 host: "alerts.example.test".into(),
@@ -7461,7 +7491,7 @@ mod tests {
             "schedule_set" => json!({ "schedule": "0 7 * * *" }),
             "source_set" => json!({ "integration": "g", "repository": "a/b", "ref": "main" }),
             "mail_set" | "delete_space" | "schedule_clear" | "source_clear" | "source_unfollow"
-            | "notify_clear" => json!({}),
+            | "notify_clear" | "cache_clear" => json!({}),
             "user_create" | "user_role" => json!({ "name": "u", "role": "viewer" }),
             "user_disable"
             | "user_enable"

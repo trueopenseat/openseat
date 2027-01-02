@@ -44,6 +44,12 @@ pub struct Asked {
     /// was allowed under this owner is not done under another. `None` where
     /// the owner is the one of the row the deployer reads first.
     pub owner: Option<Owner>,
+    /// The person who asks, when they are signed in themselves: what earlier
+    /// Rust builds of theirs in the space compiled is for them alone. `None`
+    /// for a token made for a program, and for work that no request asks for.
+    pub person: Option<UserId>,
+    /// Whether a Rust build is to use nothing that an earlier one compiled.
+    pub clean_build: bool,
 }
 
 impl Asked {
@@ -55,6 +61,8 @@ impl Asked {
             deploys_binary: true,
             client: None,
             owner: None,
+            person: None,
+            clean_build: false,
         }
     }
 }

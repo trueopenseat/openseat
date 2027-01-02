@@ -1594,7 +1594,7 @@ impl<S: Store + 'static> Deployer<S> {
                     ),
                 )
             },
-            self.restore(&space, &planned, &bundle_dir, &run.log),
+            self.restore(&space, &planned, &bundle_dir, &run.log, &run.asked),
         )
         .await
         .inspect_err(|e| {
@@ -2495,6 +2495,7 @@ impl<S: Store + 'static> Deployer<S> {
         planned: &Planned,
         bundle_dir: &std::path::Path,
         log: &DeployLog,
+        asked: &Asked,
     ) -> Result<Restored> {
         let inner = &self.inner;
         // The space's backend is recorded before anything is prepared for
@@ -2537,6 +2538,9 @@ impl<S: Store + 'static> Deployer<S> {
         let space_id = space.id;
         // Reading the lockfile and asking the tool for its version block.
         let steps = planned.plan.build().to_vec();
+        let caches = environments.caches_rust();
+        let cache = self.cache_for(space, &env_plan, caches, asked, log).await?;
+        let cached = cache.is_some();
         // The bundle's directory is named by the bundle's id.
         let bundle = bundle_dir
             .file_name()
@@ -2564,11 +2568,17 @@ impl<S: Store + 'static> Deployer<S> {
         }
         // On a backend with images, inside the image chosen (§4).
         let image = planned.image.as_ref().map(crate::images::use_of);
-        let spec = tokio::task::spawn_blocking(move || match &image {
-            Some(image) => {
+        let spec = tokio::task::spawn_blocking(move || match (&image, cache) {
+            (None, Some(cache)) => {
+                openseat_exec::env::refuse_steps_for_programs(&env_plan, &steps)?;
+                environments.plan_with_cache(&env_plan, &dir, space_id, cache)
+            }
+            (Some(image), _) => {
                 environments.plan_on_image(&env_plan, &dir, space_id, &steps, &bundle, image)
             }
-            None => environments.plan_with_steps(&env_plan, &dir, space_id, &steps, &bundle),
+            (None, None) => {
+                environments.plan_with_steps(&env_plan, &dir, space_id, &steps, &bundle)
+            }
         })
         .await
         .map_err(|e| internal(format!("planning the environment failed: {e}")))??;
@@ -2740,6 +2750,10 @@ impl<S: Store + 'static> Deployer<S> {
         if matches!(claimed, Claimed::Reuse(_)) {
             spec.taking_up = Some(self.taking_up(&row));
         }
+        let builds_with_cache = cached && matches!(claimed, Claimed::Build { .. });
+        if builds_with_cache {
+            self.make_room_in_cache(space_id, log).await;
+        }
         let built = match &planned.moving {
             Some(ends) => {
                 inner
@@ -2750,6 +2764,10 @@ impl<S: Store + 'static> Deployer<S> {
             None => inner.backends.prepare(spec.clone(), sink).await,
         };
         let took = Duration::from_millis(inner.clock.now().saturating_sub(began));
+        if builds_with_cache {
+            // A failed build may have kept something too.
+            self.make_room_in_cache(space_id, log).await;
+        }
         // Let go of the claim when the build did not finish: the row is
         // `ready` again where it had a tree, else `failed`.
         let let_go = async |this: &Self| {
@@ -2795,10 +2813,16 @@ impl<S: Store + 'static> Deployer<S> {
         }
         let environment = match built {
             Ok(environment) => environment,
-            Err(error) => {
+            Err(mut error) => {
                 let_go(self).await;
                 if let Some(metrics) = &inner.metrics {
                     metrics.build(kind_name, "failed", took);
+                }
+                if error.cause() == Some(openseat_exec::env::rust_cargo::KEPT_TARGET) {
+                    let hint = crate::cargo_cache::kept_target_hint(space.name.as_str());
+                    log.hub(&hint);
+                    error.message = format!("{}. {hint}", error.message.trim_end_matches('.'));
+                    error.internal = None;
                 }
                 return Err(error);
             }

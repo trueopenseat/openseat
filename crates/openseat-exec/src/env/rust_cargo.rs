@@ -460,8 +460,12 @@ impl EnvBuilder {
     }
 }
 
+/// How many digits at the start of a slot's name are its generation.
+const GENERATION_DIGITS: usize = 16;
+
 /// The name of the kept `target` directory that a build may use, in the
-/// directory of its space: SHA-256 over everything that makes what an earlier
+/// directory of its space: the generation, so that one that no build asks for
+/// any more can be told ([`slot_generation`]), and the beginning of a SHA-256 over everything that makes what an earlier
 /// build compiled wrong or not its to have. Each part is framed with its name
 /// and length. The package and the binary are not in it: they share what they
 /// need. `vendor_digest` is that of [`RustSpec`] (D22).
@@ -501,7 +505,20 @@ pub fn target_slot(
     if let Some(digest) = vendor_digest {
         part("vendor", digest);
     }
-    hex(&hasher.finalize())
+    let digest = hex(&hasher.finalize());
+    format!(
+        "{:016x}{}",
+        cache.generation,
+        &digest[..digest.len() - GENERATION_DIGITS]
+    )
+}
+
+/// The generation of a slot that [`target_slot`] named. `None` for another name.
+pub fn slot_generation(slot: &str) -> Option<u64> {
+    if !openseat_types::helper_protocol::is_target_slot(slot) {
+        return None;
+    }
+    u64::from_str_radix(slot.get(..GENERATION_DIGITS)?, 16).ok()
 }
 
 /// What a build of a Rust environment says until the build exists.
@@ -1178,6 +1195,10 @@ fn stop_error(outcome: &super::BuildOutcome, limits: &super::RustLimits) -> Erro
     )
 }
 
+/// The cause ([`Error::cause`]) of a failed build that had begun with the
+/// `target` directory of an earlier one.
+pub const KEPT_TARGET: &str = "kept_target";
+
 /// Builds a Rust environment on a runner. A build that failed, and that would
 /// perhaps have succeeded without its cache, is made once more without it, in
 /// what is left of its time.
@@ -1192,10 +1213,20 @@ pub(super) async fn build(
     runner: &impl super::BuildRunner,
     lease: &super::Lease,
 ) -> Result<()> {
+    let taken = Flag::default();
+    // Said to the deployer, which tells the person of the way out (D25).
+    let of_its_target = |error: Error| {
+        if taken.get() && error.cause().is_none() {
+            error.with_cause(KEPT_TARGET)
+        } else {
+            error
+        }
+    };
     let place = Place {
         env_dir,
         build_dir,
         log_path,
+        taken: &taken,
     };
     let limit = builder.settings.rust_limits.timeout;
     let started = Instant::now();
@@ -1210,11 +1241,11 @@ pub(super) async fn build(
             error,
             by: Some(by),
         }) => (error, by),
-        Err(stopped) => return Err(stopped.error),
+        Err(stopped) => return Err(of_its_target(stopped.error)),
     };
     let left = limit.saturating_sub(started.elapsed());
     if left.is_zero() {
-        return Err(error);
+        return Err(of_its_target(error));
     }
     // The room the crates take is part of what this is for.
     let left_over = [
@@ -1257,6 +1288,8 @@ struct Place<'a> {
     env_dir: &'a Path,
     build_dir: &'a Path,
     log_path: &'a Path,
+    /// Set when a try was given the `target` directory of an earlier build.
+    taken: &'a Flag,
 }
 
 /// The store of crates: it fetches more than a build needs, and its crates take
@@ -1357,6 +1390,7 @@ async fn build_once(
         env_dir,
         build_dir,
         log_path,
+        taken,
     } = place;
     let Try {
         cached,
@@ -1548,7 +1582,7 @@ async fn build_once(
             own: std::sync::Arc::new(own_packages(&lock)),
             log_from,
             fixed: (rust.vendor.as_ref()).map(|vendor| dirs.project.join(vendor)),
-            taken: Flag::default(),
+            taken: taken.clone(),
             spoiled: Flag::default(),
         }),
     });

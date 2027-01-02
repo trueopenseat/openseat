@@ -249,14 +249,26 @@ fn invalid(message: &str) -> Error {
     Error::new(ErrorCode::RequestInvalid, message)
 }
 
+/// What a new token comes from.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum MadeBy {
+    /// A person signed in for it with `openseat login`. `proved_at`: when they
+    /// proved who they are, if the Hub knows it; only that is a sign-in that
+    /// can count as recent.
+    SignIn { proved_at: Option<Millis> },
+    /// Somebody asked for it, for a program.
+    Request,
+}
+
 impl<S: Store + Clone + 'static> Auth<S> {
+    /// Stores the token of a sign-in with `openseat login`.
     pub(crate) async fn insert_token(
         &self,
         user: &User,
         label: &str,
         scopes: Vec<TokenScope>,
         expires_at: Millis,
-        signed_in_at: Option<Millis>,
+        proved_at: Option<Millis>,
     ) -> Result<IssuedToken> {
         self.insert_token_of(
             TokenForm::Hub,
@@ -264,7 +276,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             label,
             scopes.into_iter().map(ScopeEntry::from).collect(),
             expires_at,
-            signed_in_at,
+            MadeBy::SignIn { proved_at },
         )
         .await
     }
@@ -279,8 +291,12 @@ impl<S: Store + Clone + 'static> Auth<S> {
         label: &str,
         scopes: Vec<ScopeEntry>,
         expires_at: Millis,
-        signed_in_at: Option<Millis>,
+        made_by: MadeBy,
     ) -> Result<IssuedToken> {
+        let signed_in_at = match made_by {
+            MadeBy::SignIn { proved_at } => proved_at,
+            MadeBy::Request => None,
+        };
         let now = self.now();
         let expires_at = expires_at.min(now.saturating_add(self.max_token_life()));
         let value = match form {
@@ -304,7 +320,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             expires_at,
             last_used_at: None,
             label: label.to_owned(),
-            interactive: signed_in_at.is_some(),
+            interactive: matches!(made_by, MadeBy::SignIn { .. }),
             signed_in_at,
             form,
         };
@@ -320,7 +336,6 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 ),
                 e => db(e),
             })?;
-        // An interactive token comes from a sign-in in person.
         if let Some(at) = signed_in_at {
             self.inner
                 .store
@@ -447,7 +462,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
         scopes.sort();
         // A token made with `tokens create` is never interactive (B14).
         let issued = self
-            .insert_token_of(TokenForm::Hub, &owner, label, scopes, expires_at, None)
+            .insert_token_of(
+                TokenForm::Hub,
+                &owner,
+                label,
+                scopes,
+                expires_at,
+                MadeBy::Request,
+            )
             .await?;
         self.record(
             self.event_by("token.created", actor)
@@ -680,7 +702,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 label,
                 scopes,
                 expires_at,
-                None,
+                MadeBy::Request,
             )
             .await?;
         self.record(

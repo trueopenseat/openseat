@@ -597,7 +597,7 @@ async fn the_token_makes_no_token_and_no_extension_takes_it() {
             "x",
             vec![TokenScope::Read.into()],
             hub.now() + MINUTE,
-            None,
+            crate::token::MadeBy::Request,
         )
         .await
         .unwrap_err();

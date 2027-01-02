@@ -67,6 +67,7 @@ Every path begins with `/api/v1`. A route that needs `If-Match` takes the expect
 | GET | `/api/v1/spaces/{name}/outputs` |  |
 | GET | `/api/v1/spaces/{name}/instances` |  |
 | POST | `/api/v1/spaces/{name}/restart` |  |
+| POST | `/api/v1/spaces/{name}/cache/clear` |  |
 | GET | `/api/v1/spaces/{name}/logs` |  |
 | GET | `/api/v1/spaces/{name}/events` |  |
 | GET | `/api/v1/spaces/{name}/access` |  |

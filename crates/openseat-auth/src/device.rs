@@ -789,10 +789,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Ok(Err(DevicePollError::AccessDenied));
         }
         let expires_at = now + DEFAULT_TOKEN_LIFE.min(self.max_token_life());
-        // The token's sign-in is the one the approval proved, if any: it is
-        // then interactive. Without one, as for an approval by a session
-        // whose own sign-in is not recent, the token never counts as a
-        // recent sign-in.
+        // The token's sign-in is the one the approval proved, if any.
+        // Without one, as for an approval by a session whose own sign-in is
+        // not recent, the token is still the person's and never counts as
+        // a recent sign-in.
         let issued = self
             .insert_token(
                 &user,

@@ -22,6 +22,7 @@
 //!   cleaning after every ended member (stage 5).
 //! * [`rebuild`]: rebuilding spaces against the present platform (stage 4).
 //! * [`moving`]: moving spaces to another backend, as a rebuild (stage 4).
+//! * [`cargo_cache`]: what Rust builds keep for later ones (RS9).
 //! * [`uploaded`]: who may put an uploaded program into service (RS6).
 //!
 //! At start the Hub calls [`Deployer::recover`], then
@@ -31,6 +32,7 @@
 pub mod approval;
 pub mod backends;
 pub mod bundle;
+pub mod cargo_cache;
 pub mod change;
 pub mod config;
 pub mod deadlines;
@@ -59,6 +61,7 @@ mod variants;
 pub mod volumes;
 
 pub use bundle::{BundleLimits, Bundles, StoredBundle, UnpackedBundle, Upload};
+pub use cargo_cache::{Pruned, prune_cargo_cache};
 pub use change::{SettingsOutcome, WithSettings};
 pub use config::{
     AddressRule, DeployConfig, PrimaryAddress, RetentionPeriods, RunLimits, SpaceAddress,

@@ -41,7 +41,7 @@ pub struct SpaceArg {
 }
 
 impl SpaceArg {
-    fn name(&self) -> Result<SpaceName> {
+    pub(super) fn name(&self) -> Result<SpaceName> {
         space_name(self.space.as_deref())
     }
 }

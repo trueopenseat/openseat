@@ -148,6 +148,7 @@ pub(super) const ADDED: &[Route] = &[
     types::galaxies::RESTORE_VOLUME,
     types::galaxies::PUT_MOUNT,
     types::galaxies::DELETE_MOUNT,
+    types::caches::CLEAR,
 ];
 
 /// One row per mounted route, and one per case for a route whose check

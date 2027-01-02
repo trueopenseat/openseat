@@ -2,6 +2,7 @@
 
 pub mod addresses;
 pub mod admin;
+pub mod cache;
 pub mod content_types;
 pub mod deploy;
 pub mod galaxy;
