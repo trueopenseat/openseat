@@ -22,6 +22,7 @@ pub mod kind;
 pub mod lifetime;
 pub mod maint;
 pub mod netrules;
+pub mod programs;
 pub mod rundir;
 pub mod spec;
 pub mod transfer;

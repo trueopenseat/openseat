@@ -646,15 +646,7 @@ async fn check_rust(out: &mut String, list: &[Interpreter], problems: &mut u32) 
                     "  rust {}: {} ({commit}), host {}",
                     entry.version, found.release, found.host
                 );
-                // Names such as `beta` and `nightly-<date>` are not compared.
-                let is_release = entry
-                    .version
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_digit);
-                let same = found.release == entry.version
-                    || found.release.starts_with(&format!("{}.", entry.version));
-                if is_release && !same {
+                if !toolchain::is_listed_release(&entry.version, &found.release) {
                     *problems += 1;
                     let _ = writeln!(
                         out,
@@ -3436,6 +3428,10 @@ fn images_of(
                 );
             }
         }
+        for problem in &image.problems {
+            *problems += 1;
+            let _ = writeln!(out, "    PROBLEM: {problem}");
+        }
         for note in &image.notes {
             let _ = writeln!(out, "    note: {note}");
         }
@@ -5547,6 +5543,7 @@ mod tests {
             r_platform: None,
             undecided: false,
             notes: Vec::new(),
+            problems: Vec::new(),
             examined: true,
         };
         let mut good = image("good", ImageState::Usable, Some(&"a".repeat(64)));
@@ -5576,6 +5573,38 @@ mod tests {
         assert!(
             text.contains("PROBLEM: absent (localhost/absent:1): missing, no id"),
             "{text}"
+        );
+    }
+
+    /// A toolchain of `[[images]] rust` that cannot be used is a problem of
+    /// its own under an image that stays usable.
+    #[test]
+    fn check_names_a_toolchain_that_cannot_be_used() {
+        let image = openseat_exec::FoundImage {
+            name: "good".into(),
+            reference: "localhost/good:1".into(),
+            id: Some("a".repeat(64)),
+            platform: Some(openseat_exec::env::Platform::from_os_release(
+                "ID=debian",
+                "x86_64",
+            )),
+            state: openseat_types::api::images::ImageState::Usable,
+            reason: None,
+            interpreters: Default::default(),
+            tools: Default::default(),
+            r_platform: None,
+            undecided: false,
+            notes: Vec::new(),
+            problems: vec!["the Rust toolchain `1.97` cannot be used: it is a proxy".into()],
+            examined: true,
+        };
+        let (mut out, mut problems) = (String::new(), 0);
+        images_of(&mut out, "containers", &Ok(vec![image]), &mut problems);
+        assert_eq!(problems, 1, "{out}");
+        assert!(out.contains("good (localhost/good:1): usable"), "{out}");
+        assert!(
+            out.contains("PROBLEM: the Rust toolchain `1.97` cannot be used"),
+            "{out}"
         );
     }
 

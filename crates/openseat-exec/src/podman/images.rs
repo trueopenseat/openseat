@@ -174,12 +174,16 @@ pub fn read_record(dir: &Path, id: &str) -> Result<Option<ImageRecord>, String> 
     Ok(Some(record))
 }
 
-/// Writes the record whole, and to the disk.
+/// Writes the record whole, and to the disk. The entry goes without its
+/// `rust`, which has a file of its own ([`super::programs`]): an older release
+/// refuses a key it does not know, and would examine the image again.
 pub fn write_record(dir: &Path, record: &ImageRecord) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
+    let mut record = record.clone();
+    record.entry.rust = Vec::new();
     crate::podman::kind::build::write_whole(
         &record_path(dir, &record.id),
-        &serde_json::to_vec(record).map_err(std::io::Error::other)?,
+        &serde_json::to_vec(&record).map_err(std::io::Error::other)?,
     )
 }
 
@@ -634,6 +638,12 @@ pub struct Detected {
     pub r: Vec<(String, String)>,
     /// Each tool's directory, the first found.
     pub tools: BTreeMap<String, PathBuf>,
+    /// The Rust toolchains, as `(release, path of cargo)`, one per release.
+    pub rust: Vec<(String, String)>,
+    /// The places that have rustup's `cargo`, which is no toolchain's own.
+    pub rustups: Vec<String>,
+    /// Why it is not known which toolchains there are.
+    pub rust_unknown: Option<String>,
 }
 
 /// What a detecting self-test's answer shows: each candidate that ran and
@@ -817,7 +827,28 @@ impl SelfTest<'_> {
         image_env: ImageEnv,
         args: impl FnOnce(&str) -> Vec<String>,
         bounds: Bounds,
-    ) -> Result<Bounded, Undecided> {
+    ) -> Result<Bounded<Option<Value>>, Undecided> {
+        let found = self.run_raw(image_id, image_env, args, bounds).await?;
+        Ok(match found {
+            Bounded::Answer(bytes) => Bounded::Answer(
+                String::from_utf8_lossy(&bytes)
+                    .lines()
+                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                    .find(|v| v.get("arch").is_some()),
+            ),
+            Bounded::TooLarge => Bounded::TooLarge,
+            Bounded::WaitEnded => Bounded::WaitEnded,
+        })
+    }
+
+    /// [`Self::run_bounded`], giving the bytes of the answer as they are.
+    pub async fn run_raw(
+        &self,
+        image_id: &str,
+        image_env: ImageEnv,
+        args: impl FnOnce(&str) -> Vec<String>,
+        bounds: Bounds,
+    ) -> Result<Bounded<Vec<u8>>, Undecided> {
         let host =
             crate::podman::ids::host_id(&self.info.host.id_mappings.uidmap, self.probe_id)
                 .ok_or_else(|| Undecided::Failed("the probe's id is outside the mapping".into()))?;
@@ -863,12 +894,7 @@ impl SelfTest<'_> {
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > bounds.answer_bytes {
             return Ok(Bounded::TooLarge);
         }
-        let text = String::from_utf8_lossy(&bytes);
-        Ok(Bounded::Answer(
-            text.lines()
-                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                .find(|v| v.get("arch").is_some()),
-        ))
+        Ok(Bounded::Answer(bytes))
     }
 }
 
@@ -882,10 +908,9 @@ pub struct Bounds {
 
 /// What a self-test container within [`Bounds`] gave.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Bounded {
-    /// It ended within the wait and its answer within the bound: the
-    /// answer, `None` when it gave none.
-    Answer(Option<Value>),
+pub enum Bounded<T> {
+    /// It ended within the wait and its answer within the bound.
+    Answer(T),
     /// Its answer is longer than the bound.
     TooLarge,
     /// The wait ended before the container did.
@@ -931,6 +956,7 @@ mod tests {
                 path: "/usr/bin/python3.12".into(),
             }],
             r: Vec::new(),
+            rust: Vec::new(),
             tools: BTreeMap::from([("uv".to_owned(), PathBuf::from("/opt/uv"))]),
             r_platform: None,
         }

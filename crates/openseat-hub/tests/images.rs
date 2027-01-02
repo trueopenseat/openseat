@@ -66,6 +66,7 @@ fn current() -> FoundImage {
         r_platform: None,
         undecided: false,
         notes: Vec::new(),
+        problems: Vec::new(),
         examined: true,
     }
 }

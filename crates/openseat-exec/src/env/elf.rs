@@ -622,6 +622,15 @@ pub fn arch_name(machine: u16) -> Option<&'static str> {
     }
 }
 
+/// The architecture of the 64-bit file whose first bytes are `bytes`, or
+/// `None` when they are not the head of one.
+pub(crate) fn read_arch(bytes: &[u8]) -> Option<&'static str> {
+    let is_elf = bytes.starts_with(b"\x7fELF")
+        && bytes.get(4) == Some(&elf::ELFCLASS64)
+        && bytes.get(5) == Some(&elf::ELFDATA2LSB);
+    is_elf.then(|| u16_at(bytes, 18).and_then(arch_name))?
+}
+
 /// The glibc loader a dynamic program of this architecture names.
 pub fn glibc_loader(arch: &str) -> Option<&'static str> {
     match arch {
@@ -783,11 +792,9 @@ pub(crate) fn sandbox_has_library(root: &Path, arch: &str, name: &str) -> bool {
         open_in_root(&root, &relative)
             .and_then(|mut file| file.read_exact(&mut head).ok())
             .is_some()
-            && head.starts_with(b"\x7fELF")
-            && (head[4], head[5]) == (elf::ELFCLASS64, elf::ELFDATA2LSB)
-            && u16_at(&head, 18).and_then(arch_name) == Some(arch)
+            && read_arch(&head) == Some(arch)
     })
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

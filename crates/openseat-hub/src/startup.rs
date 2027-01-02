@@ -737,6 +737,9 @@ async fn record_images(backends: &Backends, store: &HubStore, apart: &HashSet<St
                     "the image cannot be used: {reason}"
                 );
             }
+            for problem in &image.problems {
+                tracing::warn!(backend = %name, image = %image.name, "{problem}");
+            }
             let Some(row) = openseat_deploy::images::row_of(&name, image, now_ms()) else {
                 tracing::warn!(
                     backend = %name,

@@ -105,6 +105,10 @@ pub fn row_of(backend: &str, found: &FoundImage, now: i64) -> Option<ImageRow> {
         arch: "unknown".into(),
         libc: None,
     });
+    // The toolchains are not recorded: what an image id has for programs is
+    // the backend's to know, and an entry may name them later (RS10).
+    let mut interpreters = found.interpreters.clone();
+    interpreters.rust = Vec::new();
     Some(ImageRow {
         backend: backend.to_owned(),
         image_id: id,
@@ -114,7 +118,7 @@ pub fn row_of(backend: &str, found: &FoundImage, now: i64) -> Option<ImageRow> {
         os: platform.os,
         os_version: platform.os_version,
         arch: platform.arch,
-        interpreters: serde_json::to_string(&found.interpreters).unwrap_or_default(),
+        interpreters: serde_json::to_string(&interpreters).unwrap_or_default(),
         tools: serde_json::to_string(&found.tools).unwrap_or_default(),
         r_platform: found.r_platform.clone(),
         state: match found.state {
@@ -493,8 +497,25 @@ mod tests {
             r_platform: None,
             undecided: false,
             notes: Vec::new(),
+            problems: Vec::new(),
             examined: true,
         }
+    }
+
+    /// The store keeps the interpreters it always had: the toolchains an
+    /// image offers are the backend's to know, and change without the image.
+    #[test]
+    fn the_row_of_an_image_has_no_rust() {
+        let without = found("a", Some("id"), ImageState::Usable, &["3.12"]);
+        let mut with = without.clone();
+        with.interpreters.rust = vec![Configured {
+            version: "1.97".into(),
+            path: "/opt/rust/bin/cargo".into(),
+        }];
+        assert_eq!(
+            row_of("b", &with, 1).unwrap().interpreters,
+            row_of("b", &without, 1).unwrap().interpreters
+        );
     }
 
     /// [4.3-G, C138(10)] A lockfile that names its language without a

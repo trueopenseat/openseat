@@ -1406,3 +1406,43 @@ async fn a_build_that_is_cut_off_leaves_no_crates() {
     }
     panic!("the directories of the build are still there");
 }
+
+/// What the shim's `selftest --programs` answers on this host, judged as an
+/// image's answer is, is what the Hub finds on this host itself (RS10): the
+/// toolchain, the linker and the version of glibc.
+#[test]
+fn the_shims_word_on_programs_is_what_the_hub_finds_itself() {
+    use openseat_exec::env::{Platform, toolchain as host};
+    use openseat_exec::podman::programs::{args, bounds, judge_programs};
+    let Some(real) =
+        toolchain::toolchain_or_skip("the_shims_word_on_programs_is_what_the_hub_finds_itself")
+    else {
+        return;
+    };
+    let mut probed = host::probe(&real.cargo).unwrap();
+    probed.listed = probed.release.clone();
+    let listed = [openseat_types::config::Interpreter {
+        version: probed.release.clone(),
+        path: real.cargo.clone(),
+    }];
+    let arch = std::env::consts::ARCH;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("answer");
+    std::fs::write(&out, "").unwrap();
+    let ended = std::process::Command::new(shim_binary())
+        .args(args(out.to_str().unwrap(), &[&real.cargo], arch))
+        .output()
+        .unwrap();
+    assert!(ended.status.success(), "{ended:?}");
+    let answer = std::fs::read(&out).unwrap();
+    assert!(u64::try_from(answer.len()).unwrap() < bounds(1).answer_bytes);
+    let found = judge_programs(&answer, &"a".repeat(64), &listed, arch).unwrap();
+    assert_eq!(found.toolchains[0].found, Ok(probed));
+    assert_eq!(found.linker, host::find_linker());
+    let libc = Platform::detect().libc;
+    assert_eq!(found.libc, libc);
+    if libc.is_some() {
+        assert!(found.libraries.contains("libc.so.6"), "{found:?}");
+    }
+    assert!(!found.libraries_cut);
+}

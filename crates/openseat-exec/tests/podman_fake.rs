@@ -170,6 +170,9 @@ struct Knobs {
     /// What every interpreter's `--version` prints in a self-test (4.3-G);
     /// `None`: the self-test gives no answer (the shim does not run).
     selftest_says: Option<String>,
+    /// The bytes a self-test for programs writes to its `--out` (RS10);
+    /// `None`: the shim does not know the question.
+    programs_say: Option<Vec<u8>>,
     /// A self-test container never ends (C141(6)).
     selftest_hangs: bool,
     /// The architecture the runtime's inspect of an image reports, in
@@ -308,6 +311,7 @@ impl Default for Knobs {
             space_removal_cut: None,
             appears_during_removal: None,
             selftest_says: Some("Python 3.12.3".into()),
+            programs_say: None,
             selftest_hangs: false,
             image_arch: runtime_arch(),
             missing_refs: Vec::new(),
@@ -1617,7 +1621,16 @@ impl Fake {
                                                 let file = log_in
                                                     .strip_prefix(&format!("{DATA_ROOT}/logs/"))
                                                     .unwrap();
-                                                if let Some(says) = &knobs_now.selftest_says {
+                                                let programs = args[3..]
+                                                    .first()
+                                                    .is_some_and(|a| a == "--programs");
+                                                if programs {
+                                                    if let Some(says) = &knobs_now.programs_say {
+                                                        std::fs::write(logs.join(file), says)
+                                                            .unwrap();
+                                                    }
+                                                } else if let Some(says) = &knobs_now.selftest_says
+                                                {
                                                     let mut interpreters = Vec::new();
                                                     let mut tools = Vec::new();
                                                     let mut it = args.iter().skip(3);
@@ -2373,6 +2386,7 @@ impl Place {
                 reference: IMAGE_REF.into(),
                 python: Vec::new(),
                 r: Vec::new(),
+                rust: Vec::new(),
                 tools: BTreeMap::new(),
                 r_platform: None,
             }],
@@ -11423,6 +11437,242 @@ async fn detection_says_which_bound_it_met() {
         !world.alive.values().any(|c| c.role() == "selftest"),
         "no self-test container is left"
     );
+}
+
+// ---------------------------------------------------------------------
+// The programs of images (RS10)
+
+const CARGO: &str = "/opt/rust/bin/cargo";
+
+/// The place's image with a Python and the Rust toolchain at [`CARGO`].
+fn with_rust_image(place: &mut Place) {
+    with_python_image(place);
+    place.settings.images[0].rust = vec![openseat_types::config::Interpreter {
+        version: "1.97".into(),
+        path: CARGO.into(),
+    }];
+    place
+        .fake
+        .set(|k| k.programs_say = Some(programs_answer("1.97.0")));
+}
+
+/// What the shim answers in an image with a good toolchain of `release`.
+fn programs_answer(release: &str) -> Vec<u8> {
+    let arch = std::env::consts::ARCH;
+    let verbose = format!("rustc {release}\nhost: {arch}-unknown-linux-gnu\nrelease: {release}\n");
+    let answer = json!({
+        "arch": arch,
+        "toolchains": [{
+            "cargo": CARGO, "rustup": false,
+            "cargo_says": {"ran": true, "status": 0, "output": format!("cargo {release}\n")},
+            "rustc_says": {"ran": true, "status": 0, "output": verbose},
+        }],
+        "linkers": ["/usr/bin/cc"], "configs": [],
+        "certificates": ["/etc/ssl/certs/ca-certificates.crt"],
+        "libraries": ["libc.so.6"], "libraries_cut": false, "libc": null,
+    });
+    format!("{answer}\n").into_bytes()
+}
+
+/// How many self-tests of each kind ran: of the interpreters, and of the
+/// programs.
+fn tests_of(place: &Place) -> (usize, usize) {
+    let all = bodies_of(place, "selftest");
+    let programs = all
+        .iter()
+        .filter(|b| b["command"].to_string().contains("--programs"))
+        .count();
+    (all.len() - programs, programs)
+}
+
+fn versions(image: &openseat_exec::FoundImage) -> Vec<&str> {
+    image
+        .interpreters
+        .rust
+        .iter()
+        .map(|i| i.version.as_str())
+        .collect()
+}
+
+/// The strict structure of an entry in the releases before `[[images]] rust`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct OldEntry {
+    name: String,
+    reference: String,
+    #[serde(default)]
+    python: Vec<Value>,
+    #[serde(default)]
+    r: Vec<Value>,
+    #[serde(default)]
+    tools: BTreeMap<String, PathBuf>,
+    r_platform: Option<String>,
+}
+
+/// The record of an image is what an older release reads, also for an entry
+/// with `rust`: one that could not read it would examine the image again and
+/// write its own. Mutation caught: the entry written whole.
+#[tokio::test]
+async fn the_record_of_an_image_has_no_rust_and_an_older_release_reads_it() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_rust_image(&mut place);
+    let backend = established(&place).await;
+    let found = backend.images().await.unwrap();
+    assert_eq!(versions(&found[0]), ["1.97"], "{found:?}");
+    assert!(found[0].problems.is_empty(), "{found:?}");
+    let id = found[0].id.clone().unwrap();
+    let dir = place.root.path().join("hub-data/podman-images");
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(dir.join(format!("{id}.json"))).unwrap()).unwrap();
+    serde_json::from_value::<OldEntry>(record["entry"].clone()).unwrap();
+    assert!(dir.join(format!("{id}.programs.json")).is_file());
+    // The container of the programs is made like the other self-test's.
+    let body = bodies_of(&place, "selftest").pop().unwrap();
+    assert_eq!(body["netns"]["nsmode"], "none");
+    assert_ne!(body["user"], "0:0");
+    assert!(body["command"].to_string().contains(CARGO));
+}
+
+/// An operator may add `rust` to an image the Hub has seen: it is examined
+/// once, and its Python not again. So is a list that changes, and a file that
+/// cannot be read.
+#[tokio::test]
+async fn rust_added_to_a_recorded_image_is_examined_and_offered() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    backend.images().await.unwrap();
+    assert_eq!(tests_of(&place), (1, 0));
+    drop(backend);
+    with_rust_image(&mut place);
+    let backend = established(&place).await;
+    // A listing starts no container.
+    let listed = backend.images_listed().await.unwrap();
+    assert!(versions(&listed[0]).is_empty() && listed[0].problems.is_empty());
+    assert!(
+        listed[0].notes[0].contains("not examined yet"),
+        "{listed:?}"
+    );
+    assert_eq!(tests_of(&place), (1, 0));
+    for _ in 0..2 {
+        let found = backend.images().await.unwrap();
+        assert_eq!(versions(&found[0]), ["1.97"]);
+        assert_eq!(tests_of(&place), (1, 1));
+    }
+    assert_eq!(
+        versions(&backend.images_listed().await.unwrap()[0]),
+        ["1.97"]
+    );
+    let id = backend.images().await.unwrap()[0].id.clone().unwrap();
+    let file = place
+        .root
+        .path()
+        .join(format!("hub-data/podman-images/{id}.programs.json"));
+    std::fs::write(&file, b"{").unwrap();
+    backend.images().await.unwrap();
+    assert_eq!(tests_of(&place), (1, 2));
+    drop(backend);
+    place.settings.images[0].rust[0].version = "1.97.0".into();
+    let backend = established(&place).await;
+    assert_eq!(versions(&backend.images().await.unwrap()[0]), ["1.97.0"]);
+    assert_eq!(tests_of(&place), (1, 3));
+    // `check` examines and keeps nothing.
+    std::fs::remove_file(&file).unwrap();
+    let mut observing = place.settings.clone();
+    observing.observe = true;
+    let check = PodmanBackend::new(observing, place.host.clone(), place.records.clone());
+    check.establish().await.unwrap();
+    assert_eq!(versions(&check.images().await.unwrap()[0]), ["1.97.0"]);
+    assert_eq!(tests_of(&place), (1, 4));
+    assert!(!file.exists());
+}
+
+/// A toolchain that cannot be used takes nothing from the image's Python.
+#[tokio::test]
+async fn a_broken_toolchain_is_a_problem_and_the_image_stays_usable() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_rust_image(&mut place);
+    place
+        .fake
+        .set(|k| k.programs_say = Some(programs_answer("1.96.0")));
+    let backend = established(&place).await;
+    let found = backend.images().await.unwrap().remove(0);
+    assert_eq!(
+        found.state,
+        openseat_types::api::images::ImageState::Usable,
+        "{found:?}"
+    );
+    assert_eq!(found.interpreters.python.len(), 1);
+    assert!(versions(&found).is_empty());
+    assert!(found.problems[0].contains("reports 1.96.0"), "{found:?}");
+}
+
+/// A shim of an earlier release ends without an answer, and something in the
+/// image may write another: only Rust is refused, nothing is kept, and the
+/// next look asks again.
+#[tokio::test]
+async fn a_shim_that_does_not_know_the_question_refuses_only_rust() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_rust_image(&mut place);
+    let backend = established(&place).await;
+    let large = vec![b'x'; 48 << 20];
+    for (say, why) in [
+        (None, "gave no answer"),
+        (Some(b"{}\n".to_vec()), "not the shim's"),
+        (Some(large), "larger than its bound"),
+    ] {
+        place.fake.set(|k| k.programs_say = say.clone());
+        let found = backend.images().await.unwrap().remove(0);
+        assert_eq!(
+            found.state,
+            openseat_types::api::images::ImageState::Usable,
+            "{found:?}"
+        );
+        assert!(versions(&found).is_empty());
+        assert!(found.problems[0].contains(why), "{found:?}");
+    }
+    place
+        .fake
+        .set(|k| k.programs_say = Some(programs_answer("1.97.0")));
+    assert_eq!(versions(&backend.images().await.unwrap()[0]), ["1.97"]);
+}
+
+/// An uploaded program needs no toolchain: the image that lists none is
+/// examined when it is first asked about, and once. One that the runtime does
+/// not hold is missing.
+#[tokio::test]
+async fn an_image_without_rust_is_examined_when_it_is_asked_about() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_rust_image(&mut place);
+    place.settings.images[0].rust = Vec::new();
+    let backend = established(&place).await;
+    let id = backend.images().await.unwrap()[0].id.clone().unwrap();
+    assert_eq!(tests_of(&place), (1, 0));
+    for _ in 0..2 {
+        let programs = backend.programs_of(&id).await.unwrap();
+        assert!(programs.toolchains.is_empty());
+        assert!(programs.libraries.contains("libc.so.6"));
+        assert_eq!(tests_of(&place), (1, 1));
+    }
+    place.fake.set(|k| k.image_missing = true);
+    let e = backend.programs_of(&id).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendImageMissing, "{e}");
 }
 
 // ---------------------------------------------------------------------

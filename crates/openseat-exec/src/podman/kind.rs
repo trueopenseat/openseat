@@ -71,7 +71,7 @@ use crate::podman::spec::{
     self, ContainerPlan, DATA_ROOT, HUB_LABEL, ImageEnv, Mount, Net, ROLE_LABEL, RUN_ROOT, Role,
 };
 use crate::podman::transfer::{Transfer, TransferError};
-use crate::podman::{ids, netrules, rundir, trees};
+use crate::podman::{ids, images, netrules, rundir, trees};
 use crate::set::Records;
 use openseat_types::config::{ImageConfig, PodmanConfig};
 use openseat_types::error::{Error, ErrorCode, Result};
@@ -232,9 +232,19 @@ pub fn build_limits(builds: &openseat_types::config::BuildsConfig) -> spec::Limi
 /// The entry's part of the record's key (C134(5)): what of its settings,
 /// and of its images, can change an answer of the probes. `volume_gids`
 /// cannot, and is not in it: a Hub that was upgraded takes the record it
-/// has (DL-18).
-fn entry_text(podman: &PodmanConfig, images: &[ImageConfig]) -> String {
+/// has (DL-18). Neither can an image's `rust`.
+fn entry_text(podman: &PodmanConfig, images: &[self::ImageConfig]) -> String {
     // The names are those of the settings: the text is as it was.
+    #[derive(Debug)]
+    #[allow(dead_code)] // Read by `Debug` alone.
+    struct ImageConfig<'a> {
+        name: &'a str,
+        reference: &'a str,
+        python: &'a [openseat_types::config::Interpreter],
+        r: &'a [openseat_types::config::Interpreter],
+        tools: &'a BTreeMap<String, PathBuf>,
+        r_platform: &'a Option<String>,
+    }
     #[derive(Debug)]
     #[allow(dead_code)] // Read by `Debug` alone.
     struct PodmanConfig<'a> {
@@ -263,6 +273,28 @@ fn entry_text(podman: &PodmanConfig, images: &[ImageConfig]) -> String {
         api_timeout: *api_timeout,
         accept_version: accept_version.as_deref(),
     };
+    let images: Vec<ImageConfig<'_>> = images
+        .iter()
+        .map(|image| {
+            let self::ImageConfig {
+                name,
+                reference,
+                python,
+                r,
+                rust: _,
+                tools,
+                r_platform,
+            } = image;
+            ImageConfig {
+                name,
+                reference,
+                python,
+                r,
+                tools,
+                r_platform,
+            }
+        })
+        .collect();
     format!("{:?}", (entry, images))
 }
 
@@ -952,19 +984,7 @@ impl PodmanBackend {
                 e => self.api_error("cannot inspect the image", &e),
             })?;
         api::check_image(&found).map_err(|e| self.api_error("the image", &e))?;
-        let test = img::SelfTest {
-            client: &live.client,
-            info: &live.info,
-            service: live.service,
-            setup: live.setup,
-            trees: &self.host.trees,
-            hub_label: &live.hub_label,
-            maker: &self.maker,
-            runtime_uid: live.runtime.0,
-            hub_uid: self.host.hub.0,
-            probe_id: live.probe_id,
-            book: &self.probes,
-        };
+        let test = self.self_test(&live);
         let answer = match test
             .run_bounded(
                 &found.id,
@@ -1014,7 +1034,38 @@ impl PodmanBackend {
                  run in it (the image needs a C library the shim runs with)",
             ));
         };
-        Ok((found.id, img::detected(&answer)))
+        let mut detected = img::detected(&answer);
+        // The toolchains, in a container of their own: what goes wrong there
+        // takes nothing from what was found.
+        let arch = std::env::consts::ARCH;
+        let cargos = super::programs::DETECT_CARGOS;
+        match self
+            .self_test(&live)
+            .run_raw(
+                &found.id,
+                image_env(&found.config.env),
+                |log_in| super::programs::args(log_in, &cargos.map(Path::new), arch),
+                super::programs::bounds(cargos.len()),
+            )
+            .await
+        {
+            Ok(img::Bounded::Answer(answer)) if !answer.is_empty() => {
+                (detected.rust, detected.rustups) = super::programs::detected(&answer);
+            }
+            Ok(img::Bounded::Answer(_)) => {
+                detected.rust_unknown = Some("the container gave no answer".to_owned());
+            }
+            Ok(img::Bounded::TooLarge) => {
+                detected.rust_unknown = Some("the container's answer is too large".to_owned());
+            }
+            Ok(img::Bounded::WaitEnded) => {
+                detected.rust_unknown = Some("the container did not end in time".to_owned());
+            }
+            Err(Undecided::Unavailable(why) | Undecided::Refused(why) | Undecided::Failed(why)) => {
+                detected.rust_unknown = Some(why);
+            }
+        }
+        Ok((found.id, detected))
     }
 
     /// Where a path the Hub names in an instance's spec is for that
@@ -4353,6 +4404,7 @@ impl PodmanBackend {
                 r_platform: entry.r_platform.clone(),
                 undecided: false,
                 notes: Vec::new(),
+                problems: Vec::new(),
                 examined: true,
             };
             let found = match live.client.image_inspect(&image.reference).await {
@@ -4439,19 +4491,7 @@ impl PodmanBackend {
                     continue;
                 }
                 None => {
-                    let test = super::images::SelfTest {
-                        client: &live.client,
-                        info: &live.info,
-                        service: live.service,
-                        setup: live.setup,
-                        trees: &self.host.trees,
-                        hub_label: &live.hub_label,
-                        maker: &self.maker,
-                        runtime_uid: live.runtime.0,
-                        hub_uid: self.host.hub.0,
-                        probe_id: live.probe_id,
-                        book: &self.probes,
-                    };
+                    let test = self.self_test(&live);
                     match test
                         .run(&found.id, image_env(&found.config.env), &entry)
                         .await
@@ -4512,6 +4552,31 @@ impl PodmanBackend {
                 }
             };
             reported.notes = notes;
+            if reported.state == ImageState::Usable && !image.rust.is_empty() {
+                // The toolchains are those the entry lists now: each is asked
+                // in the image, and its answer has a file of its own (RS10).
+                match self
+                    .look_for_programs(&live, &found, &image.rust, examine)
+                    .await
+                {
+                    Ok(Some(programs)) => {
+                        let offer = programs.offer();
+                        reported.interpreters.rust = offer.usable;
+                        reported.problems.extend(offer.problems);
+                        reported.notes.extend(offer.notes);
+                    }
+                    Ok(None) => reported.notes.push(
+                        "its Rust toolchains are not examined yet: a self-test looks at them at \
+                         the next deployment to this backend, at the next start of the Hub, or \
+                         under `openseat-hub check`"
+                            .to_owned(),
+                    ),
+                    Err(e) => reported.problems.push(format!(
+                        "its Rust toolchains cannot be used now: {}",
+                        e.message
+                    )),
+                }
+            }
             out.push(reported);
         }
         if self.settings.observe
@@ -4534,6 +4599,181 @@ impl PodmanBackend {
             }
         }
         Ok(out)
+    }
+}
+
+impl PodmanBackend {
+    /// What the image `id` has for programs, examined now if it was not
+    /// (RS10). The toolchains are those the `[[images]]` entry of the image
+    /// lists, or, when no entry refers to it any more, those it was examined
+    /// with.
+    pub async fn programs_of(&self, id: &str) -> Result<super::programs::ImagePrograms> {
+        let _one = self.examining.lock().await;
+        let live = self.live()?;
+        let found = live.client.image_inspect(id).await.map_err(|e| match e {
+            ApiError::Status { code: 404, .. } => Error::new(
+                ErrorCode::BackendImageMissing,
+                format!(
+                    "the image `{}` is not in the runtime user's image storage, and nothing is \
+                     pulled. Load or build it as the runtime user, or deploy again so that \
+                     another image is chosen",
+                    id.escape_default()
+                ),
+            ),
+            e => self.api_error("cannot inspect the image", &e),
+        })?;
+        let mut rust = None;
+        for image in &self.settings.images {
+            match live.client.image_inspect(&image.reference).await {
+                Ok(other) if other.id == found.id => {
+                    rust = Some(image.rust.clone());
+                    break;
+                }
+                Ok(_) | Err(ApiError::Status { code: 404, .. }) => {}
+                Err(e) => return Err(self.api_error("cannot inspect a configured image", &e)),
+            }
+        }
+        let rust = match rust {
+            Some(rust) => rust,
+            None => {
+                let dir = self.settings.layout.data_dir().join(images::IMAGES_DIR);
+                let id = found.id.clone();
+                maint::blocking(move || super::programs::read_programs(&dir, &id))
+                    .await
+                    .ok()
+                    .and_then(std::result::Result::ok)
+                    .flatten()
+                    .map(|kept| kept.toolchains.into_iter().map(|t| t.listed).collect())
+                    .unwrap_or_default()
+            }
+        };
+        self.look_for_programs(&live, &found, &rust, true)
+            .await?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::BackendRuntimeUnavailable,
+                    "the image was not examined for programs",
+                )
+            })
+    }
+
+    /// What is kept of the image `found` with the toolchains `rust`, or what
+    /// a self-test finds now. `None` when there is nothing kept and `examine`
+    /// is false. Only an answer that was judged is kept, and `check` keeps
+    /// none: a runtime that cannot answer says nothing about the image.
+    async fn look_for_programs(
+        &self,
+        live: &Live,
+        found: &api::ImageInspect,
+        rust: &[openseat_types::config::Interpreter],
+        examine: bool,
+    ) -> Result<Option<super::programs::ImagePrograms>> {
+        use super::programs;
+        let arch = std::env::consts::ARCH;
+        let dir = self.settings.layout.data_dir().join(images::IMAGES_DIR);
+        let again = self
+            .examine_again
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let kept = {
+            let (dir, id) = (dir.clone(), found.id.clone());
+            maint::blocking(move || programs::read_programs(&dir, &id))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+        };
+        match kept {
+            Ok(Some(kept)) if !again && kept.inputs == programs::inputs(rust, arch) => {
+                return Ok(Some(kept));
+            }
+            Ok(_) => {}
+            Err(why) => {
+                tracing::warn!(backend = %self.settings.name, "{why}; examined again");
+            }
+        }
+        if !examine {
+            return Ok(None);
+        }
+        let bounds = programs::bounds(rust.len());
+        let refused = |why: String| Error::new(ErrorCode::BackendRuntimeRefused, why);
+        let answer = match self
+            .self_test(live)
+            .run_raw(
+                &found.id,
+                image_env(&found.config.env),
+                |log_in| {
+                    let cargos: Vec<&Path> = rust.iter().map(|i| i.path.as_path()).collect();
+                    programs::args(log_in, &cargos, arch)
+                },
+                bounds,
+            )
+            .await
+        {
+            Ok(images::Bounded::Answer(answer)) => answer,
+            Ok(images::Bounded::WaitEnded) => {
+                return Err(Error::new(
+                    ErrorCode::BackendRuntimeUnavailable,
+                    format!(
+                        "the self-test for programs did not end within its wait of {} s",
+                        bounds.wait.as_secs()
+                    ),
+                ));
+            }
+            Ok(images::Bounded::TooLarge) => {
+                return Err(refused(format!(
+                    "the answer of the self-test for programs is larger than its bound of {} \
+                     bytes",
+                    bounds.answer_bytes
+                )));
+            }
+            Err(Undecided::Unavailable(why)) => {
+                return Err(Error::new(ErrorCode::BackendRuntimeUnavailable, why));
+            }
+            Err(Undecided::Refused(why) | Undecided::Failed(why)) => {
+                return Err(refused(format!(
+                    "the self-test for programs could not run: {why}"
+                )));
+            }
+        };
+        let (id, rust) = (found.id.clone(), rust.to_vec());
+        let observe = self.settings.observe;
+        maint::blocking(move || {
+            let programs = programs::judge_programs(&answer, &id, &rust, arch)?;
+            let written = if observe {
+                Ok(())
+            } else {
+                programs::write_programs(&dir, &programs)
+            };
+            Ok::<_, String>((programs, written))
+        })
+        .await
+        .map_err(|e| self.maint_error("the self-test for programs", e))?
+        .map(|(programs, written)| {
+            if let Err(e) = written {
+                tracing::warn!(
+                    backend = %self.settings.name,
+                    "what was found in the image {} for programs cannot be written: {e}",
+                    programs.id
+                );
+            }
+            Some(programs)
+        })
+        .map_err(refused)
+    }
+
+    /// What a self-test container needs of this backend.
+    fn self_test<'a>(&'a self, live: &'a Live) -> images::SelfTest<'a> {
+        images::SelfTest {
+            client: &live.client,
+            info: &live.info,
+            service: live.service,
+            setup: live.setup,
+            trees: &self.host.trees,
+            hub_label: &live.hub_label,
+            maker: &self.maker,
+            runtime_uid: live.runtime.0,
+            hub_uid: self.host.hub.0,
+            probe_id: live.probe_id,
+            book: &self.probes,
+        }
     }
 }
 

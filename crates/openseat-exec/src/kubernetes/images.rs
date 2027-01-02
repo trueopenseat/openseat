@@ -341,7 +341,16 @@ impl Images {
             tools: image.tools.clone(),
             r_platform: image.r_platform.clone(),
             undecided,
-            notes: Vec::new(),
+            notes: if image.rust.is_empty() {
+                Vec::new()
+            } else {
+                vec![
+                    "its `rust` is not used here: a `kubernetes` backend builds no Rust in this \
+                     release"
+                        .to_owned(),
+                ]
+            },
+            problems: Vec::new(),
             examined: was_examined,
         }
     }

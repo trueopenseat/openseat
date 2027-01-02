@@ -1116,6 +1116,7 @@ async fn a_move_records_the_target_backend_and_its_image_together() {
         r_platform: None,
         undecided: false,
         notes: Vec::new(),
+        problems: Vec::new(),
     }]);
     hub.fake
         .write_space_file(space.id, "notes.txt", "kept data");

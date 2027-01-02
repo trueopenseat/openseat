@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 #[path = "../../../tests/support/elf_craft.rs"]
-mod elf_craft;
+pub(crate) mod elf_craft;
 
 #[test]
 fn a_crafted_program_is_read_with_its_linking_libraries_and_glibc() {

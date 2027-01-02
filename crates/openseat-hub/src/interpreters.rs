@@ -725,6 +725,25 @@ pub fn image_toml(
              # `podman` backend in this release (an R bundle is `backend.image_unusable`).\n"
         ));
     }
+    for (version, path) in &found.rust {
+        out.push_str(&format!(
+            "# Found Rust {version} at {path}, which is not listed: the Hub does not build\n\
+             # Rust on a `podman` backend in this release.\n"
+        ));
+    }
+    for path in &found.rustups {
+        out.push_str(&format!(
+            "# {path} is a rustup proxy, not a toolchain's own cargo. The toolchains' own are\n\
+             # usually below /usr/local/rustup/toolchains, in <toolchain>/bin/cargo.\n"
+        ));
+    }
+    if let Some(why) = &found.rust_unknown {
+        // One line, whatever the runtime said.
+        let why: String = why.escape_debug().take(300).collect();
+        out.push_str(&format!(
+            "# It is not known which Rust toolchains it has: {why}.\n"
+        ));
+    }
     out
 }
 
@@ -749,6 +768,9 @@ mod tests {
             python: vec![("3.12".into(), "/usr/local/bin/python3.12".into())],
             r: vec![("4.4".into(), "/usr/bin/R".into())],
             tools: BTreeMap::from([("uv".to_owned(), PathBuf::from("/opt/uv"))]),
+            rust: vec![("1.97.0".into(), "/opt/rust/bin/cargo".into())],
+            rustups: vec!["/usr/local/cargo/bin/cargo".into()],
+            rust_unknown: None,
         };
         let id = "a".repeat(64);
         let text = image_toml("default", "localhost/py:1", &id, &found);
@@ -764,6 +786,21 @@ mod tests {
             text.contains("Found R 4.4 at /usr/bin/R, which is not listed"),
             "{text}"
         );
+        // A toolchain is said and not offered, as R, and rustup's is named.
+        assert!(
+            text.contains("# Found Rust 1.97.0 at /opt/rust/bin/cargo, which is not listed"),
+            "{text}"
+        );
+        assert!(
+            text.contains("# /usr/local/cargo/bin/cargo is a rustup proxy"),
+            "{text}"
+        );
+        let unknown = Detected {
+            rust_unknown: Some("line\nnext = 1".into()),
+            ..Detected::default()
+        };
+        let said = image_toml("x", "localhost/x:1", &id, &unknown);
+        assert!(said.lines().all(|l| l.starts_with('#')), "{said}");
         // What is not a comment parses as the entry's keys.
         let keys: String = text
             .lines()

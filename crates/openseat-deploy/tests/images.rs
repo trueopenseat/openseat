@@ -53,6 +53,7 @@ fn image(name: &str, c: char, python: &[&str]) -> FoundImage {
         r_platform: None,
         undecided: false,
         notes: Vec::new(),
+        problems: Vec::new(),
         examined: true,
     }
 }

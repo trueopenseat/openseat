@@ -2070,6 +2070,10 @@ pub struct ImageConfig {
     /// The R interpreters inside the image.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub r: Vec<Interpreter>,
+    /// The Rust toolchains inside the image: `path` is the toolchain's own
+    /// `cargo`, with `rustc` beside it, as in `[[interpreters.rust]]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rust: Vec<Interpreter>,
     /// The tools of stage 2a inside the image, by name: the directory
     /// that holds each tool's program.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -3657,6 +3661,44 @@ pub fn is_rust_version(version: &str) -> bool {
             .all(|p| !p.is_empty() && p.len() <= 4 && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// The Rust toolchains listed under `key`, of the host or of an image: each
+/// version once, and each path that of a toolchain's own `cargo`.
+fn check_rust_toolchains(key: &str, list: &[Interpreter]) -> Check {
+    let mut versions: Vec<&str> = Vec::new();
+    for entry in list {
+        let version = entry.version.as_str();
+        ensure(
+            is_rust_version(version),
+            key,
+            &format!(
+                "the version `{version}` must be a release such as \"1.97\" or \"1.97.0\", \"beta\", or \"nightly-YYYY-MM-DD\""
+            ),
+        )?;
+        ensure(
+            !versions.contains(&version),
+            key,
+            &format!("the version `{version}` is listed twice"),
+        )?;
+        versions.push(version);
+        absolute(key, &entry.path)?;
+        ensure(
+            entry.path.file_name().is_some_and(|n| n == "cargo")
+                && entry.path.components().all(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::RootDir | std::path::Component::Normal(_)
+                    )
+                }),
+            key,
+            &format!(
+                "the path `{}` of version `{version}` must be a plain absolute path to a toolchain's own `cargo`",
+                entry.path.display()
+            ),
+        )?;
+    }
+    Ok(())
+}
+
 /// An Elixir version in `[[interpreters.elixir]]`: `1.18` or `1.18.4`.
 pub fn is_elixir_version(version: &str) -> bool {
     is_numbers(version, 2..=3)
@@ -4726,9 +4768,11 @@ impl HubConfig {
         // A compiler needs more than a few megabytes; a smaller key is a
         // slip in the unit. The memory a build gets is this key, or
         // `builds.memory` where this is not set. A Hub that builds no Rust
-        // (no `builds.rust.memory`, no `[[interpreters.rust]]`) is not held
+        // (no `builds.rust.memory`, no toolchain listed) is not held
         // to it, so a configuration valid before Rust stays valid (G-6).
-        if r.memory.is_some() || !self.interpreters.rust.is_empty() {
+        let builds_rust = !self.interpreters.rust.is_empty()
+            || self.images.iter().any(|image| !image.rust.is_empty());
+        if r.memory.is_some() || builds_rust {
             ensure(
                 r.memory.unwrap_or(b.memory).as_bytes() >= RUST_MEMORY_FLOOR,
                 "builds.rust.memory",
@@ -5092,39 +5136,7 @@ impl HubConfig {
                 absolute(key, &interpreter.path)?;
             }
         }
-        let key = "interpreters.rust";
-        let mut versions: Vec<&str> = Vec::new();
-        for entry in &i.rust {
-            let version = entry.version.as_str();
-            ensure(
-                is_rust_version(version),
-                key,
-                &format!(
-                    "the version `{version}` must be a release such as \"1.97\" or \"1.97.0\", \"beta\", or \"nightly-YYYY-MM-DD\""
-                ),
-            )?;
-            ensure(
-                !versions.contains(&version),
-                key,
-                &format!("the version `{version}` is listed twice"),
-            )?;
-            versions.push(version);
-            absolute(key, &entry.path)?;
-            ensure(
-                entry.path.file_name().is_some_and(|n| n == "cargo")
-                    && entry.path.components().all(|c| {
-                        matches!(
-                            c,
-                            std::path::Component::RootDir | std::path::Component::Normal(_)
-                        )
-                    }),
-                key,
-                &format!(
-                    "the path `{}` of version `{version}` must be a plain absolute path to a toolchain's own `cargo`",
-                    entry.path.display()
-                ),
-            )?;
-        }
+        check_rust_toolchains("interpreters.rust", &i.rust)?;
         self.validate_elixir_toolchains()
     }
 
@@ -5696,6 +5708,7 @@ impl HubConfig {
                     absolute(&field, &interpreter.path)?;
                 }
             }
+            check_rust_toolchains(&format!("{key}.rust"), &image.rust)?;
             for (tool, path) in &image.tools {
                 ensure(
                     crate::plan::is_tool_name(tool),
@@ -11271,6 +11284,47 @@ path = "/usr/bin/python3.12"
             "images[two].python",
             "numbers separated by dots",
         );
+    }
+
+    /// `[[images]] rust` is held to the rules of `[[interpreters.rust]]`, when
+    /// the file is read, and its builds to the least memory of theirs.
+    #[test]
+    fn an_image_entry_with_rust_is_checked_when_the_file_is_read() {
+        let with = |list: &str| {
+            podman(&format!(
+                "\n[[images]]\nname = \"two\"\nreference = \"x:1\"\nrust = [{list}]\n"
+            ))
+        };
+        let cargo = "{ version = \"1.97\", path = \"/opt/rust/bin/cargo\" }";
+        let config = HubConfig::parse(&with(cargo)).unwrap();
+        assert_eq!(config.images[1].rust[0].version, "1.97");
+        assert!(config.images[0].rust.is_empty());
+        // An entry without it is written as before.
+        assert!(!toml::to_string(&config.images[0]).unwrap().contains("rust"));
+        let key = "images[two].rust";
+        refused(
+            &with("{ version = \"1.97\", path = \"/opt/rust/bin/rustup\" }"),
+            key,
+            "a toolchain's own `cargo`",
+        );
+        refused(
+            &with("{ version = \"1.97\", path = \"/opt/../bin/cargo\" }"),
+            key,
+            "plain absolute path",
+        );
+        refused(
+            &with("{ version = \"1.97\", path = \"bin/cargo\" }"),
+            key,
+            "absolute",
+        );
+        refused(
+            &with("{ version = \"stable\", path = \"/opt/rust/bin/cargo\" }"),
+            key,
+            "must be a release",
+        );
+        refused(&with(&format!("{cargo}, {cargo}")), key, "listed twice");
+        let little = with(cargo) + "\n[builds]\nmemory = \"128MiB\"\n";
+        refused(&little, "builds.rust.memory", "at least 256MiB");
     }
 
     /// What the chart writes (`hub-config.yaml`): one entry of kind

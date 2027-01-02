@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// What `cargo -V` and `rustc -vV` say about a listed toolchain.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Toolchain {
     /// The version text the operator listed. `probe` leaves it empty; the
     /// caller that knows the entry fills it.
@@ -78,17 +78,28 @@ pub(super) fn sha256_of(path: &Path) -> Option<[u8; 32]> {
 /// environment.
 pub fn probe(cargo: &Path) -> Result<Toolchain, String> {
     if is_rustup_proxy(cargo) {
-        return Err(format!(
-            "{} is a rustup proxy, not a toolchain's own cargo; name <toolchain>/bin/cargo",
-            cargo.display()
-        ));
+        return Err(proxy_refused(cargo));
     }
-    let rustc = cargo.with_file_name("rustc");
     let cargo_says = run(cargo, &["-V"])?;
+    let verbose = run(&cargo.with_file_name("rustc"), &["-vV"])?;
+    toolchain_of(cargo, &cargo_says, &verbose)
+}
+
+/// Why rustup's `cargo` is not taken.
+pub(crate) fn proxy_refused(cargo: &Path) -> String {
+    format!(
+        "{} is a rustup proxy, not a toolchain's own cargo; name <toolchain>/bin/cargo",
+        cargo.display()
+    )
+}
+
+/// The toolchain whose `cargo` is at `cargo`, from what its `cargo -V` and
+/// the `rustc -vV` beside it printed.
+pub fn toolchain_of(cargo: &Path, cargo_says: &str, verbose: &str) -> Result<Toolchain, String> {
+    let rustc = cargo.with_file_name("rustc");
     if !cargo_says.starts_with("cargo ") {
         return Err(format!("{} -V does not say `cargo`", cargo.display()));
     }
-    let verbose = run(&rustc, &["-vV"])?;
     let line = |name: &str| {
         verbose
             .lines()
@@ -109,8 +120,18 @@ pub fn probe(cargo: &Path) -> Result<Toolchain, String> {
         release,
         commit: line("commit-hash:").unwrap_or_default(),
         host,
-        verbose,
+        verbose: verbose.to_owned(),
     })
+}
+
+/// Whether `release`, as a rustc says it, is the version `listed`: `1.97` is
+/// `1.97.0`. Names such as `beta` and `nightly-<date>` are not compared.
+pub fn is_listed_release(listed: &str, release: &str) -> bool {
+    !listed.starts_with(|c: char| c.is_ascii_digit())
+        || release == listed
+        || release
+            .strip_prefix(listed)
+            .is_some_and(|rest| rest.starts_with('.'))
 }
 
 /// How long `cargo -V` and `rustc -vV` may take.
@@ -304,12 +325,12 @@ fn wait_or_kill(
     }
 }
 
+/// Where the C linker of a Rust build may be, the first choice first.
+pub const LINKERS: [&str; 3] = ["/usr/bin/cc", "/usr/bin/gcc", "/usr/bin/clang"];
+
 /// The C linker a Rust build links with.
 pub fn find_linker() -> Option<PathBuf> {
-    ["/usr/bin/cc", "/usr/bin/gcc", "/usr/bin/clang"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
+    LINKERS.iter().map(PathBuf::from).find(|p| p.exists())
 }
 
 #[cfg(test)]

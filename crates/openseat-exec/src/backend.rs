@@ -826,6 +826,9 @@ pub struct FoundImage {
     /// What the operator should know: the configuration now says
     /// otherwise than the id's record (C138(4)).
     pub notes: Vec<String>,
+    /// What of the entry cannot be used while the image can: a Rust
+    /// toolchain that fails does not take the image's Python away (RS10).
+    pub problems: Vec<String>,
     /// Whether the id was examined (it has a verdict). A listing that
     /// starts no container (`images_listed`, C141(4)) shows an id not yet
     /// examined with `false`, `undecided` and why.
