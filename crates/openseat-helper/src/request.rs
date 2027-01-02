@@ -43,8 +43,8 @@ use crate::volumes::{PodmanEntry, QuotaTools, VolumeLimits};
 use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::{
     BuildPhase, ELIXIR_PARTS, ENV_FILE_NAME, ElixirStart, HelperErrorCode, OLDEST_PROTOCOL_VERSION,
-    Operation, Outcome, PROTOCOL_VERSION, Procedure, Reply, Request, Response, RustPhase,
-    ValidationContext, check_elixir_start, check_rust_start, elixir_part_missing,
+    Operation, Outcome, PROTOCOL_VERSION, Procedure, Reply, Request, Response, RustCache,
+    RustPhase, ValidationContext, check_elixir_start, check_rust_start, elixir_part_missing,
     is_supported_version, toolchain_dir_refused,
 };
 use openseat_types::id::{BuildId, BundleId, InstanceId, SpaceId};
@@ -55,7 +55,7 @@ use std::ffi::OsStr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What the helper holds from its own configuration.
 #[derive(Clone, Debug)]
@@ -456,6 +456,11 @@ pub struct Helper {
     pub(crate) busy_runs: Mutex<HashSet<openseat_types::id::RunId>>,
     /// The units of instances and runs a request is starting now.
     starting_units: Mutex<HashSet<String>>,
+    /// The builds and resolutions a request works on. Another request about
+    /// the same one waits: see [`Helper::working_on`].
+    builds: Mutex<HashSet<BuildId>>,
+    /// Told when one of them is free again.
+    build_free: std::sync::Condvar,
     /// The spaces a move or a start is working on. The operations of a
     /// move are serialised per space by it, and a unit of a space is not
     /// started while its data moves; see [`Helper::moving`] and
@@ -489,6 +494,8 @@ pub enum MoveStep {
     /// `hand_over_space`, right after the top of the neutral form became
     /// the Hub's user's: the moment the space's id is free.
     HandOverIdFreed,
+    /// `prepare_build`, while the files of the build are given to its user.
+    BuildGiven,
 }
 
 /// What requests are working on one space.
@@ -511,6 +518,17 @@ impl Drop for UnitTaken<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.1);
+    }
+}
+
+/// A build a request works on, until dropped.
+struct BuildTaken<'a>(&'a Helper, BuildId);
+
+impl Drop for BuildTaken<'_> {
+    fn drop(&mut self) {
+        let mut builds = self.0.builds.lock().unwrap_or_else(|e| e.into_inner());
+        builds.remove(&self.1);
+        self.0.build_free.notify_all();
     }
 }
 
@@ -561,7 +579,10 @@ fn subject(prefix: &Prefix, operation: &Operation) -> Option<String> {
         }
         | Operation::PrepareBuild { build_id, .. }
         | Operation::RemoveBuild { build_id, .. }
-        | Operation::FinishBuild { build_id, .. } => prefix.build_unit(*build_id),
+        | Operation::FinishBuild { build_id, .. }
+        | Operation::CollectCrates { build_id }
+        | Operation::TakeTarget { build_id, .. }
+        | Operation::KeepTarget { build_id, .. } => prefix.build_unit(*build_id),
         // Only a name of the right form is worth a line; anything else is
         // shortened so that a caller cannot write what it likes to the log.
         Operation::Stop { unit, .. } | Operation::UnitStatus { unit } => {
@@ -595,6 +616,24 @@ fn subject(prefix: &Prefix, operation: &Operation) -> Option<String> {
         }
         Operation::List | Operation::Probe {} => return None,
     })
+}
+
+/// The build or the resolution an operation is about.
+fn build_of(operation: &Operation) -> Option<BuildId> {
+    match operation {
+        Operation::StartBuild { build_id, .. }
+        | Operation::StartResolve {
+            resolve_id: build_id,
+            ..
+        }
+        | Operation::PrepareBuild { build_id, .. }
+        | Operation::RemoveBuild { build_id, .. }
+        | Operation::FinishBuild { build_id, .. }
+        | Operation::CollectCrates { build_id }
+        | Operation::TakeTarget { build_id, .. }
+        | Operation::KeepTarget { build_id, .. } => Some(*build_id),
+        _ => None,
+    }
 }
 
 /// Whether the operation names a Hub socket directory (version 2).
@@ -633,6 +672,8 @@ impl Helper {
             held: Mutex::new(HashMap::new()),
             busy_runs: Mutex::new(HashSet::new()),
             starting_units: Mutex::new(HashSet::new()),
+            builds: Mutex::new(HashSet::new()),
+            build_free: std::sync::Condvar::new(),
             spaces: Mutex::new(HashMap::new()),
             move_hook: Mutex::new(None),
             settling_since: Mutex::new(HashMap::new()),
@@ -805,6 +846,7 @@ impl Helper {
         operation
             .validate(&self.policy.validation())
             .map_err(Refusal::invalid)?;
+        let _build = build_of(operation).map(|build| self.working_on(build));
         match operation {
             Operation::StartInstance { .. } => self.start_instance(operation),
             Operation::StartBuild { .. } => self.start_build(operation),
@@ -906,6 +948,17 @@ impl Helper {
                     .quota_of(backend, *volume_id, *quota_bytes)?;
                 Ok(Reply::Done)
             }
+            Operation::CollectCrates { build_id } => self.collect_crates(*build_id),
+            Operation::TakeTarget {
+                build_id,
+                space_id,
+                slot,
+            } => self.take_target(*build_id, *space_id, slot),
+            Operation::KeepTarget {
+                build_id,
+                space_id,
+                slot,
+            } => self.keep_target(*build_id, *space_id, slot),
         }
     }
 
@@ -986,6 +1039,22 @@ impl Helper {
     /// they are.
     pub(crate) fn lock(&self) -> Done<Locked<'_>> {
         Ok(self.mutex())
+    }
+
+    /// Takes a build for one request, and waits while another one works on
+    /// it. So a copy of crates or of a `target` directory, which takes long
+    /// and holds no other lock, never meets a start of the build's unit or
+    /// the removal of its directories. It is taken before every other lock,
+    /// and nothing that holds another lock waits for it.
+    fn working_on(&self, build: BuildId) -> BuildTaken<'_> {
+        let mut builds = self.builds.lock().unwrap_or_else(|e| e.into_inner());
+        while !builds.insert(build) {
+            builds = self
+                .build_free
+                .wait(builds)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        BuildTaken(self, build)
     }
 
     /// [`Self::lock`], for a clean-up that has no answer to give.
@@ -1348,6 +1417,15 @@ impl Helper {
             }
             _ => None,
         };
+        // The crates that the Hub unpacked for this build: its own directory,
+        // at the place that follows from the build's id.
+        let crates = match rust.as_ref().and_then(|start| start.cache) {
+            Some(RustCache::ScratchAndCrates) => {
+                let crates = self.open_hub_dir(&data, &layout.cargo_crates(*build_id))?;
+                Some((layout.cargo_crates(*build_id), crates))
+            }
+            _ => None,
+        };
         let elixir_toolchain = match (*procedure == Procedure::ElixirMix, elixir) {
             (true, Some(start)) => {
                 if !steps.is_empty() || bundle_path.is_some() {
@@ -1512,6 +1590,10 @@ impl Helper {
                 disk_bytes: policy.rust.disk.as_bytes(),
                 registries: &registry_names,
                 credentials: &credentials,
+                crates: match &crates {
+                    Some((path, fd)) => Some(mounted::checked(path, fd)?),
+                    None => None,
+                },
             }),
             None => None,
         };
@@ -1577,6 +1659,7 @@ impl Helper {
         held.extend(proxy.map(|(fd, _, _)| fd));
         held.extend(bundle.map(|(_, fd)| fd));
         held.extend(rust_toolchain.map(|(_, fd)| fd));
+        held.extend(crates.map(|(_, fd)| fd));
         held.extend(elixir_toolchain.into_iter().flat_map(|(_, fds)| fds));
         self.hold(&unit.name, held);
         let started = self.systemd.start(
@@ -2398,7 +2481,7 @@ impl Helper {
     }
 
     fn prepare_build(&self, build: BuildId, key: &str) -> Done<Reply> {
-        let _guard = self.lock()?;
+        let guard = self.lock()?;
         let data = self.data_root()?;
         let builds = files::open_dir(&data, OsStr::new("builds"))?;
         let name = build.to_string();
@@ -2413,8 +2496,46 @@ impl Helper {
             return Err(Refusal::refused("the environment directory exists already"));
         }
         let user = self.free_id(&data, &name)?;
-        files::hand_over(&builds, OsStr::new(&name), user, Modes::OwnerWritable)?;
-        files::create_dir(&envs, key_component(key), user, 0o700)?;
+        // From here on the id is in use, as the owner of this directory
+        // ([`own_ids`]), and the environment is another request's no more.
+        let environment = files::create_dir(&envs, key_component(key), user, 0o700)?;
+        drop(guard);
+        // The files without the lock, for a kept `target` directory has many.
+        // Other requests about this build wait (`working_on`). Its directory
+        // stays the Hub's until the end, so that nobody else gets to a file
+        // that has its new owner already.
+        self.move_step(MoveStep::BuildGiven);
+        let given = files::hand_over_inside(
+            &build_dir,
+            user,
+            Modes::OwnerWritable,
+            files::GiveLimits {
+                entries: files::MAX_HAND_OVER_ENTRIES,
+                until: Some(Instant::now() + CARGO_WORK_LIMIT),
+            },
+        );
+        let _guard = self.lock()?;
+        // A request about another build that names the same environment may
+        // have removed it, and another one made it again: then the id may be
+        // that one's.
+        let environment = files::stat_fd(&environment)?;
+        let held = files::stat_at(&envs, key_component(key))?.is_some_and(|stat| {
+            (stat.st_dev, stat.st_ino) == (environment.st_dev, environment.st_ino)
+        });
+        if !held {
+            return Err(Refusal::refused(
+                "the environment directory was removed while the build was prepared",
+            ));
+        }
+        let given = given.and_then(|_| {
+            files::hand_over_top(&build_dir, OsStr::new(&name), user, Modes::OwnerWritable)
+        });
+        if let Err(error) = given {
+            // The empty directory of the environment goes, and with it the id.
+            files::remove_tree(&envs, key_component(key))?;
+            self.remove_account_even_if_busy(user.uid);
+            return Err(error.into());
+        }
         Ok(Reply::Done)
     }
 
@@ -2529,6 +2650,188 @@ impl Helper {
         // asking about a build that is finished.
         self.remove_account_even_if_busy(user.uid);
         Ok(Reply::Done)
+    }
+}
+
+/// The most a fetch may leave for the Hub's store of crates; what is more is
+/// left. The Hub has limits of its own when it takes the files in.
+const COLLECTED_FILES: usize = 5_000;
+const COLLECTED_FILE_BYTES: u64 = 200 << 20;
+const COLLECTED_BYTES: u64 = 2 << 30;
+/// How many registries' directories are looked at.
+const COLLECTED_REGISTRIES: usize = 64;
+
+/// How long a request of a cached build works on files: less than the Hub waits
+/// for the answer, so that the Hub is told.
+const CARGO_WORK_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+/// The most files and directories a kept `target` directory may have.
+const MAX_TARGET_ENTRIES: u64 = 500_000;
+
+/// The cache of Rust builds (protocol 11, RS-22). Everything in a build's
+/// scratch directory was written by hostile code. It is reached through
+/// handles alone, no link is followed, and nothing of it is run or read for
+/// its meaning. What is kept goes to the Hub's user, into directories that
+/// the Hub's user alone can enter.
+impl Helper {
+    /// Opens a directory of the data directory that must be the Hub's user's
+    /// own; no link is followed and no mount is entered on the way.
+    fn open_hub_dir(&self, data: &OwnedFd, path: &Path) -> Done<OwnedFd> {
+        let relative = self.in_data(path)?;
+        let mut dir = data
+            .try_clone()
+            .map_err(|e| Refusal::failed(format!("cannot copy a descriptor: {e}")))?;
+        for part in relative {
+            dir = files::open_dir_here(&dir, part)?
+                .ok_or_else(|| Refusal::refused("something is mounted in the cache"))?;
+            self.hub_owned(&dir, "a directory of the cache")?;
+        }
+        Ok(dir)
+    }
+
+    /// As [`Self::open_hub_dir`]; what is not there is made.
+    fn make_hub_dir(&self, data: &OwnedFd, path: &Path) -> Done<OwnedFd> {
+        let relative = self.in_data(path)?;
+        let mut dir = data
+            .try_clone()
+            .map_err(|e| Refusal::failed(format!("cannot copy a descriptor: {e}")))?;
+        for part in relative {
+            files::ensure_dir(&dir, part, self.policy.hub, 0o700)?;
+            dir = files::open_dir_here(&dir, part)?
+                .ok_or_else(|| Refusal::refused("something is mounted in the cache"))?;
+            self.hub_owned(&dir, "a directory of the cache")?;
+        }
+        Ok(dir)
+    }
+
+    /// The part of a path of the layout beneath the data directory.
+    fn in_data<'a>(&self, path: &'a Path) -> Done<&'a Path> {
+        path.strip_prefix(self.policy.layout.data_dir())
+            .map_err(|_| Refusal::failed("the cache is not in the data directory"))
+    }
+
+    fn refuse_running_build(&self, build: BuildId) -> Done<()> {
+        if self.build_is_running(build)? {
+            return Err(Refusal::refused("the build's unit is still running"));
+        }
+        Ok(())
+    }
+
+    fn collect_crates(&self, build: BuildId) -> Done<Reply> {
+        self.refuse_running_build(build)?;
+        let data = self.data_root()?;
+        let scratch = files::open_beneath(&data, &Path::new("builds").join(build.to_string()))?;
+        let user = self.user_of(&scratch, "the build's directory")?;
+        let mut cache = scratch;
+        for part in ["cargo-home", "registry", "cache"] {
+            cache = match files::open_dir_here(&cache, OsStr::new(part)) {
+                Ok(Some(dir)) => dir,
+                Ok(None) => return Err(Refusal::refused("something is mounted in the build")),
+                // Nothing was downloaded.
+                Err(FileError::NotFound(_)) => return Ok(Reply::Done),
+                Err(e) => return Err(e.into()),
+            };
+        }
+        let name = build.to_string();
+        let (parent, to) = {
+            let _guard = self.lock()?;
+            let parent = self.make_hub_dir(&data, &self.policy.layout.cargo_all_incoming())?;
+            // What an earlier request left.
+            files::remove_tree(&parent, OsStr::new(&name))?;
+            let to = files::create_dir(&parent, OsStr::new(&name), self.policy.hub, 0o700)?;
+            (parent, to)
+        };
+        let copied = self.copy_crates(&cache, user, &to);
+        if copied.is_err() {
+            let _ = files::remove_tree(&parent, OsStr::new(&name));
+        }
+        copied?;
+        Ok(Reply::Done)
+    }
+
+    /// Copies the archives of every registry's directory in `cache`.
+    fn copy_crates(&self, cache: &OwnedFd, user: Owner, to: &OwnedFd) -> Done<()> {
+        let mut copies = files::PlainCopies {
+            to: to.as_fd(),
+            from: user,
+            owner: self.policy.hub,
+            files_left: COLLECTED_FILES,
+            made: 0,
+            bytes_left: COLLECTED_BYTES,
+            file_bytes: COLLECTED_FILE_BYTES,
+            until: Some(Instant::now() + CARGO_WORK_LIMIT),
+        };
+        for registry in files::names(cache.as_fd(), COLLECTED_REGISTRIES)? {
+            // A link and a file are left.
+            let Ok(Some(registry)) = files::open_dir_here(cache, &registry) else {
+                continue;
+            };
+            copies.take(registry.as_fd(), ".crate")?;
+        }
+        Ok(())
+    }
+
+    fn take_target(&self, build: BuildId, space: SpaceId, slot: &str) -> Done<Reply> {
+        let _guard = self.lock()?;
+        let data = self.data_root()?;
+        let scratch = files::open_beneath(&data, &Path::new("builds").join(build.to_string()))?;
+        // Before `prepare_build` only, which gives all of it to the build.
+        self.hub_owned(&scratch, "the build's directory")?;
+        let slots = match self.open_hub_dir(&data, &self.policy.layout.cargo_targets(space)) {
+            Ok(slots) => slots,
+            Err(e) if e.code == HelperErrorCode::NotFound => {
+                return Ok(Reply::Target { moved: false });
+            }
+            Err(e) => return Err(e),
+        };
+        let slot = OsStr::new(slot);
+        match files::open_dir_here(&slots, slot) {
+            Ok(Some(target)) => self.hub_owned(&target, "the kept `target` directory")?,
+            Ok(None) => return Err(Refusal::refused("something is mounted in the cache")),
+            Err(FileError::NotFound(_)) => return Ok(Reply::Target { moved: false }),
+            Err(e) => return Err(e.into()),
+        }
+        files::move_over_empty(&slots, slot, &scratch, OsStr::new("target"))?;
+        Ok(Reply::Target { moved: true })
+    }
+
+    fn keep_target(&self, build: BuildId, space: SpaceId, slot: &str) -> Done<Reply> {
+        self.refuse_running_build(build)?;
+        let data = self.data_root()?;
+        let scratch = files::open_beneath(&data, &Path::new("builds").join(build.to_string()))?;
+        let user = self.user_of(&scratch, "the build's directory")?;
+        let places = self.policy.layout.cargo_targets(space);
+        let slot = OsStr::new(slot);
+        let slots = {
+            let _guard = self.lock()?;
+            self.make_hub_dir(&data, &places)?
+        };
+        // Another build of the space was first. Its directory stays.
+        if files::stat_at(&slots, slot)?.is_some() {
+            return Ok(Reply::Target { moved: false });
+        }
+        let target = OsStr::new("target");
+        if files::open_dir_here(&scratch, target)?.is_none() {
+            return Err(Refusal::refused("something is mounted in the build"));
+        }
+        // A tree that is refused stays in the scratch directory, which goes
+        // with the build.
+        files::hand_back(
+            &scratch,
+            target,
+            user,
+            self.policy.hub,
+            files::BackLimits {
+                bytes: self.policy.rust.disk.as_bytes(),
+                entries: MAX_TARGET_ENTRIES,
+                until: Some(Instant::now() + CARGO_WORK_LIMIT),
+            },
+        )?;
+        match self.place_new(&scratch, target, &slots, slot) {
+            Ok(()) => Ok(Reply::Target { moved: true }),
+            Err(_) if files::stat_at(&slots, slot)?.is_some() => Ok(Reply::Target { moved: false }),
+            Err(e) => Err(e.into()),
+        }
     }
 }
 

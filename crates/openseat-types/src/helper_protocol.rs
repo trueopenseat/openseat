@@ -42,8 +42,13 @@ use std::path::{Component, Path, PathBuf};
 /// private Cargo registries to the fetch step of a Rust build. Version 9
 /// added the volumes of `start_instance` and `start_run`, and the five
 /// operations on a volume (galaxies, GX-65). Version 10 added the
-/// procedure `elixir_mix` with its phases (Elixir design, EL3).
-pub const PROTOCOL_VERSION: u32 = 10;
+/// procedure `elixir_mix` with its phases (Elixir design, EL3). Version 11
+/// added the cache of Rust builds (Rust design, RS-22): `RustStart::cache`
+/// and the operations `collect_crates`, `take_target` and `keep_target`.
+pub const PROTOCOL_VERSION: u32 = 11;
+
+/// The version that added the cache of Rust builds.
+pub const CARGO_CACHE_PROTOCOL_VERSION: u32 = 11;
 
 /// The version that added the procedure `elixir_mix`.
 pub const ELIXIR_PROTOCOL_VERSION: u32 = 10;
@@ -210,6 +215,42 @@ pub struct RustStart {
     /// the compile step has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub registry_credentials: Vec<String>,
+    /// Present for a build with a cache (version 11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<RustCache>,
+}
+
+/// What a phase of a Rust build with a cache sees at a place that is the same
+/// for every build. Cargo compiles everything again when a path changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RustCache {
+    /// The scratch directory, at [`RUST_SCRATCH`]: for a vendored build.
+    Scratch,
+    /// The scratch directory, and read-only at [`RUST_CRATES`] the crates
+    /// that the Hub unpacked for this build (`Layout::cargo_crates`). Cargo is
+    /// given the configuration among them, and the fetch is of the whole
+    /// lockfile.
+    ScratchAndCrates,
+}
+
+/// The directory of the two places below. It is there in the unit of a Rust
+/// build with a cache alone, and nothing else may be shown in or around it.
+pub const RUST_PLACES: &str = "/openseat-build";
+
+/// Where a Rust build with a cache sees its scratch directory.
+pub const RUST_SCRATCH: &str = "/openseat-build/scratch";
+
+/// Where it sees its unpacked crates.
+pub const RUST_CRATES: &str = "/openseat-build/crates";
+
+/// The name of Cargo's configuration among the unpacked crates.
+pub const RUST_CRATES_CONFIG: &str = "config.toml";
+
+/// Whether `slot` can name a kept `target` directory: 64 lower-case
+/// hexadecimal characters.
+pub fn is_target_slot(slot: &str) -> bool {
+    slot.len() == 64 && slot.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The most registries whose tokens one fetch step is given.
@@ -653,6 +694,29 @@ pub enum Operation {
         volume_id: VolumeId,
         quota_bytes: u64,
     },
+    /// Copy the crates that the fetch phase of a Rust build downloaded to
+    /// `Layout::cargo_incoming`, the Hub's own (version 11). The helper
+    /// judges none of them. Refused while the build's unit runs. Answered
+    /// with `Reply::Done`, also when there was none.
+    CollectCrates { build_id: BuildId },
+    /// Move a kept `target` directory of the space into the build's scratch
+    /// directory, before `prepare_build` (version 11). Answered with
+    /// `Reply::Target`.
+    TakeTarget {
+        build_id: BuildId,
+        space_id: SpaceId,
+        /// See [`is_target_slot`].
+        slot: String,
+    },
+    /// Give the `target` directory of a build that succeeded to the Hub and
+    /// keep it for the space, before `finish_build` (version 11). Refused
+    /// while the build's unit runs. Answered with `Reply::Target`: not moved
+    /// when the slot has one already.
+    KeepTarget {
+        build_id: BuildId,
+        space_id: SpaceId,
+        slot: String,
+    },
 }
 
 /// Whether `scratch` is a name `probe_shared` takes: 1 to 32 lower-case
@@ -780,6 +844,11 @@ pub enum Reply {
     /// The answer to `volume_remove` (version 9): whether there was one.
     Removed {
         removed: bool,
+    },
+    /// The answer to `take_target` and `keep_target` (version 11): whether a
+    /// directory was moved.
+    Target {
+        moved: bool,
     },
 }
 
@@ -1229,6 +1298,9 @@ impl Operation {
             Operation::VolumeMeasure { .. } => "volume_measure",
             Operation::VolumeRemove { .. } => "volume_remove",
             Operation::VolumeQuota { .. } => "volume_quota",
+            Operation::CollectCrates { .. } => "collect_crates",
+            Operation::TakeTarget { .. } => "take_target",
+            Operation::KeepTarget { .. } => "keep_target",
         }
     }
 
@@ -1247,6 +1319,19 @@ impl Operation {
             self,
             Operation::StartBuild { rust: Some(rust), .. } if !rust.registry_credentials.is_empty()
         )
+    }
+
+    /// Whether the request holds what version 11 added.
+    fn needs_cargo_cache_version(&self) -> bool {
+        match self {
+            Operation::CollectCrates { .. }
+            | Operation::TakeTarget { .. }
+            | Operation::KeepTarget { .. } => true,
+            Operation::StartBuild {
+                rust: Some(rust), ..
+            } => rust.cache.is_some(),
+            _ => false,
+        }
     }
 
     /// Whether the request holds what version 10 added.
@@ -1300,6 +1385,7 @@ impl Operation {
             Operation::StartResolve { .. } => RESOLVE_PROTOCOL_VERSION,
             Operation::ProbeShared { .. } => PROBE_SHARED_PROTOCOL_VERSION,
             Operation::SetDeadline { .. } => DEADLINE_PROTOCOL_VERSION,
+            op if op.needs_cargo_cache_version() => CARGO_CACHE_PROTOCOL_VERSION,
             op if op.needs_elixir_version() => ELIXIR_PROTOCOL_VERSION,
             op if op.needs_volumes_version() => VOLUMES_PROTOCOL_VERSION,
             op if op.has_registry_credentials() => CREDENTIALS_PROTOCOL_VERSION,
@@ -1316,6 +1402,7 @@ impl Operation {
             Operation::StartResolve { .. } => RESOLVE_PROTOCOL_VERSION,
             Operation::ProbeShared { .. } => PROBE_SHARED_PROTOCOL_VERSION,
             Operation::SetDeadline { .. } => DEADLINE_PROTOCOL_VERSION,
+            op if op.needs_cargo_cache_version() => CARGO_CACHE_PROTOCOL_VERSION,
             op if op.needs_elixir_version() => ELIXIR_PROTOCOL_VERSION,
             op if op.needs_volumes_version() => VOLUMES_PROTOCOL_VERSION,
             op if op.has_registry_credentials() => CREDENTIALS_PROTOCOL_VERSION,
@@ -1646,6 +1733,14 @@ impl Operation {
             Operation::VolumeCreate { quota_bytes, .. }
             | Operation::VolumeResize { quota_bytes, .. } => check_quota(*quota_bytes),
             Operation::VolumeMeasure { .. } | Operation::VolumeRemove { .. } => Ok(()),
+            Operation::CollectCrates { .. } => Ok(()),
+            Operation::TakeTarget { slot, .. } | Operation::KeepTarget { slot, .. } => {
+                if is_target_slot(slot) {
+                    Ok(())
+                } else {
+                    Err("the slot is not 64 lower-case hexadecimal characters".to_owned())
+                }
+            }
             Operation::VolumeQuota {
                 backend,
                 volume_id: _,
@@ -2383,7 +2478,114 @@ mod tests {
                 default_features: true,
                 profile: "release".into(),
                 registry_credentials: Vec::new(),
+                cache: None,
             }),
+        }
+    }
+
+    #[test]
+    fn the_new_operations_round_trip_and_an_older_version_is_not_sent_them() {
+        let (build_id, space_id) = (BuildId::new(), SpaceId::new());
+        let slot = "0a".repeat(32);
+        let operations = [
+            (
+                Operation::CollectCrates { build_id },
+                serde_json::json!({"op": "collect_crates", "build_id": build_id}),
+            ),
+            (
+                Operation::TakeTarget {
+                    build_id,
+                    space_id,
+                    slot: slot.clone(),
+                },
+                serde_json::json!({
+                    "op": "take_target", "build_id": build_id, "space_id": space_id, "slot": slot
+                }),
+            ),
+            (
+                Operation::KeepTarget {
+                    build_id,
+                    space_id,
+                    slot: slot.clone(),
+                },
+                serde_json::json!({
+                    "op": "keep_target", "build_id": build_id, "space_id": space_id, "slot": slot
+                }),
+            ),
+        ];
+        for (operation, wire) in operations {
+            assert_eq!(serde_json::to_value(&operation).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<Operation>(wire.clone()).unwrap(),
+                operation
+            );
+            assert_eq!(wire["op"], operation.name());
+            assert_eq!((operation.version(), operation.introduced_in()), (11, 11));
+            operation.validate(&ctx()).unwrap();
+            // No path, and nothing beside what is listed.
+            let mut more = wire;
+            more["path"] = "/etc".into();
+            assert!(serde_json::from_value::<Operation>(more).is_err());
+        }
+        assert_eq!(
+            serde_json::to_value(Reply::Target { moved: true }).unwrap(),
+            serde_json::json!({"kind": "target", "moved": true})
+        );
+        // A build with a cache is of version 11; without one it is what it
+        // was, and its request does not hold the word.
+        for (cache, word) in [
+            (RustCache::Scratch, "scratch"),
+            (RustCache::ScratchAndCrates, "scratch_and_crates"),
+        ] {
+            let mut build = rust_build(RustPhase::Compile);
+            assert_eq!(build.version(), RUST_PROTOCOL_VERSION);
+            assert!(
+                serde_json::to_value(&build).unwrap()["rust"]
+                    .get("cache")
+                    .is_none()
+            );
+            if let Operation::StartBuild { rust: Some(r), .. } = &mut build {
+                r.cache = Some(cache);
+            }
+            assert_eq!((build.version(), build.introduced_in()), (11, 11));
+            assert_eq!(serde_json::to_value(&build).unwrap()["rust"]["cache"], word);
+            build.validate(&rust_ctx()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_slot_is_only_a_slot() {
+        let good = "0123456789abcdef".repeat(4);
+        assert!(is_target_slot(&good));
+        for bad in [
+            String::new(),
+            good[1..].to_owned(),
+            format!("{good}0"),
+            good.to_uppercase(),
+            format!("{}g", &good[1..]),
+            format!("../{}", &good[3..]),
+            format!("/{}", &good[1..]),
+            format!("{}\0", &good[1..]),
+            format!("{}\n", &good[1..]),
+            "٠".repeat(32),
+        ] {
+            assert!(!is_target_slot(&bad), "{bad:?}");
+            let (build_id, space_id) = (BuildId::new(), SpaceId::new());
+            let slot = bad;
+            for operation in [
+                Operation::TakeTarget {
+                    build_id,
+                    space_id,
+                    slot: slot.clone(),
+                },
+                Operation::KeepTarget {
+                    build_id,
+                    space_id,
+                    slot,
+                },
+            ] {
+                assert!(operation.validate(&ctx()).is_err());
+            }
         }
     }
 
@@ -3012,7 +3214,7 @@ mod tests {
         assert_eq!(names.len(), 16, "one of every operation before version 4");
         assert_eq!(OLDEST_PROTOCOL_VERSION, 1);
         assert_eq!(PREVIOUS_PROTOCOL_VERSION, 2);
-        assert_eq!(PROTOCOL_VERSION, 10);
+        assert_eq!(PROTOCOL_VERSION, 11);
         for (op, version, introduced) in operations {
             let name = op.name();
             assert_eq!(op.version(), version, "{name}");

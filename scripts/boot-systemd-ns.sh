@@ -88,6 +88,11 @@ if [ "$1" = inner ]; then
   else
     unset container
   fi
+  # Shared among the namespaces inside alone: systemd mounts the credentials of
+  # a unit (LoadCredential=) in a namespace of its own, from where they reach
+  # the unit in no other way. Told that it is in a container, it leaves this to
+  # the container's manager.
+  mount --make-rshared /
   exec /lib/systemd/systemd --system --log-target=console --show-status=false
 fi
 # When process $1 started, in ticks of the machine's clock.

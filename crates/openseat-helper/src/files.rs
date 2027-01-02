@@ -29,6 +29,7 @@ use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
 
 /// A user and a group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +77,14 @@ fn refused(name: &OsStr, why: &str) -> FileError {
 
 /// How deep a tree may be for a hand-over. A deeper tree is refused.
 pub const MAX_HAND_OVER_DEPTH: usize = 128;
+
+/// How many entries a tree may have for a hand-over, so that the names of a
+/// directory that a build filled are never all held.
+pub const MAX_HAND_OVER_ENTRIES: u64 = 2_000_000;
+
+/// How deep a tree may be for [`hand_back`]: one less, because the next
+/// [`hand_over`] finds it inside a build's directory.
+const MAX_HAND_BACK_DEPTH: usize = MAX_HAND_OVER_DEPTH - 1;
 
 /// How many open directories a removal holds at most. A deeper directory
 /// is first moved up to the top of the tree being removed.
@@ -713,12 +722,69 @@ impl Modes {
 /// being written to can gain entries this walk does not see.
 pub fn hand_over(parent: impl AsFd, name: &OsStr, owner: Owner, modes: Modes) -> Result<u64> {
     let top = open_dir(parent, name)?;
-    let stat = stat_fd(&top)?;
-    let mut changed = 0;
-    hand_over_dir(top.as_fd(), stat.st_dev, owner, modes, 0, &mut changed)?;
-    set_owner(&top, name, owner)?;
-    set_mode(&top, name, modes.dir(stat.st_mode))?;
+    let limits = GiveLimits {
+        entries: MAX_HAND_OVER_ENTRIES,
+        until: None,
+    };
+    let changed = hand_over_inside(&top, owner, modes, limits)?;
+    hand_over_top(&top, name, owner, modes)?;
     Ok(changed + 1)
+}
+
+/// How many entries a hand-over may change, and until when it may take.
+#[derive(Clone, Copy, Debug)]
+pub struct GiveLimits {
+    pub entries: u64,
+    pub until: Option<Instant>,
+}
+
+/// Everything inside `top` of a [`hand_over`], and not `top` itself: until
+/// [`hand_over_top`] nobody new gets to any of it.
+pub fn hand_over_inside(
+    top: &OwnedFd,
+    owner: Owner,
+    modes: Modes,
+    limits: GiveLimits,
+) -> Result<u64> {
+    let device = stat_fd(top)?.st_dev;
+    let mut changed = 0;
+    hand_over_dir(top.as_fd(), device, owner, modes, 0, limits, &mut changed)?;
+    Ok(changed)
+}
+
+/// The end of a [`hand_over`].
+pub fn hand_over_top(top: &OwnedFd, name: &OsStr, owner: Owner, modes: Modes) -> Result<()> {
+    let mode = stat_fd(top)?.st_mode;
+    set_owner(top, name, owner)?;
+    set_mode(top, name, modes.dir(mode))
+}
+
+/// The names in a directory that a build filled: one more than `left` at
+/// most, and then the tree is refused.
+fn names_within(dir: BorrowedFd<'_>, left: u64, allowed: u64) -> Result<Vec<OsString>> {
+    let limit = usize::try_from(left).unwrap_or(usize::MAX);
+    let names = names(dir, limit.saturating_add(1))?;
+    if names.len() > limit {
+        return Err(too_many(allowed));
+    }
+    Ok(names)
+}
+
+fn too_many(allowed: u64) -> FileError {
+    FileError::Refused(format!(
+        "the tree has more entries (files, directories and links) than the {allowed} that are \
+         allowed"
+    ))
+}
+
+/// Fails once the time of a long walk or copy is over.
+fn in_time(until: Option<Instant>) -> Result<()> {
+    if until.is_some_and(|until| Instant::now() >= until) {
+        return Err(FileError::Failed(
+            "the files were not done in the time that is given to them".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn hand_over_dir(
@@ -727,6 +793,7 @@ fn hand_over_dir(
     owner: Owner,
     modes: Modes,
     depth: usize,
+    limits: GiveLimits,
     changed: &mut u64,
 ) -> Result<()> {
     if depth >= MAX_HAND_OVER_DEPTH {
@@ -734,7 +801,13 @@ fn hand_over_dir(
             "the tree is deeper than {MAX_HAND_OVER_DEPTH} directories"
         )));
     }
-    for name in names(dir, usize::MAX)? {
+    let left = limits.entries.saturating_sub(*changed);
+    for name in names_within(dir, left, limits.entries)? {
+        in_time(limits.until)?;
+        if *changed >= limits.entries {
+            return Err(too_many(limits.entries));
+        }
+        *changed += 1;
         let name = name.as_os_str();
         let Some(hint) = stat_at(dir, name)? else {
             return Err(refused(
@@ -749,7 +822,15 @@ fn hand_over_dir(
                 if stat.st_dev != device {
                     return Err(refused(name, "is a mount point"));
                 }
-                hand_over_dir(child.as_fd(), device, owner, modes, depth + 1, changed)?;
+                hand_over_dir(
+                    child.as_fd(),
+                    device,
+                    owner,
+                    modes,
+                    depth + 1,
+                    limits,
+                    changed,
+                )?;
                 set_owner(&child, name, owner)?;
                 set_mode(&child, name, modes.dir(stat.st_mode))?;
             }
@@ -780,28 +861,380 @@ fn hand_over_dir(
                 set_mode(&file, name, modes.file(stat.st_mode))?;
             }
             FileType::Symlink => {
-                // The link itself changes owner; what it points to is not
-                // looked at.
-                let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-                let link = rustix::fs::openat(dir, name, flags, Mode::empty())
-                    .map_err(|e| failed("open", name, e))?;
-                if file_type(&stat_fd(&link)?) != FileType::Symlink {
-                    return Err(refused(name, "was swapped for something else"));
-                }
-                rustix::fs::chownat(
-                    &link,
-                    "",
-                    Some(Uid::from_raw(owner.uid)),
-                    Some(Gid::from_raw(owner.gid)),
-                    AtFlags::EMPTY_PATH,
-                )
-                .map_err(|e| failed("change the owner of", name, e))?;
+                give_link(dir, name, owner)?;
             }
             _ => return Err(refused(name, "is a socket, a pipe or a device")),
         }
-        *changed += 1;
     }
     Ok(())
+}
+
+/// Gives a link to `owner`. The link itself changes owner; what it points to
+/// is not looked at.
+fn give_link(dir: BorrowedFd<'_>, name: &OsStr, owner: Owner) -> Result<()> {
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let link =
+        rustix::fs::openat(dir, name, flags, Mode::empty()).map_err(|e| failed("open", name, e))?;
+    if file_type(&stat_fd(&link)?) != FileType::Symlink {
+        return Err(refused(name, "was swapped for something else"));
+    }
+    rustix::fs::chownat(
+        &link,
+        "",
+        Some(Uid::from_raw(owner.uid)),
+        Some(Gid::from_raw(owner.gid)),
+        AtFlags::EMPTY_PATH,
+    )
+    .map_err(|e| failed("change the owner of", name, e))
+}
+
+/// What a tree may hold that is handed back with [`hand_back`].
+#[derive(Clone, Copy, Debug)]
+pub struct BackLimits {
+    pub bytes: u64,
+    pub entries: u64,
+    /// A walk or a copy that is not done by then is a failure.
+    pub until: Option<Instant>,
+}
+
+/// Gives the tree `name` inside `parent`, which the user `from` wrote, to
+/// `owner`, and returns how many entries it has. Modes stay, except that the
+/// new owner can read and write.
+///
+/// As [`hand_over`], but a file with a second hard link becomes a copy in
+/// its place, because Cargo links the program it built to a second name. The
+/// other name, which may lie outside the tree, keeps the file. Everything in
+/// the tree must belong to `from`, and the tree may not pass `limits`. A
+/// refusal can leave the tree partly changed; the caller does not use it.
+///
+/// Whoever could write to the tree must have been stopped first.
+pub fn hand_back(
+    parent: impl AsFd,
+    name: &OsStr,
+    from: Owner,
+    owner: Owner,
+    limits: BackLimits,
+) -> Result<u64> {
+    let top = open_dir(parent, name)?;
+    let stat = stat_fd(&top)?;
+    let mut back = Back {
+        device: stat.st_dev,
+        from,
+        owner,
+        bytes: 0,
+        entries: 0,
+        limits,
+    };
+    back.count(name, &stat)?;
+    back.dir(top.as_fd(), 0)?;
+    set_owner(&top, name, owner)?;
+    set_mode(&top, name, Modes::OwnerWritable.dir(stat.st_mode))?;
+    Ok(back.entries)
+}
+
+/// One [`hand_back`].
+struct Back {
+    device: u64,
+    from: Owner,
+    owner: Owner,
+    bytes: u64,
+    entries: u64,
+    limits: BackLimits,
+}
+
+impl Back {
+    /// Counts one entry, which must be the build's.
+    fn count(&mut self, name: &OsStr, stat: &Stat) -> Result<()> {
+        if stat.st_uid != self.from.uid {
+            return Err(refused(name, "does not belong to the build's user"));
+        }
+        // What it has on the disk, or what a copy of it would take.
+        let size = match file_type(stat) {
+            FileType::RegularFile if stat.st_nlink > 1 => stat.st_size,
+            _ => stat.st_blocks.saturating_mul(512),
+        };
+        self.bytes = self
+            .bytes
+            .saturating_add(u64::try_from(size).unwrap_or(u64::MAX));
+        self.entries += 1;
+        if self.bytes > self.limits.bytes || self.entries > self.limits.entries {
+            return Err(FileError::Refused(format!(
+                "the tree is larger than {} bytes or {} entries",
+                self.limits.bytes, self.limits.entries
+            )));
+        }
+        Ok(())
+    }
+
+    fn dir(&mut self, dir: BorrowedFd<'_>, depth: usize) -> Result<()> {
+        if depth >= MAX_HAND_BACK_DEPTH {
+            return Err(FileError::Refused(format!(
+                "the tree is deeper than {MAX_HAND_BACK_DEPTH} directories"
+            )));
+        }
+        let left = self.limits.entries.saturating_sub(self.entries);
+        for name in names_within(dir, left, self.limits.entries)? {
+            in_time(self.limits.until)?;
+            let name = name.as_os_str();
+            let Some(hint) = stat_at(dir, name)? else {
+                return Err(refused(
+                    name,
+                    "disappeared: the tree is still being changed",
+                ));
+            };
+            match file_type(&hint) {
+                FileType::Directory => {
+                    let child = open_dir(dir, name)?;
+                    let stat = stat_fd(&child)?;
+                    if stat.st_dev != self.device {
+                        return Err(refused(name, "is a mount point"));
+                    }
+                    self.count(name, &stat)?;
+                    self.dir(child.as_fd(), depth + 1)?;
+                    set_owner(&child, name, self.owner)?;
+                    set_mode(&child, name, Modes::OwnerWritable.dir(stat.st_mode))?;
+                }
+                FileType::RegularFile => {
+                    let file = open_plain(dir, name)?;
+                    let stat = stat_fd(&file)?;
+                    if stat.st_mode & 0o6000 != 0 {
+                        return Err(refused(name, "has a set-user-id or set-group-id bit"));
+                    }
+                    self.count(name, &stat)?;
+                    let mode = Modes::OwnerWritable.file(stat.st_mode);
+                    if stat.st_nlink > 1 {
+                        self.copy_in_place(dir, name, file, &stat, mode)?;
+                    } else {
+                        set_owner(&file, name, self.owner)?;
+                        set_mode(&file, name, mode)?;
+                    }
+                }
+                FileType::Symlink => {
+                    self.count(name, &hint)?;
+                    give_link(dir, name, self.owner)?;
+                }
+                _ => return Err(refused(name, "is a socket, a pipe or a device")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts a copy of `file` in the place of its name, with its times, which
+    /// say to Cargo that nothing changed.
+    fn copy_in_place(
+        &self,
+        dir: BorrowedFd<'_>,
+        name: &OsStr,
+        file: OwnedFd,
+        stat: &Stat,
+        mode: u32,
+    ) -> Result<()> {
+        let size = copied_size(name, stat)?;
+        let until = self.limits.until;
+        let temporary = openseat_shim::walk::removing_name();
+        let made = || {
+            let copy = copy_to_new(
+                file,
+                dir,
+                temporary.as_ref(),
+                size,
+                (self.owner, mode),
+                until,
+            )?;
+            rustix::fs::futimens(
+                &copy,
+                &rustix::fs::Timestamps {
+                    last_access: rustix::fs::Timespec {
+                        tv_sec: stat.st_atime,
+                        tv_nsec: stat.st_atime_nsec as _,
+                    },
+                    last_modification: rustix::fs::Timespec {
+                        tv_sec: stat.st_mtime,
+                        tv_nsec: stat.st_mtime_nsec as _,
+                    },
+                },
+            )
+            .map_err(|e| failed("set the times of", name, e))?;
+            rustix::fs::renameat(dir, &temporary, dir, name).map_err(|e| failed("replace", name, e))
+        };
+        made().inspect_err(|_| {
+            let _ = rustix::fs::unlinkat(dir, &temporary, AtFlags::empty());
+        })
+    }
+}
+
+/// Opens the regular file `name` inside `dir` for reading. A link and
+/// anything else are refused.
+fn open_plain(dir: BorrowedFd<'_>, name: &OsStr) -> Result<OwnedFd> {
+    // `NONBLOCK`, so that a pipe swapped in cannot hold the helper.
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let file = rustix::fs::openat(dir, name, flags, Mode::empty()).map_err(|e| match e {
+        Errno::LOOP => refused(name, "is a link"),
+        e => failed("open", name, e),
+    })?;
+    if file_type(&stat_fd(&file)?) != FileType::RegularFile {
+        return Err(refused(name, "is not a regular file"));
+    }
+    Ok(file)
+}
+
+/// How much larger than its blocks a file may be that is copied: a file
+/// system can store less than a file has, by far less only when it is holes.
+const PACKED: u64 = 4;
+const SMALL_HOLES: u64 = 1 << 20;
+
+/// The size of a file that is to be copied. One that is mostly holes is
+/// refused: its copy would fill the disk.
+fn copied_size(name: &OsStr, stat: &Stat) -> Result<u64> {
+    let size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
+    let stored = u64::try_from(stat.st_blocks)
+        .unwrap_or(0)
+        .saturating_mul(512);
+    if size > stored.saturating_mul(PACKED).saturating_add(SMALL_HOLES) {
+        return Err(refused(name, "is mostly holes"));
+    }
+    Ok(size)
+}
+
+/// Fails unless the disk of `dir` has room for `more` bytes beside what the
+/// watch of a build keeps free ([`crate::watch::reserve_for`]).
+fn room_for(dir: BorrowedFd<'_>, more: u64) -> Result<()> {
+    let disk = rustix::fs::fstatvfs(dir)
+        .map_err(|e| FileError::Failed(format!("cannot look at the disk: {e}")))?;
+    let free = disk.f_bavail.saturating_mul(disk.f_frsize);
+    let reserve = crate::watch::reserve_for(disk.f_blocks.saturating_mul(disk.f_frsize));
+    if free < more.saturating_add(reserve) {
+        return Err(FileError::Failed(
+            "the disk has no room for a copy".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Copies the `size` bytes of `file` to the new file `name` of `dir`, of this
+/// owner and mode. Refused when the disk has no room for it, and when the file
+/// is of another size.
+fn copy_to_new(
+    file: OwnedFd,
+    dir: BorrowedFd<'_>,
+    name: &OsStr,
+    size: u64,
+    (owner, mode): (Owner, u32),
+    until: Option<Instant>,
+) -> Result<OwnedFd> {
+    use std::io::{Read, Write};
+    room_for(dir, size)?;
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let copy = rustix::fs::openat(dir, name, flags, Mode::from_bits_truncate(0o600))
+        .map_err(|e| failed("create", name, e))?;
+    let (mut file, mut copy) = (std::fs::File::from(file), std::fs::File::from(copy));
+    let io = |e: std::io::Error| FileError::Failed(format!("cannot copy a file: {e}"));
+    let mut buffer = vec![0; usize::try_from(size.saturating_add(1).min(1 << 20)).unwrap_or(1)];
+    let mut left = size;
+    loop {
+        in_time(until)?;
+        let read = match file.read(&mut buffer) {
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io(e)),
+        };
+        let more = read as u64;
+        if more > left || (read == 0 && left > 0) {
+            return Err(FileError::Refused(
+                "a file changed while it was copied".to_owned(),
+            ));
+        }
+        if read == 0 {
+            break;
+        }
+        // Others write to the disk meanwhile.
+        room_for(dir, more)?;
+        copy.write_all(&buffer[..read]).map_err(io)?;
+        left -= more;
+    }
+    set_owner(&copy, name, owner)?;
+    set_mode(&copy, name, mode)?;
+    Ok(copy.into())
+}
+
+/// Copies the regular files that the user `from` wrote into `to`, as files of
+/// `owner`, mode 0600, named by a counter.
+#[derive(Debug)]
+pub struct PlainCopies<'a> {
+    pub to: BorrowedFd<'a>,
+    pub from: Owner,
+    pub owner: Owner,
+    /// How many files may still be copied, and how many were.
+    pub files_left: usize,
+    pub made: usize,
+    /// How many bytes may still be copied, and how many of one file.
+    pub bytes_left: u64,
+    pub file_bytes: u64,
+    /// A copy that is not done by then is a failure.
+    pub until: Option<Instant>,
+}
+
+impl PlainCopies<'_> {
+    /// Copies the files of `dir` whose names end with `suffix`. Everything
+    /// else is left: a link, a pipe, a file of another user or with a second
+    /// name, one that is too large or mostly holes, and what is past the count.
+    pub fn take(&mut self, dir: BorrowedFd<'_>, suffix: &str) -> Result<()> {
+        // Twice as many names as files: the rest may be something else, and a
+        // build can make any number.
+        for name in names(dir, self.files_left.saturating_mul(2))? {
+            let name = name.as_os_str();
+            if self.files_left == 0 {
+                return Ok(());
+            }
+            if !name.as_bytes().ends_with(suffix.as_bytes()) {
+                continue;
+            }
+            let Ok(file) = open_plain(dir, name) else {
+                continue;
+            };
+            let stat = stat_fd(&file)?;
+            let Ok(size) = copied_size(name, &stat) else {
+                continue;
+            };
+            if stat.st_uid != self.from.uid
+                || stat.st_nlink != 1
+                || size > self.file_bytes.min(self.bytes_left)
+            {
+                continue;
+            }
+            let number = self.made.to_string();
+            copy_to_new(
+                file,
+                self.to,
+                number.as_ref(),
+                size,
+                (self.owner, 0o600),
+                self.until,
+            )?;
+            self.bytes_left -= size;
+            self.files_left -= 1;
+            self.made += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Moves the directory `name` of `from` into the place of `to_name` in `to`,
+/// in one step: where nothing is, or an empty directory. A link, a file and a
+/// directory with something in it are refused and stay.
+pub fn move_over_empty(
+    from: impl AsFd,
+    name: &OsStr,
+    to: impl AsFd,
+    to_name: &OsStr,
+) -> Result<()> {
+    rustix::fs::renameat(from, name, to, to_name).map_err(|e| match e {
+        Errno::NOTEMPTY | Errno::EXIST | Errno::NOTDIR => {
+            refused(to_name, "is there already and is not an empty directory")
+        }
+        e => failed("move the directory", name, e),
+    })
 }
 
 /// Opens the regular file `name` inside `dir` for reading and returns it
@@ -1872,6 +2305,140 @@ mod tests {
         );
         // What was refused can still be removed.
         remove_tree(&deep_fd, name("env")).unwrap().unwrap();
+    }
+
+    const NO_END: BackLimits = BackLimits {
+        bytes: 1 << 30,
+        entries: 10_000,
+        until: None,
+    };
+
+    /// What a build leaves is accepted by both walks or by neither.
+    #[test]
+    fn what_is_handed_back_can_be_handed_over_again() {
+        root();
+        for (depth, accepted) in [
+            (MAX_HAND_BACK_DEPTH - 1, true),
+            (MAX_HAND_BACK_DEPTH, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("build/target")).unwrap();
+            let build = open_root(&dir.path().join("build")).unwrap();
+            deep_chain(&open_dir(&build, name("target")).unwrap(), depth);
+            let root_fd = open_root(dir.path()).unwrap();
+            hand_over(&root_fd, name("build"), USER, Modes::OwnerWritable).ok();
+            if !accepted {
+                // As the build's own unit, which has no such limit.
+                let all = std::process::Command::new("chown")
+                    .args(["-R", &format!("{0}:{0}", USER.uid)])
+                    .arg(dir.path().join("build"))
+                    .status();
+                assert!(all.unwrap().success());
+            }
+            let back = hand_back(&build, name("target"), USER, HUB, NO_END);
+            assert_eq!(back.is_ok(), accepted, "{depth}: {back:?}");
+            if accepted {
+                hand_over(&root_fd, name("build"), USER, Modes::OwnerWritable).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_is_not_of_holes_and_leaves_the_reserve_of_the_disk() {
+        root();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let root_fd = open_root(dir.path()).unwrap();
+        let sparse = std::fs::File::create(target.join("sparse")).unwrap();
+        sparse.set_len(64 << 20).unwrap();
+        std::fs::hard_link(target.join("sparse"), dir.path().join("second")).unwrap();
+        for file in ["", "sparse"] {
+            chown(&target.join(file), USER);
+        }
+        let back = || hand_back(&root_fd, name("target"), USER, HUB, NO_END);
+        let err = back().unwrap_err();
+        assert!(
+            matches!(&err, FileError::Refused(m) if m.contains("holes")),
+            "{err}"
+        );
+        // So for an archive that a fetch left.
+        std::fs::remove_file(dir.path().join("second")).unwrap();
+        std::fs::create_dir(dir.path().join("to")).unwrap();
+        let to = open_dir(&root_fd, name("to")).unwrap();
+        let mut copies = PlainCopies {
+            to: to.as_fd(),
+            from: USER,
+            owner: HUB,
+            files_left: 9,
+            made: 0,
+            bytes_left: 1 << 40,
+            file_bytes: 1 << 40,
+            until: None,
+        };
+        let from = open_dir(&root_fd, name("target")).unwrap();
+        copies.take(from.as_fd(), "sparse").unwrap();
+        assert_eq!(copies.made, 0);
+
+        // A file that fits, and only into what the watch keeps free.
+        std::fs::write(target.join("sparse"), "x").unwrap();
+        let disk = rustix::fs::fstatvfs(&root_fd).unwrap();
+        let unit = disk.f_frsize;
+        let reserve = crate::watch::reserve_for(disk.f_blocks * unit);
+        let size = (disk.f_bavail * unit).saturating_sub(reserve / 2);
+        let file = open_plain(from.as_fd(), name("sparse")).unwrap();
+        let err = copy_to_new(file, to.as_fd(), name("c"), size, (HUB, 0o600), None).unwrap_err();
+        assert!(err.to_string().contains("no room"), "{err}");
+        assert!(!dir.path().join("to/c").exists());
+    }
+
+    #[test]
+    fn a_walk_has_an_end_in_time_and_in_entries() {
+        root();
+        let dir = tempfile::tempdir().unwrap();
+        let tree = built_environment(dir.path());
+        let root_fd = open_root(dir.path()).unwrap();
+        let top = open_dir(&root_fd, name("env")).unwrap();
+        let over = Some(Instant::now());
+        // Five entries, and the top.
+        let back = |limits| hand_back(&root_fd, name("env"), USER, USER, limits);
+        let give = |limits| hand_over_inside(&top, USER, Modes::OwnerWritable, limits);
+        for (entries, until, word) in [(4, None, "entries"), (5, over, "time"), (5, None, "")] {
+            for (walk, err) in [
+                (
+                    "back",
+                    back(BackLimits {
+                        entries: entries + 1,
+                        until,
+                        ..NO_END
+                    })
+                    .err(),
+                ),
+                ("over", give(GiveLimits { entries, until }).err()),
+            ] {
+                let text = err.map_or(String::new(), |e| e.to_string());
+                assert_eq!(text.is_empty(), word.is_empty(), "{walk} {word}: {text}");
+                assert!(text.contains(word), "{walk} {word}: {text}");
+            }
+        }
+        let text = give(GiveLimits {
+            entries: 4,
+            until: None,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(text.contains("than the 4 that are allowed"), "{text}");
+        // No more names are read than can be used.
+        for n in 0..50 {
+            std::fs::write(tree.join(format!("n{n}")), "").unwrap();
+        }
+        assert_eq!(names(top.as_fd(), 4).unwrap().len(), 4);
+        assert!(names_within(top.as_fd(), 51, 51).is_err());
+        assert_eq!(names_within(top.as_fd(), 52, 52).unwrap().len(), 52);
+        // A copy ends in time too.
+        let file = open_plain(top.as_fd(), name("n1")).unwrap();
+        let err = copy_to_new(file, top.as_fd(), name("c"), 0, (HUB, 0o600), over).unwrap_err();
+        assert!(err.to_string().contains("time"), "{err}");
     }
 
     #[test]

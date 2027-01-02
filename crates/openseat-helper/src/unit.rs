@@ -51,8 +51,8 @@ use crate::files::Owner;
 use crate::unit_elixir::{self, ElixirUnit};
 use crate::watch::Kind;
 use openseat_types::helper_protocol::{
-    Procedure, RUN_STOP_TIME, RustPhase, RustStart, UNIT_STOP_TIME, check_elixir_start,
-    check_rust_start,
+    Procedure, RUN_STOP_TIME, RUST_CRATES, RUST_CRATES_CONFIG, RUST_PLACES, RUST_SCRATCH,
+    RustCache, RustPhase, RustStart, UNIT_STOP_TIME, check_elixir_start, check_rust_start,
 };
 use openseat_types::id::{BuildId, InstanceId, VolumeId};
 use openseat_types::paths::Prefix;
@@ -1684,6 +1684,62 @@ pub struct RustUnit<'a> {
     /// The private registries whose tokens the fetch step is given: each
     /// name and the file of its token. Empty for the compile step.
     pub credentials: &'a [(String, PathBuf)],
+    /// The unpacked crates of this build on the host, with
+    /// [`RustCache::ScratchAndCrates`] and no other.
+    pub crates: Option<Checked<'a>>,
+}
+
+/// Where the unit of a Rust build with a cache sees its directories: at
+/// places that are the same for every build, so that Cargo finds what an
+/// earlier build of the space compiled (D19). The host's own path of the
+/// scratch directory is then not shown.
+struct Places<'a> {
+    /// The parameters with the directories as the unit sees them.
+    params: BuildParams<'a>,
+    /// The writable bind of the scratch directory.
+    scratch: Bind,
+    /// The read-only bind of the crates.
+    crates: Option<Bind>,
+}
+
+impl<'a> Places<'a> {
+    fn of(p: &BuildParams<'a>) -> Result<Self, String> {
+        let mut params = p.clone();
+        let mut crates = None;
+        let mut scratch = Bind::same(p.build_dir.path);
+        let Some(rust) = params.rust.as_mut() else {
+            return Ok(Self {
+                params,
+                scratch,
+                crates,
+            });
+        };
+        if rust.crates.is_some() != (rust.start.cache == Some(RustCache::ScratchAndCrates)) {
+            return Err("the unpacked crates are not what the request says".to_owned());
+        }
+        if rust.start.cache.is_some() {
+            scratch.destination = RUST_SCRATCH.to_owned();
+            params.build_dir.path = Path::new(RUST_SCRATCH);
+        }
+        if let Some(dir) = rust.crates.as_mut() {
+            crates = Some(Bind {
+                destination: RUST_CRATES.to_owned(),
+                ..Bind::same(dir.path)
+            });
+            dir.path = Path::new(RUST_CRATES);
+        }
+        Ok(Self {
+            params,
+            scratch,
+            crates,
+        })
+    }
+}
+
+/// Whether something the unit sees is in [`RUST_PLACES`] or around it.
+fn is_near_places(bind: &Bind) -> bool {
+    let (shown, places) = (Path::new(&bind.destination), Path::new(RUST_PLACES));
+    shown.starts_with(places) || places.starts_with(shown)
 }
 
 /// The directory of `target/` that a profile builds into.
@@ -1691,8 +1747,8 @@ fn target_dir_name(profile: &str) -> &str {
     if profile == "dev" { "debug" } else { profile }
 }
 
-/// `watch-disk [<kind>] <bytes> <scratch> <environment> -- <command>`: a
-/// command that is stopped when the two directories a Rust or Elixir build
+/// `watch-disk [<kind>] <bytes> <scratch> <environment> [<crates>] --
+/// <command>`: a command that is stopped when the two directories a Rust or Elixir build
 /// writes to hold more than the limit together, or when the disk is nearly
 /// full.
 pub(crate) fn watched(
@@ -1707,8 +1763,15 @@ pub(crate) fn watched(
         disk_bytes.to_string(),
         path_text(p.build_dir.path),
         path_text(p.environment.path),
-        "--".to_owned(),
     ]);
+    // The unpacked crates count too, though the build only reads them.
+    argv.extend(
+        p.rust
+            .as_ref()
+            .and_then(|rust| rust.crates)
+            .map(|crates| path_text(crates.path)),
+    );
+    argv.push("--".to_owned());
     argv.extend(command);
     argv
 }
@@ -1801,25 +1864,31 @@ fn rust_commands(
         argv,
         flags: vec!["no-env-expand".to_owned()],
     };
+    // With unpacked crates Cargo reads their configuration, which names their
+    // directory as the unit sees it.
+    let config: Vec<String> = rust.crates.map_or_else(Vec::new, |crates| {
+        let file = crates.path.join(RUST_CRATES_CONFIG);
+        vec!["--config".to_owned(), path_text(&file)]
+    });
     match start.phase {
         RustPhase::Fetch => {
             // Inside the relay, which needs a program to run: the helper
             // itself.
             let mut argv = vec![launcher.clone()];
-            argv.extend(watched(
-                p,
-                Kind::Rust,
-                rust.disk_bytes,
-                vec![
-                    cargo,
-                    "fetch".to_owned(),
-                    "--locked".to_owned(),
-                    "--manifest-path".to_owned(),
-                    manifest,
-                    "--target".to_owned(),
-                    start.host.clone(),
-                ],
-            ));
+            let mut fetch = vec![
+                cargo,
+                "fetch".to_owned(),
+                "--locked".to_owned(),
+                "--manifest-path".to_owned(),
+                manifest,
+            ];
+            if config.is_empty() {
+                fetch.extend(["--target".to_owned(), start.host.clone()]);
+            }
+            // Else the fetch is of the whole lockfile: Cargo asks a directory
+            // of crates for those of every platform.
+            fetch.extend(config);
+            argv.extend(watched(p, Kind::Rust, rust.disk_bytes, fetch));
             Ok(vec![exec(argv)])
         }
         RustPhase::Compile => {
@@ -1846,6 +1915,7 @@ fn rust_commands(
                 build.push("--no-default-features".to_owned());
             }
             build.extend(["--jobs".to_owned(), rust.jobs.max(1).to_string()]);
+            build.extend(config);
             let built = path_text(
                 &p.build_dir
                     .path
@@ -2148,6 +2218,7 @@ fn with_relay(
     checked.extend(p.proxy_dir);
     checked.extend(p.bundle);
     checked.extend(p.rust.as_ref().map(|rust| rust.toolchain));
+    checked.extend(p.rust.as_ref().and_then(|rust| rust.crates));
     let argv = checked_program(host, &checked, relay);
     Ok(Exec {
         path: launcher,
@@ -2165,6 +2236,12 @@ fn with_relay(
 /// policy. (Before, a build shared the host's namespace and could connect
 /// to every loopback port of the host: experiment E4.)
 pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
+    let Places {
+        params,
+        scratch,
+        crates,
+    } = Places::of(p)?;
+    let p = &params;
     // The steps are checked here too, whoever calls: a step is a program
     // beneath the environment, the bundle or `/usr`, and nothing else.
     openseat_types::helper_protocol::check_build_steps(
@@ -2218,6 +2295,7 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
             if compile_only {
                 // No relay and no proxy: the commands run as they are.
                 let mut checked = vec![p.build_dir, p.environment, rust.toolchain];
+                checked.extend(rust.crates);
                 checked.dedup();
                 commands
                     .into_iter()
@@ -2311,7 +2389,7 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
         environment.push(format!("CURL_CA_BUNDLE={}", file.display()));
     }
     let elixir_unset = p.elixir.as_ref().map(|_| unit_elixir::unset(&environment));
-    let writable = vec![Bind::same(p.build_dir.path), Bind::same(p.environment.path)];
+    let environment_bind = Bind::same(p.environment.path);
     let mut read_only = read_only_binds(&extra, None);
     // The whole toolchain is the sysroot (RS-44), shown by name even where
     // `/usr` holds it. The three directories of an Elixir toolchain likewise.
@@ -2325,6 +2403,19 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
             read_only.push(Bind::same(dir));
         }
     }
+    if p.rust
+        .as_ref()
+        .is_some_and(|rust| rust.start.cache.is_some())
+        && (is_near_places(&environment_bind) || read_only.iter().any(is_near_places))
+    {
+        return Err(format!(
+            "a directory of the build is in or around `{RUST_PLACES}`, which a Rust build \
+             with a cache uses; move it, or turn the cache off with \
+             `cache.strategy = none`"
+        ));
+    }
+    let writable = vec![scratch, environment_bind];
+    read_only.extend(crates);
     let timeout = u64::try_from(p.timeout.as_micros()).unwrap_or(u64::MAX);
     let mut properties = vec![
         prop(
@@ -4516,6 +4607,7 @@ pub(crate) mod tests {
             default_features: true,
             profile: "release".into(),
             registry_credentials: Vec::new(),
+            cache: None,
         }
     }
 
@@ -4537,6 +4629,8 @@ pub(crate) mod tests {
             disk_bytes: 20 << 30,
             registries: &[],
             credentials,
+            crates: (start.cache == Some(RustCache::ScratchAndCrates))
+                .then(|| dir("/data/cache/cargo/crates/b", 2049, 51)),
         });
         build(&host(), &params)
     }
@@ -4676,6 +4770,138 @@ pub(crate) mod tests {
         }
         expected.extend(["NO_PROXY=".to_owned(), "no_proxy=".to_owned()]);
         assert_eq!(environment_of(&unit), expected);
+    }
+
+    fn bind_to(unit: &Unit, name: &str, destination: &str) -> Vec<String> {
+        match unit.get(name) {
+            Some(Value::Binds(binds)) => binds
+                .iter()
+                .filter(|b| b.destination == destination)
+                .map(|b| {
+                    assert!(!b.optional);
+                    b.source.clone()
+                })
+                .collect(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The unit of a build with a cache differs from the one without in its
+    /// two places, and in nothing that confines it (D19, D20).
+    #[test]
+    fn a_cached_build_sees_its_scratch_and_its_crates_at_fixed_places() {
+        for phase in [RustPhase::Fetch, RustPhase::Compile] {
+            let plain = rust_start(phase);
+            let plain = rust_unit(&plain, build_params(Procedure::RustCargo, None)).unwrap();
+            for cache in [RustCache::Scratch, RustCache::ScratchAndCrates] {
+                let crates = cache == RustCache::ScratchAndCrates;
+                let start = RustStart {
+                    cache: Some(cache),
+                    ..rust_start(phase)
+                };
+                let unit = rust_unit(&start, build_params(Procedure::RustCargo, None)).unwrap();
+                assert_eq!(
+                    bind_to(&unit, "BindPaths", "/openseat-build/scratch"),
+                    ["/data/builds/b"]
+                );
+                assert_eq!(
+                    bind_to(&unit, "BindReadOnlyPaths", "/openseat-build/crates"),
+                    vec!["/data/cache/cargo/crates/b"; usize::from(crates)]
+                );
+                // Those two binds and no other, and the scratch directory is
+                // not at the host's path as well.
+                let count = |unit: &Unit, name| match unit.get(name) {
+                    Some(Value::Binds(binds)) => binds.len(),
+                    _ => 0,
+                };
+                assert_eq!(count(&unit, "BindPaths"), count(&plain, "BindPaths"));
+                assert_eq!(
+                    count(&unit, "BindReadOnlyPaths"),
+                    count(&plain, "BindReadOnlyPaths") + usize::from(crates)
+                );
+                assert!(bind_to(&unit, "BindPaths", "/data/builds/b").is_empty());
+                assert_eq!(sandbox_of(&unit), sandbox_of(&plain));
+                assert_eq!(
+                    unit.get("TemporaryFileSystem"),
+                    plain.get("TemporaryFileSystem")
+                );
+                // Nothing the build is told names the host's path of either.
+                let commands = exec_of(&unit);
+                let told = format!("{commands:?}{:?}", environment_of(&unit));
+                assert!(!told.contains("/data/builds"), "{told}");
+                assert!(!told.contains("/data/cache"), "{told}");
+                assert_eq!(
+                    unit.get("WorkingDirectory"),
+                    Some(&Value::Str("/openseat-build/scratch/home".into()))
+                );
+                for command in &commands {
+                    let argv = &command.argv;
+                    let has = |text: &str| argv.iter().any(|a| a == text);
+                    // What is mounted there is checked before anything runs.
+                    assert!(has("2049:21:/openseat-build/scratch"), "{argv:?}");
+                    assert_eq!(has("2049:51:/openseat-build/crates"), crates, "{argv:?}");
+                    // And the disk watch counts both.
+                    let watch = argv.iter().position(|a| a == "watch-disk").unwrap();
+                    let mut dirs = vec!["/openseat-build/scratch", "/data/envs/k"];
+                    dirs.extend(crates.then_some("/openseat-build/crates"));
+                    dirs.push("--");
+                    assert_eq!(argv[watch + 2..watch + 2 + dirs.len()], dirs);
+                }
+                let cargo = &commands[0].argv;
+                let config = cargo.iter().position(|a| a == "--config");
+                assert_eq!(config.is_some(), crates);
+                if let Some(at) = config {
+                    assert_eq!(cargo[at + 1], "/openseat-build/crates/config.toml");
+                }
+                // Cargo asks a directory of crates for every platform's.
+                assert_eq!(
+                    cargo.iter().any(|a| a == "--target"),
+                    phase == RustPhase::Fetch && !crates
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_else_is_shown_in_or_around_the_fixed_places() {
+        let start = RustStart {
+            cache: Some(RustCache::Scratch),
+            ..rust_start(RustPhase::Fetch)
+        };
+        for at in ["/openseat-build", "/openseat-build/scratch/k", "/"] {
+            let mut params = build_params(Procedure::RustCargo, None);
+            params.environment = dir(at, 2049, 22);
+            let why = rust_unit(&start, params).unwrap_err();
+            assert!(why.contains("/openseat-build"), "{at}: {why}");
+        }
+        // Without a cache the places are names like any other.
+        let mut params = build_params(Procedure::RustCargo, None);
+        params.environment = dir("/openseat-build/k", 2049, 22);
+        rust_unit(&rust_start(RustPhase::Fetch), params).unwrap();
+        // Crates that the request did not name, and named ones that are not
+        // there.
+        for (cache, crates) in [
+            (Some(RustCache::ScratchAndCrates), None),
+            (Some(RustCache::Scratch), Some(dir("/c", 1, 2))),
+            (None, Some(dir("/c", 1, 2))),
+        ] {
+            let start = RustStart {
+                cache,
+                ..rust_start(RustPhase::Compile)
+            };
+            let mut params = build_params(Procedure::RustCargo, None);
+            params.interpreter = Path::new("/usr/lib/rust-toolchains/1.97.0/bin/cargo");
+            params.rust = Some(RustUnit {
+                start: &start,
+                toolchain: dir(TOOLCHAIN, 2049, 41),
+                jobs: 4,
+                disk_bytes: 20 << 30,
+                registries: &[],
+                credentials: &[],
+                crates,
+            });
+            assert!(build(&host(), &params).is_err(), "{cache:?}");
+        }
     }
 
     #[test]

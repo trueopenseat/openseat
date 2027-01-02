@@ -12,17 +12,17 @@ use super::two_phase::{self, Kind, Limits, TwoPhase, blocking, last_lines, mib};
 #[cfg(test)]
 use super::two_phase::{arm_disk_watch, gib, reported_peak};
 use super::{
-    BuildCache, CacheScope, EnvBuilder, Flag, JobCache, KeyInput, PROCEDURE_VERSION, RustKey,
-    environment_key, hex,
+    BuildCache, CacheScope, EnvBuilder, Flag, JobCache, JobTarget, KeyInput, PROCEDURE_VERSION,
+    Platform, RustKey, environment_key, hex,
 };
 use crate::backend::{EnvKind, EnvironmentSpec, Interpreter, LogSink};
 use crate::build_proxy::BuildProxy;
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::helper_protocol::RustPhase;
+use openseat_types::helper_protocol::{RustCache, RustPhase};
 use openseat_types::id::{BuildId, SpaceId};
 use openseat_types::plan::{EnvironmentPlan, RUST_LOCKFILE, rust_name_refused};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 #[cfg(test)]
 use std::sync::{
@@ -460,6 +460,50 @@ impl EnvBuilder {
     }
 }
 
+/// The name of the kept `target` directory that a build may use, in the
+/// directory of its space: SHA-256 over everything that makes what an earlier
+/// build compiled wrong or not its to have. Each part is framed with its name
+/// and length. The package and the binary are not in it: they share what they
+/// need. `vendor_digest` is that of [`RustSpec`] (D22).
+pub fn target_slot(
+    cache: &CacheScope,
+    toolchain: &Toolchain,
+    selection: &Selection,
+    platform: &Platform,
+    vendor_digest: Option<&str>,
+) -> String {
+    let mut hasher = Sha256::new();
+    let mut part = |name: &str, value: &str| {
+        hasher.update(name.as_bytes());
+        hasher.update([0]);
+        hasher.update((value.len() as u64).to_be_bytes());
+        hasher.update(value.as_bytes());
+    };
+    part("openseat-rust-target", "1");
+    part("cache.strategy", &cache.strategy);
+    part("cache.scope", &cache.scope);
+    part("cache.generation", &cache.generation.to_string());
+    part("toolchain.verbose", &toolchain.verbose);
+    part("toolchain.cargo", &toolchain.cargo.to_string_lossy());
+    part("platform.os", &platform.os);
+    part("platform.os_version", &platform.os_version);
+    part("platform.arch", &platform.arch);
+    if let Some(libc) = &platform.libc {
+        part("platform.libc", &libc.name);
+        part("platform.libc_version", &libc.version);
+    }
+    part("profile", &selection.profile);
+    let features: BTreeSet<&String> = selection.features.iter().collect();
+    for feature in features {
+        part("feature", feature);
+    }
+    part("default_features", &selection.default_features.to_string());
+    if let Some(digest) = vendor_digest {
+        part("vendor", digest);
+    }
+    hex(&hasher.finalize())
+}
+
 /// What a build of a Rust environment says until the build exists.
 pub(crate) fn not_built_yet() -> Error {
     Error::new(
@@ -867,6 +911,7 @@ fn rust_start(
         default_features: selection.default_features,
         profile: selection.profile.clone(),
         registry_credentials: Vec::new(),
+        cache: None,
     }
 }
 
@@ -959,6 +1004,12 @@ fn with_cache(mut job: super::BuildJob, cache: &JobCache, seen: &Path) -> super:
             }
             step.args.extend(["--config".to_owned(), config.clone()]);
         }
+    }
+    if let Some(start) = job.rust.as_mut() {
+        start.cache = Some(match cache.crates {
+            Some(_) => RustCache::ScratchAndCrates,
+            None => RustCache::Scratch,
+        });
     }
     job.cache = Some(cache.clone());
     job
@@ -1127,9 +1178,9 @@ fn stop_error(outcome: &super::BuildOutcome, limits: &super::RustLimits) -> Erro
     )
 }
 
-/// Builds a Rust environment on a runner. A build that was stopped or whose
-/// fetch failed, and that would perhaps have succeeded without the store of
-/// crates, is made once more without it, in what is left of its time.
+/// Builds a Rust environment on a runner. A build that failed, and that would
+/// perhaps have succeeded without its cache, is made once more without it, in
+/// what is left of its time.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn build(
     builder: &EnvBuilder,
@@ -1153,9 +1204,12 @@ pub(super) async fn build(
         timeout: limit,
         log_from: 0,
     };
-    let error = match build_once(builder, spec, place, sink, runner, lease, first).await {
+    let (error, by) = match build_once(builder, spec, place, sink, runner, lease, first).await {
         Ok(()) => return Ok(()),
-        Err(stopped) if stopped.by_the_store => stopped.error,
+        Err(Stopped {
+            error,
+            by: Some(by),
+        }) => (error, by),
         Err(stopped) => return Err(stopped.error),
     };
     let left = limit.saturating_sub(started.elapsed());
@@ -1172,7 +1226,7 @@ pub(super) async fn build(
     })
     .await;
     let line = format!(
-        "store    the build ended with `{}`; it is made once more without the store",
+        "{by}    the build ended with `{}`; it is made once more without the {by}",
         error.code.as_str()
     );
     let again = Try {
@@ -1205,20 +1259,24 @@ struct Place<'a> {
     log_path: &'a Path,
 }
 
+/// The store of crates: it fetches more than a build needs, and its crates take
+/// room on the disk and are read-only.
+const STORE: &str = "store";
+
+/// The `target` directory of an earlier build, which takes room on the disk.
+const CACHE: &str = "cache";
+
 /// The end of a build that failed.
 struct Stopped {
     error: Error,
-    /// Whether the store of crates may be why: it fetches more than a build
-    /// needs, and its crates take room on the disk.
-    by_the_store: bool,
+    /// What of the cache may be why, as the log names it: [`STORE`] or
+    /// [`CACHE`].
+    by: Option<&'static str>,
 }
 
 impl From<Error> for Stopped {
     fn from(error: Error) -> Stopped {
-        Stopped {
-            error,
-            by_the_store: false,
-        }
+        Stopped { error, by: None }
     }
 }
 
@@ -1477,6 +1535,22 @@ async fn build_once(
     let job_cache = places.as_ref().map(|_| JobCache {
         crates: crates.as_ref().map(|(crates, _)| crates.dir.clone()),
         target_lasts: Flag::default(),
+        target: cache.filter(|_| keep_target).map(|cache| JobTarget {
+            space: spec.space_id,
+            slot: target_slot(
+                &cache.scope,
+                &rust.toolchain,
+                &rust.selection,
+                &builder.platform,
+                rust.vendor_digest.as_deref(),
+            ),
+            generation: cache.scope.generation,
+            own: std::sync::Arc::new(own_packages(&lock)),
+            log_from,
+            fixed: (rust.vendor.as_ref()).map(|vendor| dirs.project.join(vendor)),
+            taken: Flag::default(),
+            spoiled: Flag::default(),
+        }),
     });
     let complete = crates.as_ref().is_some_and(|(_, complete)| *complete);
     if let Some(job_cache) = &job_cache
@@ -1679,7 +1753,14 @@ async fn build_once(
     let limits = &settings.rust_limits;
     let ended = phases
         .run(runner, proxy, fetch, compile, limits.disk, fetched)
-        .await?;
+        .await;
+    let target = job_cache.as_ref().and_then(|cache| cache.target.as_ref());
+    let ended = ended.map_err(|error| Stopped {
+        error,
+        by: target.and_then(|target| target.spoiled.get().then_some(CACHE)),
+    })?;
+    let with_store = crates.is_some().then_some(STORE);
+    let with_target = target.and_then(|target| target.taken.get().then_some(CACHE));
     match &ended.outcome {
         super::BuildOutcome::Succeeded => {}
         stopped @ (super::BuildOutcome::TimedOut
@@ -1692,17 +1773,34 @@ async fn build_once(
             );
             return Err(Stopped {
                 error: stop_error(stopped, limits),
-                by_the_store: crates.is_some() && !time_or_memory,
+                by: with_store.or(with_target).filter(|_| !time_or_memory),
             });
         }
         super::BuildOutcome::Failed { step, code } => {
             let len = std::fs::metadata(log_path).map_or(0, |m| m.len());
             let tail = super::log_tail(log_path, 4096.min(len.saturating_sub(log_from)));
             let error = rust_failure(*step, *code, &tail, &ended.report);
+            // A compile that fails is the project's fault, but for a crate that
+            // writes into its own source, which it cannot with the store.
+            let by_the_store = with_store.is_some()
+                && error.code != ErrorCode::RestoreLockfileOutdated
+                && (*step == 0 || {
+                    let log_path = log_path.to_path_buf();
+                    two_phase::long(lease, move || says_refused(&log_path, log_from)).await?
+                });
+            // So may what an earlier build compiled be why, unless only the
+            // project's own crates failed.
+            let by_the_target = match target.filter(|target| target.taken.get()) {
+                Some(target) if (*step, *code) == (1, Some(CARGO_ERROR)) => {
+                    let (target, log_path) = (target.clone(), log_path.to_path_buf());
+                    two_phase::long(lease, move || !target.only_its_own_failed(&log_path)).await?
+                }
+                _ => false,
+            };
             return Err(Stopped {
-                by_the_store: crates.is_some()
-                    && *step == 0
-                    && error.code != ErrorCode::RestoreLockfileOutdated,
+                by: with_store
+                    .filter(|_| by_the_store)
+                    .or(with_target.filter(|_| by_the_target)),
                 error,
             });
         }
@@ -1778,6 +1876,75 @@ async fn build_once(
     phases.say(&binary_line)?;
 
     Ok(phases.finish(&builder.platform)?)
+}
+
+/// Whether the log of a build says that a file could not be written (D23): the
+/// crates of the store are on a read-only file system and belong to another
+/// user. The words are those of the C library and of Rust's own errors.
+fn says_refused(log: &Path, from: u64) -> bool {
+    const WORDS: [&str; 6] = [
+        "Read-only file system",
+        "os error 30)",
+        "ReadOnlyFilesystem",
+        "Permission denied",
+        "os error 13)",
+        "PermissionDenied",
+    ];
+    let mut found = false;
+    let _ = two_phase::for_each_line(log, from, |line| {
+        found |= WORDS.iter().any(|words| line.contains(words));
+    });
+    found
+}
+
+/// The status of a Cargo that ended with an error of its own.
+pub const CARGO_ERROR: i32 = 101;
+
+/// The names of the packages that the project itself holds: those of the
+/// lockfile without a source, but for a name that one with a source has too.
+fn own_packages(lock: &cargo_lock::CargoLock) -> BTreeSet<String> {
+    let (foreign, own): (Vec<_>, Vec<_>) =
+        (lock.packages.iter()).partition(|package| package.source.is_some());
+    let foreign: BTreeSet<&str> = foreign
+        .iter()
+        .map(|package| package.name.as_str())
+        .collect();
+    own.into_iter()
+        .filter(|package| !foreign.contains(package.name.as_str()))
+        .map(|package| package.name.clone())
+        .collect()
+}
+
+/// The package that Cargo says it could not compile, or whose build script
+/// failed, in a line of its output.
+fn failed_package(line: &str) -> Option<&str> {
+    const SAYS: [&str; 2] = [
+        "error: could not compile `",
+        "error: failed to run custom build command for `",
+    ];
+    let named = SAYS.iter().find_map(|says| line.strip_prefix(says))?;
+    named.split(['`', ' ']).next()
+}
+
+impl super::JobTarget {
+    /// Whether the log of a compile that Cargo ended with an error names the
+    /// project's own crates alone as those that failed (D28). Then what was
+    /// compiled is good for the next build. Another crate can fail for the
+    /// `target` directory: its build script may have written into its source,
+    /// which the next build has anew, and Cargo does not run it again.
+    ///
+    /// Hostile code writes the log too. A line it forges costs the directory
+    /// or one more build, or makes its own author's next build do the same.
+    pub fn only_its_own_failed(&self, log: &Path) -> bool {
+        let (mut own, mut others) = (false, false);
+        let read = two_phase::for_each_line(log, self.log_from, |line| {
+            if let Some(name) = failed_package(line) {
+                own |= self.own.contains(name);
+                others |= !self.own.contains(name);
+            }
+        });
+        read.is_ok() && own && !others
+    }
 }
 
 /// Whether the Cargo of a toolchain takes a file with `--config`.
@@ -1893,7 +2060,7 @@ pub fn rust_refused(kind: &str) -> Error {
 mod tests {
     use super::*;
     use crate::env::toolchain::tests::fake_toolchain;
-    use crate::env::{BuildSettings, Libc, Platform};
+    use crate::env::{BuildSettings, Libc};
     use openseat_types::paths::Layout;
     use std::path::PathBuf;
 
@@ -3347,6 +3514,7 @@ mod tests {
         let cache = JobCache {
             crates: Some("/real".into()),
             target_lasts: Flag::default(),
+            target: None,
         };
         let fetch = with_cache(fetch, &cache, Path::new("/seen"));
         assert_eq!(
@@ -3359,6 +3527,21 @@ mod tests {
                 .args
                 .ends_with(&["--config".to_owned(), "/seen/config.toml".to_owned()])
         );
+        // The helper is told the same, without a path.
+        for job in [&fetch, &compile] {
+            let start = job.rust.as_ref().unwrap();
+            assert_eq!(start.cache, Some(RustCache::ScratchAndCrates));
+        }
+        let vendored = JobCache {
+            crates: None,
+            ..cache
+        };
+        let plain = compile_job(&today, &dirs, settings, &log, 1).unwrap();
+        assert_eq!(plain.rust.as_ref().unwrap().cache, None);
+        let args = plain.steps.clone();
+        let compile = with_cache(plain, &vendored, Path::new("/seen"));
+        assert_eq!(compile.rust.unwrap().cache, Some(RustCache::Scratch));
+        assert_eq!(compile.steps, args);
     }
 
     #[test]
