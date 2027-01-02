@@ -9,7 +9,7 @@
 # - in an empty network namespace, so there is no address to connect to;
 # - with no extra groups, no capabilities and no way to get more rights, so
 #   neither `sudo` nor the socket of a container engine gives the network back;
-# - with an empty /run and /tmp, and no sight of the processes outside, which
+# - with a new /run and /tmp, and no sight of the processes outside, which
 #   could do it in its place;
 # - with everything read-only but /tmp and each DIR, so that no later step runs
 #   a file that it changed;
@@ -162,8 +162,8 @@ doors() {
   }
   # There are more sockets than the engine's: of the system's and of the
   # user's services.
-  [ -z "$(ls -A /run)" ] || {
-    echo "behind the wall: /run is not empty" >&2
+  [ -z "$(find /run ! -type d 2>&1)" ] || {
+    echo "behind the wall: there is something in /run" >&2
     bad=1
   }
   return "$bad"
