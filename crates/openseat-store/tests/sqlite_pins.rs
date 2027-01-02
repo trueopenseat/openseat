@@ -223,6 +223,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "a17f86e509e84094a79c0d29025ec84f063d2b37ccd8bc76c8eb253239329c0d",
     ),
     (
+        "migrations/sqlite/0043_cargo_caches.sql",
+        0,
+        "a1eedb437fa439f1992354812bcc7ffa712d187310746c0520a7903f8b8ced1d",
+    ),
+    (
         "src/sqlite/accounts.rs",
         66,
         "f431c017be4927ddd5a9ded36d10f540152a0baa8987dfc97ae32d74987ede2d",
@@ -236,6 +241,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "src/sqlite/backends.rs",
         32,
         "698924ec2b970b1ef0f2aed2cf802be35d4c23ea54197a79dab91c432a091433",
+    ),
+    (
+        "src/sqlite/cargo_caches.rs",
+        3,
+        "1f4dfdb4c3f66eab88e3da3b9f304a585c55bea750d17809192b129c1e2a1589",
     ),
     (
         "src/sqlite/copy.rs",
@@ -399,8 +409,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/spaces.rs",
-        99,
-        "13b123c907a7654d5ea68d4fd8a5c85d5dc25d40be05a3380a15f07537ee05fe",
+        101,
+        "cb8e304c47b763220e36b263f57f49b2c84261eacd251637a8c9a70d771cef20",
     ),
     (
         "src/sqlite/variants.rs",

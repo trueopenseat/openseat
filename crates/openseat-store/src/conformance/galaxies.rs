@@ -146,6 +146,7 @@ async fn everything(store: &HubStore, of: &Full) -> String {
             (
                 store.list_secrets(id).await.unwrap(),
                 store.generated_values(id).await.unwrap(),
+                store.cargo_cache_generation(id).await.unwrap(),
             ),
             store.space_hub(id).await.unwrap(),
             store.attachments(id).await.unwrap(),
@@ -223,6 +224,10 @@ async fn every_write(
     write!(
         "insert_generated_value_if_absent",
         store.insert_generated_value_if_absent(&super::generated::generated(id, "MADE", b"x"))
+    );
+    write!(
+        "next_cargo_cache_generation",
+        store.next_cargo_cache_generation(id)
     );
     // The space's title, settings and access of its own.
     let mut now = fresh().await;
@@ -1655,6 +1660,7 @@ pub async fn the_upgrade_changes_no_space(store: HubStore, reopen: impl AsyncFnO
     assert_eq!(
         made,
         [
+            "cargo_cache_generations",
             "galaxies",
             "galaxy_members",
             "galaxy_volumes",

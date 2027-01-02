@@ -916,6 +916,14 @@ pub const TABLES: &[TableSpec] = &[
         ],
     },
     TableSpec {
+        name: "cargo_cache_generations",
+        key: &["space_id"],
+        columns: &[
+            col("space_id", Text, true),
+            col("generation", Integer, false),
+        ],
+    },
+    TableSpec {
         name: "space_generated_values",
         key: &["space_id", "name"],
         columns: &[

@@ -9,7 +9,7 @@ use openseat_exec::Capabilities;
 use openseat_exec::backend::{Established, REUSED_FOR_RUNS};
 use openseat_exec::env::{elf, elixir_toolchain, toolchain};
 use openseat_types::config::{
-    BackendConfig, ElixirInterpreter, ElixirTool, HubConfig, Interpreter, Protection,
+    BackendConfig, CacheStrategy, ElixirInterpreter, ElixirTool, HubConfig, Interpreter, Protection,
 };
 use openseat_types::error::ErrorCode;
 use openseat_types::helper_protocol::{
@@ -3180,6 +3180,7 @@ async fn report_and_identity(
     .await;
     check_interpreters(&mut out, "r", &config.interpreters.r, &mut problems).await;
     check_rust(&mut out, &config.interpreters.rust, &mut problems).await;
+    check_cache(&mut out, config);
     let layout = config::layout(config);
     check_elixir(
         &mut out,
@@ -4096,6 +4097,28 @@ fn writable_by(path: &Path, who: &HubUser, directory: bool) -> Result<bool, Stri
     Ok(mode & 0o002 != 0 && !(directory && mode & 0o1000 != 0))
 }
 
+/// The `cache:` line, on a Hub that builds Rust or names a cache: which
+/// strategy is in effect, and for what.
+fn check_cache(out: &mut String, config: &HubConfig) {
+    if config.interpreters.rust.is_empty() && config.cache.is_default() {
+        return;
+    }
+    let strategy = config.cache.strategy.as_str();
+    let what = match config.cache.strategy {
+        CacheStrategy::None => {
+            "no build reuses what another one downloaded or compiled, only a finished environment"
+        }
+        // No Hub starts with it yet; the piece that turns it on says what it
+        // does.
+        CacheStrategy::Curated => "not in this release yet",
+    };
+    let _ = writeln!(
+        out,
+        "  cache: strategy `{strategy}`: {what}. `[cache]` is for Rust builds alone: those of \
+         Python, R and Elixir, and every build on a `process` backend, use `none`"
+    );
+}
+
 /// The line of `check` about `server.trusted_proxies`.
 fn trusted_proxies_line(config: &HubConfig) -> String {
     let ranges: Vec<String> = config
@@ -4546,6 +4569,23 @@ mod tests {
             "{one}"
         );
         assert!(one.contains("C linker:"), "{one}");
+        // What is in effect for the builds of this toolchain, and no promise.
+        let cache = |text: &str| -> Vec<String> {
+            let lines = text
+                .lines()
+                .filter(|l| l.trim_start().starts_with("cache:"));
+            lines.map(str::to_owned).collect()
+        };
+        assert_eq!(cache(&plain), Vec::<String>::new());
+        let said = cache(&one);
+        assert_eq!(said.len(), 1, "{one}");
+        for part in [
+            "strategy `none`",
+            "for Rust builds alone",
+            "every build on a `process` backend, use `none`",
+        ] {
+            assert!(said[0].contains(part), "{said:?}");
+        }
         assert!(one.contains("C library:"), "{one}");
 
         with.interpreters.rust.push(Interpreter {

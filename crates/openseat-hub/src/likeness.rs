@@ -13,7 +13,9 @@
 
 use crate::mounts::MountFacts;
 use openseat_secrets::Keys;
-use openseat_types::config::{GalaxiesConfig, HubConfig, IdRange, StorageConfig};
+use openseat_types::config::{
+    CACHE_STRATEGY, CacheStrategy, GalaxiesConfig, HubConfig, IdRange, StorageConfig,
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -114,6 +116,12 @@ fn items(
     // node with the defaults is like the older ones (D6).
     if !config.rust.is_default() {
         put("rust.binary", json(&config.rust));
+    }
+    // What a build may reuse (RS-22): one node that keeps what another says
+    // is never kept would make both wrong. Only when it is not `none`, as
+    // above.
+    if config.cache.strategy != CacheStrategy::None {
+        put(CACHE_STRATEGY, json(&config.cache.strategy));
     }
     volume_items(config, &mut put);
     // Whether a space is limited to one node is decided alike on every
@@ -426,6 +434,9 @@ fn rest_of_configuration(config: &HubConfig) -> String {
     if !config.elixir.is_default() {
         parts.push(part("elixir", &config.elixir, &[]));
     }
+    if !config.cache.is_default() {
+        parts.push(part("cache", &config.cache, &["strategy"]));
+    }
     serde_json::to_string(&parts).unwrap_or_default()
 }
 
@@ -722,6 +733,29 @@ mod tests {
                 assert_eq!(found, want, "{i} beside {j}");
             }
         }
+    }
+
+    /// At its defaults `[cache]` is in no item, so an upgraded node is like the
+    /// older ones. The strategy is enforced once it is not `none`; the size is
+    /// only shown.
+    #[test]
+    fn the_cache_strategy_is_enforced_and_its_default_adds_no_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::load_or_create(dir.path()).unwrap();
+        let kind = openseat_types::config::BackendKind::Systemd;
+        let plain = items_with(&keys, kind, |_| ());
+        assert!(!plain.contains_key("cache.strategy"));
+        let curated = items_with(&keys, kind, |c| c.cache.strategy = CacheStrategy::Curated);
+        assert_eq!(enforced_names(&curated, &plain), ["cache.strategy"]);
+        assert_eq!(enforced_names(&plain, &curated), ["cache.strategy"]);
+        let size = items_with(&keys, kind, |c| c.cache.max_size = ByteSize::from_mib(1));
+        let want = Difference {
+            item: "shown.configuration".to_owned(),
+            enforced: false,
+        };
+        assert_eq!(differences(&size, &plain), [want]);
+        let written = items(&config(), None, "p").remove("shown.configuration");
+        assert!(!written.unwrap().contains("cache\",{"));
     }
 
     /// At its defaults `[elixir]` is in no item, so an upgraded node is like

@@ -485,6 +485,19 @@ limit.
 The helper reads this table when it starts, so a change takes effect when the
 helper is restarted.
 
+## `[cache]`
+
+What one build may reuse of another. The table is optional and is for Rust
+builds alone: those of Python, R and Elixir, and every build on a `process`
+backend, use `none`.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `strategy` | `"none"` | `"none"` | `none`: a build reuses nothing that another one downloaded or compiled. A finished environment is used again when nothing it was built from has changed. No other strategy is in this release, and any other value is refused at start. |
+| `max_size` | size | `"20GiB"` | The most a cache may take on the disk. It has no effect with `none`. |
+
+`openseat-hub check` shows the strategy that is in effect.
+
 ## `[builds.elixir]`
 
 The limits of an Elixir build, which has two steps: fetching the packages,

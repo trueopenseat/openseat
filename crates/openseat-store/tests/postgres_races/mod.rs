@@ -11,8 +11,9 @@ use openseat_store::model::{
 };
 use openseat_store::postgres::{PgStore, Point};
 use openseat_store::repo::{
-    AddressRepo, BackendRepo, DeploymentRepo, ForeignBundleRepo, GalaxyRepo, GeneratedRepo,
-    HookRepo, IntegrationRepo, MailRepo, RunRepo, SessionRepo, SpaceRepo, UserRepo, VolumeRepo,
+    AddressRepo, BackendRepo, CargoCacheRepo, DeploymentRepo, ForeignBundleRepo, GalaxyRepo,
+    GeneratedRepo, HookRepo, IntegrationRepo, MailRepo, RunRepo, SessionRepo, SpaceRepo, UserRepo,
+    VolumeRepo,
 };
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::id::{ForeignBundleId, VolumeId};
@@ -442,6 +443,66 @@ async fn a_value_and_the_delete_of_its_space_wait_for_each_other() {
             assert_eq!(stored, Err(StoreError::InUse));
         }
         assert_eq!(store.list_all_generated_values().await.unwrap(), []);
+    })
+    .await;
+}
+
+/// Two connections empty the cache of one space at once: the second waits
+/// for the first and answers the number after it. The row alone does that
+/// too, without the space's guard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_connections_that_start_a_generation_get_two() {
+    both_ways(|store, guarded| async move {
+        let (_, space) = owner_and_space(&store).await;
+        if !guarded {
+            store.without_guard("next_cargo_cache_generation");
+        }
+        let (a, b) = (store.clone(), store.clone());
+        let (x, y, waited) = race(
+            &store,
+            "next_cargo_cache_generation",
+            Point::BeforeCommit,
+            async move { a.next_cargo_cache_generation(space.id).await },
+            async move { b.next_cargo_cache_generation(space.id).await },
+        )
+        .await;
+        assert!(waited);
+        assert_eq!((x, y), (Ok(1), Ok(2)));
+        assert_eq!(store.cargo_cache_generation(space.id).await, Ok(2));
+    })
+    .await;
+}
+
+/// The cache of a space is emptied while the space is deleted, held once
+/// this table's row is deleted and before the space is: statement 25. No
+/// generation is left without its space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_generation_and_the_delete_of_its_space_wait_for_each_other() {
+    both_ways(|store, guarded| async move {
+        if !guarded {
+            store.without_guard("next_cargo_cache_generation");
+        }
+        let (_, space) = owner_and_space(&store).await;
+        let (id, revision) = (space.id, space.revision);
+        let (a, b) = (store.clone(), store.clone());
+        let (deleted, started, waited) = race(
+            &store,
+            "delete_space",
+            Point::AfterStatement(25),
+            async move { a.delete_space(id, revision).await },
+            async move { b.next_cargo_cache_generation(id).await },
+        )
+        .await;
+        assert!(waited);
+        assert_eq!(deleted, Ok(()));
+        let want = if guarded {
+            StoreError::NotFound
+        } else {
+            // It read the space before it was gone; the reference refuses.
+            StoreError::InUse
+        };
+        assert_eq!(started, Err(want));
+        assert_eq!(store.cargo_cache_generation(id).await, Ok(0));
     })
     .await;
 }

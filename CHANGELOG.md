@@ -9,6 +9,17 @@ evaluation and development on a machine where every publisher is trusted.
 See the status in [docs/status.md](./docs/status.md) and the known
 limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
+### Groundwork for a cache of Rust builds
+
+- The configuration has the optional table `[cache]` with `strategy` and
+  `max_size`. The only strategy in this release is `none`, the default, and
+  nothing changes: any other is refused at start. `openseat-hub check` shows the
+  strategy on a Hub that lists a Rust toolchain. See
+  [docs/configuration.md](./docs/configuration.md#cache).
+- Migration 43 adds the table `cargo_cache_generations`, which stays empty for
+  now. See
+  [docs/upgrade.md](./docs/upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-52e2).
+
 ### Galaxies can be turned off
 
 - `galaxies.enabled = false` in the Hub's configuration turns galaxies off. The
