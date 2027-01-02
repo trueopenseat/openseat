@@ -396,10 +396,13 @@ function programWords(program, interpreter) {
         case "elixir":
             return "Elixir " + (program.elixir ?? "of a version that is not known") + (program.otp ? ", Erlang/OTP " + program.otp : "");
         case "uploaded":
-            return "An uploaded program";
+            return "Uploaded program";
         default:
             return interpreter ?? "";
     }
+}
+function uploadedHash(program) {
+    return program?.kind === "uploaded" ? visible(cut(program.sha256 ?? "", 64)) : "";
 }
 const TROUBLESHOOTING = "https://trueopenseat.github.io/openseat/dev/reference/troubleshooting/#";
 const CODE_FORM = /^[a-z0-9_]{1,40}\.[a-z0-9_]{1,40}$/;
@@ -1398,7 +1401,11 @@ async function latestLines(mine, holder, name) {
 }
 async function statusTab(mine, body, space, name) {
     const more = space.my_permissions?.some((perm) => perm !== "space.open" && perm !== "space.runs.read");
-    const running = card("Running now", null, h("dl", null, ...fact("Version", space.active_version === null ? "None" : String(space.active_version)), ...fact("State", words(space.state)), ...fact("Type", space.type === "" ? "None yet" : bdi(space.type)), ...fact("Title", space.title === null ? "None" : bdi(space.title)), ...fact("Last changed", whenShort(space.updated_at))));
+    const uploaded = h("div", null);
+    if (space.active_version !== null && can(space, "space.deployments.read")) {
+        void uploadedNote(mine, uploaded, space);
+    }
+    const running = card("Running now", null, h("dl", null, ...fact("Version", space.active_version === null ? "None" : String(space.active_version)), ...fact("State", words(space.state)), ...fact("Type", space.type === "" ? "None yet" : bdi(space.type)), ...fact("Title", space.title === null ? "None" : bdi(space.title)), ...fact("Last changed", whenShort(space.updated_at))), uploaded);
     const access = card("Who can open it", null, h("dl", null, ...fact("Visible to", words(space.visibility)), ...fact("Owner", ownerOf(space)), ...fact("Your role", space.my_role ? words(space.my_role) : more ? "By permissions" : "None"), ...(space.mounts?.[0] ? fact("Volumes it uses", h("ul", null, ...space.mounts.map((m) => h("li", null, bdi(m.volume), ": ", mountWords(m))))) : [])));
     if (!can(space, "space.logs.read")) {
         mount(body, h("div", { class: "g" }, card("Instances", null, h("p", { class: "quiet" }, notLet("see its instances"))), h("div", null, running, access)));
@@ -1416,7 +1423,7 @@ async function statusTab(mine, body, space, name) {
             return;
         }
         const rows = itemsOf(answer);
-        mount(count, String(rows.length) + " running");
+        mount(count, instanceCounts(rows));
         if (rows.length === 0) {
             mount(instances, emptyState("No instance runs.", ...(space.active_version !== null ? ["One starts on the next request."] : deployLineFor(space))));
             return;
@@ -1429,6 +1436,16 @@ async function statusTab(mine, body, space, name) {
             stopped(instances, e);
         }
     }
+}
+function instanceCounts(rows) {
+    const known = ["starting", "draining", "stopping", "exited", "crashed", "lost"];
+    const others = new Set([...known, ...rows.map((i) => i.state)]);
+    others.delete("ready");
+    const of = (state) => rows.filter((i) => i.state === state).length;
+    return [
+        String(of("ready")) + " running",
+        ...[...others].filter((state) => of(state) > 0).map((state) => String(of(state)) + " " + words(state)),
+    ].join(", ");
 }
 function podsTable(rows) {
     const withPod = rows.filter((i) => i.pod !== undefined);
@@ -1454,6 +1471,30 @@ function podsTable(rows) {
         return cells;
     })));
 }
+function programCell(v) {
+    const words = bdi(programWords(v.program, v.interpreter_version));
+    const hash = uploadedHash(v.program);
+    if (hash === "") {
+        return words;
+    }
+    const whole = "SHA-256 " + hash;
+    return h("span", { title: whole }, words, " ", h("span", { "aria-hidden": "true" }, h("code", null, cut(hash, 12))), h("span", { class: "visually-hidden" }, whole));
+}
+async function uploadedNote(mine, holder, space) {
+    let note = "Where the program of this version came from could not be read.";
+    try {
+        const answer = await call("/api/v1/spaces/" + encodeURIComponent(space.name) + "/versions?limit=200");
+        const now = answer.items.find((v) => v.number === space.active_version);
+        if (now !== undefined) {
+            note = now.program?.kind === "uploaded" ? "The program that " + (space.kind === "job" ? "runs" : "serves") + " was uploaded. The Hub did not build it." : "";
+        }
+    }
+    catch {
+    }
+    if (!stale(mine) && note !== "") {
+        mount(holder, h("p", { class: "quiet" }, note));
+    }
+}
 async function versionsTab(mine, body, space, name) {
     const at = route("spaces", name, "versions");
     mount(body, h("h2", null, "Versions"), h("p", { "aria-busy": "true" }, "Loading."));
@@ -1474,7 +1515,7 @@ async function versionsTab(mine, body, space, name) {
                 when(v.created_at),
                 words(v.trigger),
                 v.source ? bdi(sourceText(v.source)) : "",
-                bdi(programWords(v.program, v.interpreter_version)),
+                programCell(v),
                 change && !v.active && !v.not_understood
                     ? on(h("button", { type: "button", "aria-label": "Roll back to version " + String(v.number) }, "Roll back"), {
                         click: () => {

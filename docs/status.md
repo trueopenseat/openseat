@@ -94,6 +94,11 @@ from source, or build the package yourself.
     ([docs/schedules.md](./schedules.md)). Tested with a clock the
     tests move: a Hub stopped across firings, a clock set forward and back,
     clock changes, and two schedulers on one database. One Hub node only.
+*   **Rust applications work, as web services and as scripts.** The Hub builds
+    a project from `Cargo.lock` on a `systemd` or `process` backend, or runs a
+    finished program where the operator allows it
+    ([docs/content-types.md](./content-types.md#rust)). Tested with axum and
+    with programs that have no dependencies.
 *   **Elixir applications work: Phoenix, LiveView and Plug.** The Hub builds
     a project from `mix.lock` on a `systemd` or `process` backend, can change
     its database before a new version starts, and gives it the key of its

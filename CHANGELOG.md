@@ -9,6 +9,23 @@ evaluation and development on a machine where every publisher is trusted.
 See the status in [docs/status.md](./docs/status.md) and the known
 limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
+### Rust in the dashboard and the documents
+
+- The dashboard shows an uploaded program in the list of versions with the
+  beginning of its SHA-256, and says on the Overview of a space when the program
+  that serves, or runs, was uploaded. See
+  [docs/dashboard.md](./docs/dashboard.md#versions-and-rolling-back).
+- The documents have a first example for `rust` and for `script-rust`, how to
+  install a toolchain, what a build may reach, and which C library an uploaded
+  program needs on which server.
+
+- The Overview of a space counts only the instances that run. It names the
+  others by their state, for example "1 running, 1 exited".
+- In a low window the dashboard's sidebar scrolls. Its name no longer lies over
+  the first link.
+- The log of a deployment names the uploaded program of an environment, and the
+  version of Erlang/OTP beside that of Elixir.
+
 ### Galaxies can be turned off
 
 - `galaxies.enabled = false` in the Hub's configuration turns galaxies off. The

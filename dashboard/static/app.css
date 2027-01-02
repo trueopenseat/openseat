@@ -38,6 +38,8 @@ h1[tabindex="-1"]:focus-visible, h2[tabindex="-1"]:focus-visible, h3[tabindex="-
   display: flex; flex-direction: column; gap: 22px;
   position: sticky; top: 0; height: 100vh; height: 100dvh; overflow-y: auto;
 }
+/* In a low window the sidebar scrolls: no part of it shrinks under the next. */
+.side > * { flex: none; }
 .side a { color: inherit; text-decoration: none; }
 .wordmark { display: block; padding: 0 10px; line-height: 1.15; }
 .wordmark-name { display: block; font: 700 21px var(--os-serif); color: var(--os-side-strong); }
@@ -241,7 +243,7 @@ summary { cursor: pointer; font-weight: 560; min-height: 24px; }
   .app { display: block; }
   .side { position: sticky; top: 0; z-index: 2; height: auto; flex-direction: row; align-items: center; gap: 6px; padding: 10px 12px; overflow-x: auto; overflow-y: hidden; }
   .side .label, .wordmark-ipa, .wordmark .product, .who .name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; padding: 0; }
-  .side > *, .side nav, .side a, .me, .who { flex: none; }
+  .side nav, .side a, .me, .who { flex: none; }
   .wordmark { padding: 0 8px 0 4px; }
   .wordmark-name { font-size: 19px; }
   .side nav, .me { flex-direction: row; margin-top: 0; }

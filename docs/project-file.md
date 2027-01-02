@@ -96,9 +96,10 @@ value is text. See [content-types.md](./content-types.md) for the keys of
 each type. Write a version in quotes: `python = "3.13"`, not `python = 3.13`.
 The R types take `r = "4.3"` in the same way.
 
-The types `rust` and `script-rust` build the program from source. With
-`binary = "dist/hello"` the bundle brings the finished program instead, where
-the operator allows it: see [content-types.md](./content-types.md#rust).
+The types `rust` and `script-rust` build the program from source: a project
+with one program needs no setting. With `binary = "dist/hello"` the bundle
+brings the finished program instead, where the operator allows it: see
+[content-types.md](./content-types.md#rust).
 
 The type `elixir` takes the version of Elixir, the release, the task for the
 assets, the function that changes the database and a health path: see [content-types.md](./content-types.md#elixir).

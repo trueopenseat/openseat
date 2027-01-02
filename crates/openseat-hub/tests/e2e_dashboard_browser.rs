@@ -2382,6 +2382,15 @@ fn the_dashboard_has_its_name_its_wordmark_and_a_title_for_each_screen() {
     assert_eq!(narrow["ipa_label"], "pronounced open seat", "{seen}");
     assert_eq!(narrow["product_width"], 1.0, "{seen}");
     assert_eq!(narrow["overflow"], 0, "{seen}");
+    // The administrator's whole menu: 3 links, 10 of the administration and 2
+    // of the account. In a low window the sidebar scrolls.
+    for height in ["800", "600"] {
+        let sidebar = &seen["sidebar"][height];
+        assert_eq!(sidebar["links"], 15, "{height}: {seen:#}");
+        assert_eq!(sidebar["over"], json!([]), "{height}: {seen:#}");
+        assert_eq!(sidebar["end"], true, "{height}: {seen:#}");
+        assert_eq!(sidebar["sideways"], 0, "{height}: {seen:#}");
+    }
     // The one thing the browser objected to: the Hub's 404 for the space whose
     // name is a control character, which the page asked for and showed.
     complaints_are(&seen, vec![refused("404 (Not Found)")]);
@@ -2958,6 +2967,119 @@ fn a_deployment_shows_its_migration_and_is_cancelled_while_the_hub_would() {
     assert_eq!(cell("runs", 1, 1), "eclipsed", "{seen:#}");
     assert_eq!(seen["run"]["buttons"], json!([]), "{seen:#}");
     complaints_are(&seen, vec![refused("503 (Service Unavailable)"); 2]);
+}
+
+/// RS7: a version whose program its publisher uploaded says so, beside the ones
+/// that run with an interpreter or that the Hub built.
+#[test]
+fn a_version_shows_an_uploaded_program() {
+    if skipped() {
+        return;
+    }
+    let seen = shell("programs");
+    let sha = format!("0123456789ab{}", "c".repeat(52));
+    let marked = "<b onclick=\"x\">bold</b>";
+    let rows = seen["rows"].as_array().unwrap();
+    for (row, short, whole) in [(0, "<b onclick=\"", marked), (1, "0123456789ab", &*sha)] {
+        let row = &rows[row];
+        assert_eq!(
+            row["seen"],
+            format!("Uploaded program {short}…"),
+            "{seen:#}"
+        );
+        assert_eq!(
+            row["read"],
+            format!("Uploaded program SHA-256 {whole}"),
+            "{seen:#}"
+        );
+        assert_eq!(
+            row["titles"],
+            json!([format!("SHA-256 {whole}")]),
+            "{seen:#}"
+        );
+    }
+    for (row, says) in [
+        (2, "Rust 1.97.0"),
+        (3, "Elixir 1.18.4, Erlang/OTP 27.3.4"),
+        (4, "3.13.1"),
+    ] {
+        assert_eq!(rows[row]["seen"], says, "{seen:#}");
+        assert_eq!(rows[row]["read"], says, "{seen:#}");
+        assert_eq!(rows[row]["titles"], json!([]), "{seen:#}");
+    }
+    for row in rows {
+        // The hash is text, and the marker offers no action.
+        assert_eq!(row["bold"], 0, "{seen:#}");
+        assert_eq!(row["controls"], 0, "{seen:#}");
+    }
+
+    const BUILT_ELSEWHERE: &str = "was uploaded. The Hub did not build it.";
+    const UNREAD: &str = "Where the program of this version came from could not be read.";
+    let text = |key: &str| seen[key]["text"].as_str().unwrap().to_owned();
+    assert!(
+        text("serves_uploaded").contains(&format!("The program that serves {BUILT_ELSEWHERE}")),
+        "{seen:#}"
+    );
+    assert!(
+        text("runs_uploaded").contains(&format!("The program that runs {BUILT_ELSEWHERE}")),
+        "{seen:#}"
+    );
+    for key in ["serves_built", "serves_interpreter", "nothing", "unread"] {
+        assert!(!text(key).contains("uploaded"), "{key}: {seen:#}");
+        assert_eq!(
+            text(key).contains(UNREAD),
+            key == "unread",
+            "{key}: {seen:#}"
+        );
+    }
+    assert_eq!(seen["nothing"]["asked"], 0, "{seen:#}");
+    complaints_are(&seen, vec![refused("503 (Service Unavailable)")]);
+}
+
+#[test]
+fn the_overview_counts_only_the_instances_that_run() {
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    hub.add_space("report", "alice", Visibility::Private, None, "static", 1);
+    // Every state of the API, one this dashboard does not know, and none.
+    let cases: [(&[&str], &str); 6] = [
+        (
+            &[
+                "exited", "ready", "lost", "starting", "draining", "ready", "crashed", "stopping",
+                "exited",
+            ],
+            "2 running, 1 starting, 1 draining, 1 stopping, 2 exited, 1 crashed, 1 lost",
+        ),
+        (&["ready"], "1 running"),
+        (&["ready", "exited"], "1 running, 1 exited"),
+        (&["exited", "exited"], "0 running, 2 exited"),
+        (&["at_rest", "ready"], "1 running, 1 at rest"),
+        (&[], "0 running"),
+    ];
+    let seen = drive(
+        "dashboard_shell.cjs",
+        &json!({
+            "part": "instances",
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "cookie": alice.cookie,
+            "space": "report",
+            "states": cases.iter().map(|(states, _)| states).collect::<Vec<_>>(),
+        }),
+        String::new,
+    );
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    for (n, (states, says)) in cases.iter().enumerate() {
+        let card = &seen["counts"][n];
+        assert_eq!(card["says"], *says, "{seen:#}");
+        assert_eq!(card["rows"].as_array().unwrap().len(), states.len());
+        assert_eq!(card["none"], states.is_empty(), "{seen:#}");
+    }
+    complaints_are(&seen, Vec::new());
 }
 
 #[test]

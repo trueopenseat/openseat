@@ -507,6 +507,7 @@ async fn an_uploaded_program_is_checked_copied_and_put_into_service() {
             "{log}"
         );
         assert!(log.contains(&sha256(&program)), "{log}");
+        assert!(log.contains(" with the uploaded program `hello`"), "{log}");
         // The node reports nothing it lacks, and a Hub that starts now
         // starts the program again.
         hub.deployer.converge(space).await;
