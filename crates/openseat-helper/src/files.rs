@@ -780,28 +780,316 @@ fn hand_over_dir(
                 set_mode(&file, name, modes.file(stat.st_mode))?;
             }
             FileType::Symlink => {
-                // The link itself changes owner; what it points to is not
-                // looked at.
-                let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-                let link = rustix::fs::openat(dir, name, flags, Mode::empty())
-                    .map_err(|e| failed("open", name, e))?;
-                if file_type(&stat_fd(&link)?) != FileType::Symlink {
-                    return Err(refused(name, "was swapped for something else"));
-                }
-                rustix::fs::chownat(
-                    &link,
-                    "",
-                    Some(Uid::from_raw(owner.uid)),
-                    Some(Gid::from_raw(owner.gid)),
-                    AtFlags::EMPTY_PATH,
-                )
-                .map_err(|e| failed("change the owner of", name, e))?;
+                give_link(dir, name, owner)?;
             }
             _ => return Err(refused(name, "is a socket, a pipe or a device")),
         }
         *changed += 1;
     }
     Ok(())
+}
+
+/// Gives a link to `owner`. The link itself changes owner; what it points to
+/// is not looked at.
+fn give_link(dir: BorrowedFd<'_>, name: &OsStr, owner: Owner) -> Result<()> {
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let link =
+        rustix::fs::openat(dir, name, flags, Mode::empty()).map_err(|e| failed("open", name, e))?;
+    if file_type(&stat_fd(&link)?) != FileType::Symlink {
+        return Err(refused(name, "was swapped for something else"));
+    }
+    rustix::fs::chownat(
+        &link,
+        "",
+        Some(Uid::from_raw(owner.uid)),
+        Some(Gid::from_raw(owner.gid)),
+        AtFlags::EMPTY_PATH,
+    )
+    .map_err(|e| failed("change the owner of", name, e))
+}
+
+/// What a tree may hold that is handed back with [`hand_back`].
+#[derive(Clone, Copy, Debug)]
+pub struct BackLimits {
+    pub bytes: u64,
+    pub entries: u64,
+}
+
+/// Gives the tree `name` inside `parent`, which the user `from` wrote, to
+/// `owner`, and returns how many entries it has. Modes stay, except that the
+/// new owner can read and write.
+///
+/// As [`hand_over`], but a file with a second hard link becomes a copy in
+/// its place, because Cargo links the program it built to a second name. The
+/// other name, which may lie outside the tree, keeps the file. Everything in
+/// the tree must belong to `from`, and the tree may not pass `limits`. A
+/// refusal can leave the tree partly changed; the caller does not use it.
+///
+/// Whoever could write to the tree must have been stopped first.
+pub fn hand_back(
+    parent: impl AsFd,
+    name: &OsStr,
+    from: Owner,
+    owner: Owner,
+    limits: BackLimits,
+) -> Result<u64> {
+    let top = open_dir(parent, name)?;
+    let stat = stat_fd(&top)?;
+    let mut back = Back {
+        device: stat.st_dev,
+        from,
+        owner,
+        bytes: 0,
+        entries: 0,
+        limits,
+    };
+    back.count(name, &stat)?;
+    back.dir(top.as_fd(), 0)?;
+    set_owner(&top, name, owner)?;
+    set_mode(&top, name, Modes::OwnerWritable.dir(stat.st_mode))?;
+    Ok(back.entries)
+}
+
+/// One [`hand_back`].
+struct Back {
+    device: u64,
+    from: Owner,
+    owner: Owner,
+    bytes: u64,
+    entries: u64,
+    limits: BackLimits,
+}
+
+impl Back {
+    /// Counts one entry, which must be the build's.
+    fn count(&mut self, name: &OsStr, stat: &Stat) -> Result<()> {
+        if stat.st_uid != self.from.uid {
+            return Err(refused(name, "does not belong to the build's user"));
+        }
+        // What it has on the disk, or what a copy of it would take.
+        let size = match file_type(stat) {
+            FileType::RegularFile if stat.st_nlink > 1 => stat.st_size,
+            _ => stat.st_blocks.saturating_mul(512),
+        };
+        self.bytes = self
+            .bytes
+            .saturating_add(u64::try_from(size).unwrap_or(u64::MAX));
+        self.entries += 1;
+        if self.bytes > self.limits.bytes || self.entries > self.limits.entries {
+            return Err(FileError::Refused(format!(
+                "the tree is larger than {} bytes or {} entries",
+                self.limits.bytes, self.limits.entries
+            )));
+        }
+        Ok(())
+    }
+
+    fn dir(&mut self, dir: BorrowedFd<'_>, depth: usize) -> Result<()> {
+        if depth >= MAX_HAND_OVER_DEPTH {
+            return Err(FileError::Refused(format!(
+                "the tree is deeper than {MAX_HAND_OVER_DEPTH} directories"
+            )));
+        }
+        for name in names(dir, usize::MAX)? {
+            let name = name.as_os_str();
+            let Some(hint) = stat_at(dir, name)? else {
+                return Err(refused(
+                    name,
+                    "disappeared: the tree is still being changed",
+                ));
+            };
+            match file_type(&hint) {
+                FileType::Directory => {
+                    let child = open_dir(dir, name)?;
+                    let stat = stat_fd(&child)?;
+                    if stat.st_dev != self.device {
+                        return Err(refused(name, "is a mount point"));
+                    }
+                    self.count(name, &stat)?;
+                    self.dir(child.as_fd(), depth + 1)?;
+                    set_owner(&child, name, self.owner)?;
+                    set_mode(&child, name, Modes::OwnerWritable.dir(stat.st_mode))?;
+                }
+                FileType::RegularFile => {
+                    let file = open_plain(dir, name)?;
+                    let stat = stat_fd(&file)?;
+                    if stat.st_mode & 0o6000 != 0 {
+                        return Err(refused(name, "has a set-user-id or set-group-id bit"));
+                    }
+                    self.count(name, &stat)?;
+                    let mode = Modes::OwnerWritable.file(stat.st_mode);
+                    if stat.st_nlink > 1 {
+                        self.copy_in_place(dir, name, file, &stat, mode)?;
+                    } else {
+                        set_owner(&file, name, self.owner)?;
+                        set_mode(&file, name, mode)?;
+                    }
+                }
+                FileType::Symlink => {
+                    self.count(name, &hint)?;
+                    give_link(dir, name, self.owner)?;
+                }
+                _ => return Err(refused(name, "is a socket, a pipe or a device")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts a copy of `file` in the place of its name, with its times, which
+    /// say to Cargo that nothing changed.
+    fn copy_in_place(
+        &self,
+        dir: BorrowedFd<'_>,
+        name: &OsStr,
+        file: OwnedFd,
+        stat: &Stat,
+        mode: u32,
+    ) -> Result<()> {
+        let size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
+        let temporary = openseat_shim::walk::removing_name();
+        let made = || {
+            let copy = copy_to_new(file, dir, temporary.as_ref(), size, self.owner, mode)?;
+            rustix::fs::futimens(
+                &copy,
+                &rustix::fs::Timestamps {
+                    last_access: rustix::fs::Timespec {
+                        tv_sec: stat.st_atime,
+                        tv_nsec: stat.st_atime_nsec as _,
+                    },
+                    last_modification: rustix::fs::Timespec {
+                        tv_sec: stat.st_mtime,
+                        tv_nsec: stat.st_mtime_nsec as _,
+                    },
+                },
+            )
+            .map_err(|e| failed("set the times of", name, e))?;
+            rustix::fs::renameat(dir, &temporary, dir, name).map_err(|e| failed("replace", name, e))
+        };
+        made().inspect_err(|_| {
+            let _ = rustix::fs::unlinkat(dir, &temporary, AtFlags::empty());
+        })
+    }
+}
+
+/// Opens the regular file `name` inside `dir` for reading. A link and
+/// anything else are refused.
+fn open_plain(dir: BorrowedFd<'_>, name: &OsStr) -> Result<OwnedFd> {
+    // `NONBLOCK`, so that a pipe swapped in cannot hold the helper.
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let file = rustix::fs::openat(dir, name, flags, Mode::empty()).map_err(|e| match e {
+        Errno::LOOP => refused(name, "is a link"),
+        e => failed("open", name, e),
+    })?;
+    if file_type(&stat_fd(&file)?) != FileType::RegularFile {
+        return Err(refused(name, "is not a regular file"));
+    }
+    Ok(file)
+}
+
+/// Copies the `size` bytes of `file` to the new file `name` of `dir`, of this
+/// owner and mode. Refused when the disk has no room for it, before the part
+/// that is kept for root is touched, and when the file is of another size.
+fn copy_to_new(
+    file: OwnedFd,
+    dir: BorrowedFd<'_>,
+    name: &OsStr,
+    size: u64,
+    owner: Owner,
+    mode: u32,
+) -> Result<OwnedFd> {
+    use std::io::Read;
+    let disk = rustix::fs::fstatvfs(dir).map_err(|e| failed("look at the disk of", name, e))?;
+    if disk.f_bavail.saturating_mul(disk.f_frsize) < size {
+        return Err(FileError::Failed(
+            "the disk has no room for a copy".to_owned(),
+        ));
+    }
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let copy = rustix::fs::openat(dir, name, flags, Mode::from_bits_truncate(0o600))
+        .map_err(|e| failed("create", name, e))?;
+    let mut copy = std::fs::File::from(copy);
+    let copied = std::io::copy(
+        &mut std::fs::File::from(file).take(size.saturating_add(1)),
+        &mut copy,
+    )
+    .map_err(|e| FileError::Failed(format!("cannot copy a file: {e}")))?;
+    if copied != size {
+        return Err(FileError::Refused(
+            "a file changed while it was copied".to_owned(),
+        ));
+    }
+    set_owner(&copy, name, owner)?;
+    set_mode(&copy, name, mode)?;
+    Ok(copy.into())
+}
+
+/// Copies the regular files that the user `from` wrote into `to`, as files of
+/// `owner`, mode 0600, named by a counter.
+#[derive(Debug)]
+pub struct PlainCopies<'a> {
+    pub to: BorrowedFd<'a>,
+    pub from: Owner,
+    pub owner: Owner,
+    /// How many files may still be copied, and how many were.
+    pub files_left: usize,
+    pub made: usize,
+    /// How many bytes may still be copied, and how many of one file.
+    pub bytes_left: u64,
+    pub file_bytes: u64,
+}
+
+impl PlainCopies<'_> {
+    /// Copies the files of `dir` whose names end with `suffix`. Everything
+    /// else is left: a link, a pipe, a file of another user or with a second
+    /// name, one that is too large, and what is past the count.
+    pub fn take(&mut self, dir: BorrowedFd<'_>, suffix: &str) -> Result<()> {
+        // Twice as many names as files: the rest may be something else, and a
+        // build can make any number.
+        for name in names(dir, self.files_left.saturating_mul(2))? {
+            let name = name.as_os_str();
+            if self.files_left == 0 {
+                return Ok(());
+            }
+            if !name.as_bytes().ends_with(suffix.as_bytes()) {
+                continue;
+            }
+            let Ok(file) = open_plain(dir, name) else {
+                continue;
+            };
+            let stat = stat_fd(&file)?;
+            let size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
+            if stat.st_uid != self.from.uid
+                || stat.st_nlink != 1
+                || size > self.file_bytes.min(self.bytes_left)
+            {
+                continue;
+            }
+            let number = self.made.to_string();
+            copy_to_new(file, self.to, number.as_ref(), size, self.owner, 0o600)?;
+            self.bytes_left -= size;
+            self.files_left -= 1;
+            self.made += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Moves the directory `name` of `from` into the place of `to_name` in `to`,
+/// in one step: where nothing is, or an empty directory. A link, a file and a
+/// directory with something in it are refused and stay.
+pub fn move_over_empty(
+    from: impl AsFd,
+    name: &OsStr,
+    to: impl AsFd,
+    to_name: &OsStr,
+) -> Result<()> {
+    rustix::fs::renameat(from, name, to, to_name).map_err(|e| match e {
+        Errno::NOTEMPTY | Errno::EXIST | Errno::NOTDIR => {
+            refused(to_name, "is there already and is not an empty directory")
+        }
+        e => failed("move the directory", name, e),
+    })
 }
 
 /// Opens the regular file `name` inside `dir` for reading and returns it

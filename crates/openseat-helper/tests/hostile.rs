@@ -25,8 +25,8 @@ use openseat_helper::volumes::{
 use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::{
     BuildPhase, DISK_LIMIT_STATUS, ElixirStart, HelperErrorCode, MAX_FRAME, Operation, Outcome,
-    PROTOCOL_VERSION, Procedure, Reply, Request, Response, RustPhase, RustStart, UnitInfo,
-    UnitState, encode_frame, read_frame,
+    PROTOCOL_VERSION, Procedure, Reply, Request, Response, RustCache, RustPhase, RustStart,
+    UnitInfo, UnitState, encode_frame, read_frame,
 };
 use openseat_types::id::{BuildId, BundleId, InstanceId, SpaceId, VolumeId};
 use openseat_types::paths::Prefix;
@@ -1965,6 +1965,7 @@ fn rust_start(
             default_features: true,
             profile: "release".into(),
             registry_credentials: Vec::new(),
+            cache: None,
         }),
     }
 }
@@ -2046,6 +2047,614 @@ fn a_rust_build_unit_takes_the_rust_limits_and_the_listed_toolchain() {
     let text = format!("{commands:?}");
     assert!(text.contains("watch-disk") && text.contains(&(7u64 << 30).to_string()));
     assert!(text.contains(&good.1.to_string_lossy().into_owned()));
+}
+
+/// A Rust build that was prepared, in a world that lists its toolchain, with
+/// what its phases need.
+struct RustBuild {
+    world: World,
+    toolchain: (PathBuf, PathBuf),
+    _tools: tempfile::TempDir,
+    build: BuildId,
+    key: String,
+    dir: PathBuf,
+    /// The build's user.
+    user: Owner,
+}
+
+impl RustBuild {
+    fn prepared() -> Self {
+        let tools = tempfile::tempdir().unwrap();
+        let toolchain = rust_toolchain(tools.path(), "rust-1.97.0", true);
+        let world = World::with(|policy| policy.interpreters.push(toolchain.1.clone()));
+        let (build, key, dir) = hub_build(&world, "Cargo.lock");
+        world.done(Operation::PrepareBuild {
+            build_id: build,
+            environment_key: key.clone(),
+        });
+        let uid = world.uid_of(&dir);
+        Self {
+            world,
+            toolchain,
+            _tools: tools,
+            build,
+            key,
+            dir,
+            user: Owner { uid, gid: uid },
+        }
+    }
+
+    /// Gives everything beneath `path` to the build's user, as if the build
+    /// had written it.
+    fn by_the_build(&self, path: &Path) {
+        for entry in walk(path) {
+            chown(&entry, self.user);
+        }
+    }
+
+    fn start(&self, phase: RustPhase, cache: Option<RustCache>) -> Operation {
+        let mut start = rust_start(self.build, &self.key, &self.dir, &self.toolchain, phase);
+        if let Operation::StartBuild {
+            rust: Some(rust), ..
+        } = &mut start
+        {
+            rust.cache = cache;
+        }
+        start
+    }
+
+    /// The Hub's directory of this build in the cache, with one file.
+    fn hub_crates(&self) -> PathBuf {
+        let dir = self
+            .world
+            .data
+            .join(format!("cache/cargo/crates/{}", self.build));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), "").unwrap();
+        for entry in walk(&self.world.data.join("cache")) {
+            chown(&entry, HUB);
+        }
+        dir
+    }
+
+    fn collect(&self) -> Operation {
+        Operation::CollectCrates {
+            build_id: self.build,
+        }
+    }
+
+    fn incoming(&self) -> PathBuf {
+        self.world
+            .data
+            .join(format!("cache/cargo/incoming/{}", self.build))
+    }
+
+    /// A `target` directory as Cargo leaves one: a program with two names.
+    fn compiled(&self) -> PathBuf {
+        let target = self.dir.join("target");
+        std::fs::create_dir_all(target.join("release/deps")).unwrap();
+        std::fs::write(target.join("release/deps/hello-1"), "program").unwrap();
+        chmod(&target.join("release/deps/hello-1"), 0o755);
+        std::fs::hard_link(
+            target.join("release/deps/hello-1"),
+            target.join("release/hello"),
+        )
+        .unwrap();
+        std::fs::write(target.join("release/deps/a.rlib"), "library").unwrap();
+        symlink("/etc/shadow", target.join("release/link")).unwrap();
+        self.by_the_build(&target);
+        target
+    }
+
+    fn slot(&self, space: SpaceId, slot: &str) -> PathBuf {
+        self.world
+            .data
+            .join(format!("cache/cargo/targets/{space}/{slot}"))
+    }
+}
+
+const MOVED: Reply = Reply::Target { moved: true };
+const NOT_MOVED: Reply = Reply::Target { moved: false };
+
+fn a_slot() -> String {
+    "5e".repeat(32)
+}
+
+fn take(build: BuildId, space: SpaceId) -> Operation {
+    Operation::TakeTarget {
+        build_id: build,
+        space_id: space,
+        slot: a_slot(),
+    }
+}
+
+fn keep(build: BuildId, space: SpaceId) -> Operation {
+    Operation::KeepTarget {
+        build_id: build,
+        space_id: space,
+        slot: a_slot(),
+    }
+}
+
+#[test]
+fn a_cached_rust_build_is_shown_the_hubs_own_crates_and_no_others() {
+    let rust = RustBuild::prepared();
+    let (world, build) = (&rust.world, rust.build);
+    let (_proxy_dir, _proxy) = hub_proxy(world, build);
+    let start = || rust.start(RustPhase::Fetch, Some(RustCache::ScratchAndCrates));
+    // None; a link; one that is someone else's.
+    world.refused(start(), NotFound, "cache");
+    let crates = rust.hub_crates();
+    let moved = crates.with_file_name("moved");
+    std::fs::rename(&crates, &moved).unwrap();
+    symlink(&world.victim.dir, &crates).unwrap();
+    world.refused(start(), Refused, "link");
+    std::fs::remove_file(&crates).unwrap();
+    std::fs::rename(&moved, &crates).unwrap();
+    chown(&crates, rust.user);
+    world.refused(start(), Refused, "does not belong to the Hub's user");
+    chown(&crates, HUB);
+    // And a link above it, which leads to the Hub's own directory.
+    let all = world.data.join("cache/cargo");
+    std::fs::rename(&all, world.data.join("cache/real")).unwrap();
+    symlink(world.data.join("cache/real"), &all).unwrap();
+    world.refused(start(), Refused, "link");
+    std::fs::remove_file(&all).unwrap();
+    std::fs::rename(world.data.join("cache/real"), &all).unwrap();
+    assert!(world.started().is_empty());
+
+    world.done(start());
+    let unit = &world.started()[0].unit;
+    let Some(Value::Binds(binds)) = unit.get("BindReadOnlyPaths") else {
+        panic!()
+    };
+    let shown: Vec<_> = binds
+        .iter()
+        .filter(|b| Path::new(&b.source).starts_with(&world.data))
+        .map(|b| (b.source.clone(), b.destination.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [(
+            crates.to_string_lossy().into_owned(),
+            "/openseat-build/crates"
+        )]
+    );
+    let Some(Value::Binds(binds)) = unit.get("BindPaths") else {
+        panic!()
+    };
+    let shown: Vec<_> = binds.iter().map(|b| b.destination.as_str()).collect();
+    let env = world.data.join("envs").join(&rust.key);
+    assert_eq!(shown, ["/openseat-build/scratch", &env.to_string_lossy()]);
+    // The unit's first program compares them by their real numbers.
+    let Some(Value::Exec(commands)) = unit.get("ExecStartEx") else {
+        panic!()
+    };
+    for (path, at) in [
+        (&rust.dir, "/openseat-build/scratch"),
+        (&crates, "/openseat-build/crates"),
+    ] {
+        let meta = std::fs::metadata(path).unwrap();
+        let expected = format!("{}:{}:{at}", meta.dev(), meta.ino());
+        assert!(commands[0].argv.contains(&expected), "{expected}");
+    }
+    world.victim.assert_untouched();
+}
+
+#[test]
+fn collected_crates_are_plain_files_of_the_scratch() {
+    let rust = RustBuild::prepared();
+    let world = &rust.world;
+    // Nothing was downloaded.
+    assert_eq!(world.done(rust.collect()), Reply::Done);
+    assert!(!rust.incoming().exists());
+
+    let cache = rust.dir.join("cargo-home/registry/cache");
+    let registry = cache.join("index.crates.io-1");
+    std::fs::create_dir_all(&registry).unwrap();
+    std::fs::create_dir(cache.join("private-2")).unwrap();
+    std::fs::write(registry.join("a-1.0.0.crate"), "a").unwrap();
+    std::fs::write(cache.join("private-2/b-1.0.0.crate"), "b").unwrap();
+    std::fs::write(registry.join("notes.txt"), "not an archive").unwrap();
+    // A second name of a file, in the scratch directory itself.
+    std::fs::write(rust.dir.join("project/x"), "x").unwrap();
+    std::fs::hard_link(rust.dir.join("project/x"), registry.join("hard.crate")).unwrap();
+    std::fs::create_dir(registry.join("dir.crate")).unwrap();
+    let pipe = registry.join("pipe.crate");
+    let status = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(status.unwrap().success());
+    let large = std::fs::File::create(registry.join("large.crate")).unwrap();
+    large.set_len((200 << 20) + 1).unwrap();
+    rust.by_the_build(&rust.dir.join("cargo-home"));
+    rust.by_the_build(&rust.dir.join("project"));
+    // Links to a file and to a directory outside, and a file of someone else.
+    symlink(&world.victim.file, registry.join("link.crate")).unwrap();
+    std::fs::write(rust.dir.join("project/y"), "linked").unwrap();
+    chown(&rust.dir.join("project/y"), rust.user);
+    symlink(rust.dir.join("project/y"), registry.join("own.crate")).unwrap();
+    symlink(&world.victim.dir, cache.join("linked-3")).unwrap();
+    std::fs::write(registry.join("root.crate"), "root's").unwrap();
+
+    // What an earlier request left goes.
+    std::fs::create_dir_all(rust.incoming()).unwrap();
+    std::fs::write(rust.incoming().join("7"), "old").unwrap();
+    for entry in walk(&world.data.join("cache")) {
+        chown(&entry, HUB);
+    }
+    world.done(rust.collect());
+    let mut held: Vec<_> = walk(&rust.incoming())
+        .into_iter()
+        .filter(|path| path.is_file())
+        .map(|path| {
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            assert_eq!((meta.uid(), meta.mode() & 0o7777), (HUB.uid, 0o600));
+            std::fs::read_to_string(&path).unwrap()
+        })
+        .collect();
+    held.sort();
+    assert_eq!(held, ["a", "b"]);
+    let meta = std::fs::metadata(rust.incoming()).unwrap();
+    assert_eq!((meta.uid(), meta.mode() & 0o7777), (HUB.uid, 0o700));
+    // The build's own files are as they were.
+    assert_eq!(world.uid_of(&registry.join("a-1.0.0.crate")), rust.user.uid);
+
+    // A link for a directory on the way, to one with an archive in it.
+    let real = rust.dir.join("cargo-home/registry/real");
+    std::fs::rename(&cache, &real).unwrap();
+    symlink(&real, &cache).unwrap();
+    world.refused(rust.collect(), Refused, "link");
+    std::fs::remove_file(&cache).unwrap();
+    std::fs::rename(&real, &cache).unwrap();
+
+    // While the unit runs, and for a directory that is the Hub's.
+    world.done(rust.start(RustPhase::Compile, None));
+    world.refused(rust.collect(), Refused, "still running");
+    let (other, _, _) = hub_build(world, "Cargo.lock");
+    world.refused(
+        Operation::CollectCrates { build_id: other },
+        Refused,
+        "does not belong to a user",
+    );
+    // A place in the cache that is a link is not written through.
+    world
+        .systemd
+        .set_state(&build_unit(rust.build), UnitState::Exited, Some(0));
+    std::fs::remove_dir_all(world.data.join("cache")).unwrap();
+    symlink(&world.victim.dir, world.data.join("cache")).unwrap();
+    world.refused(rust.collect(), Refused, "link");
+    world.victim.assert_untouched();
+}
+
+#[test]
+fn a_target_is_taken_once() {
+    let rust = RustBuild::prepared();
+    let (world, space) = (&rust.world, SpaceId::new());
+    let (build, key, dir) = hub_build(world, "Cargo.lock");
+    let target = dir.join("target");
+    std::fs::create_dir(&target).unwrap();
+    chown(&target, HUB);
+    // Nothing is kept.
+    assert_eq!(world.done(take(build, space)), NOT_MOVED);
+    let kept = rust.slot(space, &a_slot());
+    std::fs::create_dir_all(kept.join("release")).unwrap();
+    std::fs::write(kept.join("release/a"), "a").unwrap();
+    for entry in walk(&world.data.join("cache")) {
+        chown(&entry, HUB);
+    }
+    // Another space gets nothing, and a build that was prepared neither.
+    assert_eq!(world.done(take(build, SpaceId::new())), NOT_MOVED);
+    world.refused(
+        take(rust.build, space),
+        Refused,
+        "does not belong to the Hub's user",
+    );
+    // One with something in its place, or a link there, loses nothing.
+    std::fs::write(target.join("x"), "x").unwrap();
+    world.refused(take(build, space), Refused, "not an empty directory");
+    std::fs::remove_dir_all(&target).unwrap();
+    symlink(&world.victim.dir, &target).unwrap();
+    world.refused(take(build, space), Refused, "not an empty directory");
+    std::fs::remove_file(&target).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    assert!(kept.join("release/a").exists());
+
+    assert_eq!(world.done(take(build, space)), MOVED);
+    assert!(!kept.exists());
+    assert_eq!(std::fs::read(target.join("release/a")).unwrap(), b"a");
+    assert_eq!(world.done(take(build, space)), NOT_MOVED);
+    // `prepare_build` gives it to the build with the rest.
+    world.done(Operation::PrepareBuild {
+        build_id: build,
+        environment_key: key,
+    });
+    assert_eq!(
+        world.uid_of(&target.join("release/a")),
+        world.uid_of(&dir),
+        "the build cannot write to what it took"
+    );
+
+    // A slot that is a link, or someone else's directory, is not taken.
+    let (build, _, _) = hub_build(world, "Cargo.lock");
+    symlink(&world.victim.dir, &kept).unwrap();
+    world.refused(take(build, space), Refused, "link");
+    std::fs::remove_file(&kept).unwrap();
+    std::fs::create_dir(&kept).unwrap();
+    world.refused(
+        take(build, space),
+        Refused,
+        "does not belong to the Hub's user",
+    );
+    world.victim.assert_untouched();
+}
+
+#[test]
+fn a_slot_that_is_a_path_reaches_nothing() {
+    let rust = RustBuild::prepared();
+    let (world, space) = (&rust.world, SpaceId::new());
+    let (build, _, _) = hub_build(world, "Cargo.lock");
+    let kept = rust.slot(space, &a_slot());
+    std::fs::create_dir_all(&kept).unwrap();
+    for entry in walk(&world.data.join("cache")) {
+        chown(&entry, HUB);
+    }
+    rust.compiled();
+    for slot in [
+        format!("../{space}/{}", a_slot()),
+        "../".repeat(8),
+        "..".to_owned(),
+        String::new(),
+        "x".repeat(64),
+    ] {
+        let take = Operation::TakeTarget {
+            build_id: build,
+            space_id: space,
+            slot: slot.clone(),
+        };
+        world.refused(take, Invalid, "slot");
+        let keep = Operation::KeepTarget {
+            build_id: rust.build,
+            space_id: space,
+            slot,
+        };
+        world.refused(keep, Invalid, "slot");
+    }
+    let held = std::fs::read_dir(kept.parent().unwrap()).unwrap().count();
+    assert_eq!(held, 1);
+}
+
+#[test]
+fn a_target_comes_back_whole_and_the_hubs() {
+    let rust = RustBuild::prepared();
+    let (world, space) = (&rust.world, SpaceId::new());
+    let target = rust.compiled();
+    // A second name outside `target` keeps the build's file.
+    let outside = rust.dir.join("project/also");
+    std::fs::hard_link(target.join("release/deps/a.rlib"), &outside).unwrap();
+    let then = std::time::UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+    for name in ["release/hello", "release/deps/a.rlib"] {
+        let file = std::fs::File::options()
+            .write(true)
+            .open(target.join(name))
+            .unwrap();
+        file.set_modified(then).unwrap();
+    }
+    assert_eq!(world.done(keep(rust.build, space)), MOVED);
+    assert!(!target.exists());
+    let kept = rust.slot(space, &a_slot());
+    for (name, mode, content) in [
+        ("release/hello", 0o755, "program"),
+        ("release/deps/hello-1", 0o755, "program"),
+        ("release/deps/a.rlib", 0o644, "library"),
+    ] {
+        let meta = std::fs::metadata(kept.join(name)).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (HUB.uid, HUB.gid), "{name}");
+        assert_eq!((meta.mode() & 0o7777, meta.nlink()), (mode, 1), "{name}");
+        assert_eq!(meta.modified().unwrap(), then, "{name}");
+        assert_eq!(std::fs::read_to_string(kept.join(name)).unwrap(), content);
+    }
+    for entry in walk(&world.data.join("cache")) {
+        assert_eq!(world.uid_of(&entry), HUB.uid, "{}", entry.display());
+    }
+    assert_eq!(
+        std::fs::read_link(kept.join("release/link")).unwrap(),
+        Path::new("/etc/shadow")
+    );
+    assert_eq!(world.uid_of(&outside), rust.user.uid);
+    // Nobody but the Hub's user gets to any of it.
+    let mode = std::fs::metadata(kept.parent().unwrap()).unwrap().mode();
+    assert_eq!(mode & 0o7777, 0o700);
+    // No temporary name is left.
+    let names = |dir: &str| std::fs::read_dir(kept.join(dir)).unwrap().count();
+    assert_eq!((names("release"), names("release/deps")), (3, 2));
+
+    // A slot that has one keeps it, and the build's goes with the build.
+    let target = rust.compiled();
+    std::fs::write(target.join("release/deps/a.rlib"), "other").unwrap();
+    assert_eq!(world.done(keep(rust.build, space)), NOT_MOVED);
+    assert_eq!(
+        std::fs::read_to_string(kept.join("release/deps/a.rlib")).unwrap(),
+        "library"
+    );
+    world.done(Operation::RemoveBuild {
+        build_id: rust.build,
+        environment_key: rust.key.clone(),
+    });
+    assert!(!rust.dir.exists() && kept.exists());
+}
+
+#[test]
+fn a_target_is_not_kept_while_the_unit_runs_or_for_another_users_build() {
+    let rust = RustBuild::prepared();
+    let (world, space) = (&rust.world, SpaceId::new());
+    let target = rust.compiled();
+    world.done(rust.start(RustPhase::Compile, Some(RustCache::Scratch)));
+    world.refused(keep(rust.build, space), Refused, "still running");
+    world
+        .systemd
+        .set_state(&build_unit(rust.build), UnitState::Exited, Some(0));
+    // A build that was not prepared: its directory is the Hub's.
+    let (other, _, dir) = hub_build(world, "Cargo.lock");
+    std::fs::create_dir(dir.join("target")).unwrap();
+    world.refused(keep(other, space), Refused, "does not belong to a user");
+    // A file of another user in the tree.
+    chown(
+        &target.join("release/deps/a.rlib"),
+        Owner {
+            uid: rust.user.uid + 1,
+            gid: rust.user.gid + 1,
+        },
+    );
+    world.refused(
+        keep(rust.build, space),
+        Refused,
+        "does not belong to the build's user",
+    );
+    assert!(!rust.slot(space, &a_slot()).exists());
+    assert!(target.exists(), "what was refused went elsewhere");
+}
+
+#[test]
+fn a_tree_that_cannot_be_handed_back_leaves_no_slot() {
+    type Plant = Box<dyn Fn(&RustBuild, &Path)>;
+    let plant: Vec<(&str, Plant)> = vec![
+        (
+            "set-user-id",
+            Box::new(|rust, target| {
+                std::fs::write(target.join("suid"), b"x").unwrap();
+                chown(&target.join("suid"), rust.user);
+                chmod(&target.join("suid"), 0o4755);
+            }),
+        ),
+        (
+            "does not belong to the build's user",
+            Box::new(|rust, target| {
+                std::fs::hard_link(&rust.world.victim.file, target.join("hard")).unwrap();
+            }),
+        ),
+        (
+            "pipe",
+            Box::new(|_, target| {
+                let pipe = target.join("pipe");
+                let status = std::process::Command::new("mkfifo").arg(pipe).status();
+                assert!(status.unwrap().success());
+            }),
+        ),
+        (
+            // Nothing on the disk, and a copy of it would fill the disk.
+            "larger than",
+            Box::new(|rust, target| {
+                let file = std::fs::File::create(target.join("sparse")).unwrap();
+                file.set_len(1 << 42).unwrap();
+                std::fs::hard_link(target.join("sparse"), target.join("sparse-2")).unwrap();
+                rust.by_the_build(target);
+            }),
+        ),
+        (
+            "deeper than",
+            Box::new(|rust, target| {
+                std::fs::create_dir_all(target.join("d/".repeat(130))).unwrap();
+                rust.by_the_build(target);
+            }),
+        ),
+        (
+            "link",
+            Box::new(|rust, target| {
+                std::fs::remove_dir_all(target).unwrap();
+                symlink(&rust.world.victim.dir, target).unwrap();
+            }),
+        ),
+    ];
+    for (word, plant) in plant {
+        let rust = RustBuild::prepared();
+        let space = SpaceId::new();
+        let target = rust.compiled();
+        plant(&rust, &target);
+        rust.world.refused(keep(rust.build, space), Refused, word);
+        let slots = rust.slot(space, "");
+        assert_eq!(std::fs::read_dir(slots).unwrap().count(), 0, "{word}");
+        rust.world.victim.assert_untouched();
+        // The build still ends as it would have.
+        rust.world.done(Operation::FinishBuild {
+            build_id: rust.build,
+            environment_key: rust.key.clone(),
+        });
+        assert!(!rust.dir.exists());
+        rust.world.victim.assert_untouched();
+    }
+}
+
+/// The second try of a build: the Hub removes the first one's directories
+/// and prepares the same build again.
+#[test]
+fn one_build_is_prepared_again_after_it_was_removed() {
+    let rust = RustBuild::prepared();
+    let world = &rust.world;
+    world.done(rust.start(RustPhase::Compile, None));
+    world
+        .systemd
+        .set_state(&build_unit(rust.build), UnitState::Failed, Some(101));
+    let prepare = || Operation::PrepareBuild {
+        build_id: rust.build,
+        environment_key: rust.key.clone(),
+    };
+    world.refused(prepare(), Refused, "");
+    // As the Hub discards a build.
+    world.done(Operation::Stop {
+        unit: build_unit(rust.build),
+        grace_ms: 0,
+    });
+    world.done(Operation::RemoveBuild {
+        build_id: rust.build,
+        environment_key: rust.key.clone(),
+    });
+    std::fs::create_dir_all(rust.dir.join("project")).unwrap();
+    std::fs::create_dir_all(rust.dir.join("home")).unwrap();
+    std::fs::write(rust.dir.join("project/Cargo.lock"), "lock").unwrap();
+    for entry in walk(&rust.dir) {
+        chown(&entry, HUB);
+    }
+    world.done(prepare());
+    world.done(rust.start(RustPhase::Compile, None));
+    assert_eq!(world.started().len(), 2);
+}
+
+/// A copy of a large `target` holds neither the helper's lock nor the other
+/// builds; the same build's next request waits for it.
+#[test]
+fn requests_about_one_build_wait_for_each_other() {
+    let rust = RustBuild::prepared();
+    let space = SpaceId::new();
+    rust.compiled();
+    let helper = &rust.world.helper;
+    let ask = |operation: Operation| {
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            id: 1,
+            operation,
+        };
+        let caller = Caller {
+            uid: Some(HUB.uid),
+            pid: Some(1),
+        };
+        helper.handle(&request, caller).outcome
+    };
+    let remove = Operation::RemoveBuild {
+        build_id: rust.build,
+        environment_key: rust.key.clone(),
+    };
+    let (kept, removed) = std::thread::scope(|scope| {
+        let kept = scope.spawn(|| ask(keep(rust.build, space)));
+        let removed = scope.spawn(|| ask(remove));
+        (kept.join().unwrap(), removed.join().unwrap())
+    });
+    // In either order the whole of one comes before the other.
+    assert!(matches!(removed, Outcome::Ok { .. }), "{removed:?}");
+    let whole = rust.slot(space, &a_slot()).join("release/hello").exists();
+    match kept {
+        Outcome::Ok { reply } => assert!(reply == MOVED && whole),
+        Outcome::Error { .. } => assert!(!rust.slot(space, &a_slot()).exists()),
+    }
+    assert!(!rust.dir.exists());
 }
 
 #[test]

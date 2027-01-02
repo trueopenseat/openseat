@@ -18,7 +18,7 @@ use super::{
 use crate::backend::{EnvKind, EnvironmentSpec, Interpreter, LogSink};
 use crate::build_proxy::BuildProxy;
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::helper_protocol::RustPhase;
+use openseat_types::helper_protocol::{RustCache, RustPhase};
 use openseat_types::id::{BuildId, SpaceId};
 use openseat_types::plan::{EnvironmentPlan, RUST_LOCKFILE, rust_name_refused};
 use sha2::{Digest, Sha256};
@@ -867,6 +867,7 @@ fn rust_start(
         default_features: selection.default_features,
         profile: selection.profile.clone(),
         registry_credentials: Vec::new(),
+        cache: None,
     }
 }
 
@@ -959,6 +960,12 @@ fn with_cache(mut job: super::BuildJob, cache: &JobCache, seen: &Path) -> super:
             }
             step.args.extend(["--config".to_owned(), config.clone()]);
         }
+    }
+    if let Some(start) = job.rust.as_mut() {
+        start.cache = Some(match cache.crates {
+            Some(_) => RustCache::ScratchAndCrates,
+            None => RustCache::Scratch,
+        });
     }
     job.cache = Some(cache.clone());
     job
@@ -3359,6 +3366,21 @@ mod tests {
                 .args
                 .ends_with(&["--config".to_owned(), "/seen/config.toml".to_owned()])
         );
+        // The helper is told the same, without a path.
+        for job in [&fetch, &compile] {
+            let start = job.rust.as_ref().unwrap();
+            assert_eq!(start.cache, Some(RustCache::ScratchAndCrates));
+        }
+        let vendored = JobCache {
+            crates: None,
+            ..cache
+        };
+        let plain = compile_job(&today, &dirs, settings, &log, 1).unwrap();
+        assert_eq!(plain.rust.as_ref().unwrap().cache, None);
+        let args = plain.steps.clone();
+        let compile = with_cache(plain, &vendored, Path::new("/seen"));
+        assert_eq!(compile.rust.unwrap().cache, Some(RustCache::Scratch));
+        assert_eq!(compile.steps, args);
     }
 
     #[test]

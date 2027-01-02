@@ -23,7 +23,7 @@ use crate::backend::{
     Status, Storage, VolumeSupport, VolumeUse, io_error, unknown_instance,
 };
 use crate::connect;
-use crate::env::{BuildJob, BuildOutcome, BuildRunner, BuildSettings, EnvBuilder};
+use crate::env::{BuildJob, BuildOutcome, BuildRunner, BuildSettings, CachePlaces, EnvBuilder};
 use crate::logs::{self, LogStream};
 use crate::probe;
 use crate::runs;
@@ -1073,6 +1073,35 @@ impl BuildRunner for HelperRunner {
     /// the build's runtime directory, which the helper shows to the unit.
     fn proxy_socket(&self, build: openseat_types::id::BuildId) -> Option<PathBuf> {
         Some(self.layout.build_proxy_socket(build))
+    }
+
+    /// The two places that every unit of a cached build has (D19). An earlier
+    /// helper cannot make them: the build then goes on without the cache.
+    fn cache_places(
+        &self,
+        _build: openseat_types::id::BuildId,
+    ) -> crate::backend::BoxFuture<'_, Result<Option<CachePlaces>>> {
+        use openseat_types::helper_protocol::{RUST_CRATES, RUST_SCRATCH};
+        Box::pin(async {
+            if self.client.can_cache_cargo().await? {
+                return Ok(Some(CachePlaces {
+                    scratch: RUST_SCRATCH.into(),
+                    crates: RUST_CRATES.into(),
+                }));
+            }
+            Err(Error::new(
+                ErrorCode::PlanToolUnavailable,
+                "openseat-helper is of an earlier release; the operator installs the helper of \
+                 the Hub's release for builds with a cache",
+            ))
+        })
+    }
+
+    fn collect_crates(
+        &self,
+        build: openseat_types::id::BuildId,
+    ) -> crate::backend::BoxFuture<'_, Result<()>> {
+        Box::pin(async move { Ok(self.client.collect_crates(build).await?) })
     }
 
     /// A build unit writes as a user of its own: only the helper can
@@ -3389,6 +3418,7 @@ mod tests {
             default_features: true,
             profile: "release".into(),
             registry_credentials: Vec::new(),
+            cache: None,
         });
         job
     }
@@ -3633,6 +3663,30 @@ mod tests {
         assert_eq!(e.code, ErrorCode::PlanToolUnavailable);
         assert!(e.message.contains("openseat-helper"), "{}", e.message);
         assert!(e.message.contains("earlier release"), "{}", e.message);
+    }
+
+    #[tokio::test]
+    async fn only_a_helper_of_version_eleven_gives_a_build_its_fixed_places() {
+        let ok: RustEnd = (UnitState::Exited, None, false);
+        let build = BuildId::new();
+        let (f, helper) = rust_fixture([ok, ok], 11);
+        let runner = rust_runner(&helper, &f.layout);
+        let places = runner.cache_places(build).await.unwrap().unwrap();
+        assert_eq!(places.scratch, PathBuf::from("/openseat-build/scratch"));
+        assert_eq!(places.crates, PathBuf::from("/openseat-build/crates"));
+        runner.collect_crates(build).await.unwrap();
+        // The helper is asked its version once, by an old operation.
+        runner.cache_places(build).await.unwrap();
+        let sent: Vec<_> = (helper.requests.lock().unwrap().iter())
+            .map(|r| (r.version, r.operation.name()))
+            .collect();
+        assert_eq!(sent, [(11, "list"), (11, "collect_crates")]);
+
+        let (f, helper) = rust_fixture([ok, ok], 10);
+        let runner = rust_runner(&helper, &f.layout);
+        let why = runner.cache_places(build).await.unwrap_err();
+        assert!(why.message.contains("of an earlier release"), "{why:?}");
+        assert!(!why.message.contains(['/', '\n']), "{why:?}");
     }
 
     #[tokio::test]

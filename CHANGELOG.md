@@ -19,6 +19,12 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 - The builder can keep the crates that Rust builds download, by checksum, and
   compile later builds from them without asking the registry. No deployment
   uses it yet: builds run as before.
+- `openseat-helper` can show a Rust build its scratch directory and the kept
+  crates at fixed places, and move a `target/` directory between builds of a
+  space. Its protocol is now version 11; requests for everything else are written
+  as before. A Hub with an older helper builds without the cache and says so in
+  the build's log. See
+  [docs/security-review.md](./docs/security-review.md#the-helper-and-the-cache-of-rust-builds-protocol-11-2027-01-02).
 - Migration 43 adds the table `cargo_cache_generations`, which stays empty for
   now. See
   [docs/upgrade.md](./docs/upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-52e2).

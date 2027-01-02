@@ -2,16 +2,16 @@
 //! response.
 
 use super::protocol::{
-    CREDENTIALS_PROTOCOL_VERSION, ELIXIR_PROTOCOL_VERSION, FrameError, HELPER_SOCKET,
-    HelperErrorCode, MOVE_PROTOCOL_VERSION, Operation, Outcome, PROTOCOL_VERSION, ProbeCheck,
-    RUST_PROTOCOL_VERSION, Reply, Request, Response, UnitInfo, VOLUMES_PROTOCOL_VERSION,
-    decode_body, decode_len, encode_frame,
+    CARGO_CACHE_PROTOCOL_VERSION, CREDENTIALS_PROTOCOL_VERSION, ELIXIR_PROTOCOL_VERSION,
+    FrameError, HELPER_SOCKET, HelperErrorCode, MOVE_PROTOCOL_VERSION, Operation, Outcome,
+    PROTOCOL_VERSION, ProbeCheck, RUST_PROTOCOL_VERSION, Reply, Request, Response, UnitInfo,
+    VOLUMES_PROTOCOL_VERSION, decode_body, decode_len, encode_frame,
 };
 use crate::backend::VolumeUse;
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::helper_protocol::MIN_DEADLINE_GRACE_MS;
 use openseat_types::helper_protocol::stop_wait;
-use openseat_types::id::{InstanceId, RunId, SpaceId, VolumeId};
+use openseat_types::id::{BuildId, InstanceId, RunId, SpaceId, VolumeId};
 use openseat_types::paths::Prefix;
 use openseat_types::spec::{RunFinished, RunStatus};
 use std::path::{Path, PathBuf};
@@ -32,6 +32,10 @@ const VOLUME_WALK_TIMEOUT: Duration = Duration::from_secs(330);
 /// How long the helper is given to make a volume or to set its quota: it
 /// asks the file system's own programs, each with a limit of its own.
 const VOLUME_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long the helper is given to copy crates or to hand over a `target`
+/// directory, which can have many thousand files.
+const CARGO_CACHE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// What went wrong with a request to the helper.
 #[derive(Debug)]
@@ -157,6 +161,8 @@ pub struct HelperClient {
     reads_volumes: std::sync::atomic::AtomicBool,
     /// Whether the helper has answered a request of version 10.
     reads_elixir: std::sync::atomic::AtomicBool,
+    /// Whether the helper has answered a request of version 11.
+    reads_cargo_cache: std::sync::atomic::AtomicBool,
 }
 
 impl Default for HelperClient {
@@ -177,6 +183,7 @@ impl HelperClient {
             reads_credentials: std::sync::atomic::AtomicBool::new(false),
             reads_volumes: std::sync::atomic::AtomicBool::new(false),
             reads_elixir: std::sync::atomic::AtomicBool::new(false),
+            reads_cargo_cache: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -319,6 +326,36 @@ impl HelperClient {
         }
     }
 
+    /// Asks whether the helper reads version 11 of the protocol, which a Rust
+    /// build with a cache needs. As [`Self::can_build_rust`], by an old
+    /// operation sent in the newer version.
+    pub async fn can_cache_cargo(&self) -> std::result::Result<bool, HelperError> {
+        if self.reads_cargo_cache.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        match self
+            .call_in(Operation::List, CARGO_CACHE_PROTOCOL_VERSION, self.timeout)
+            .await
+        {
+            Ok(_) => {
+                self.reads_cargo_cache.store(true, Ordering::Relaxed);
+                Ok(true)
+            }
+            Err(e) if e.is_unsupported_version() => Ok(false),
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Has the helper copy the crates that a build's fetch phase downloaded
+    /// to `Layout::cargo_incoming`.
+    pub async fn collect_crates(&self, build_id: BuildId) -> std::result::Result<(), HelperError> {
+        let operation = Operation::CollectCrates { build_id };
+        match self.call_within(operation, CARGO_CACHE_TIMEOUT).await? {
+            Reply::Done => Ok(()),
+            other => Err(unexpected("collect_crates", &other)),
+        }
+    }
+
     /// Asks whether the helper reads version 9 of the protocol, which
     /// everything about volumes needs. As [`Self::can_build_rust`], by an
     /// old operation sent in the newer version; but the error of an earlier
@@ -345,6 +382,9 @@ impl HelperClient {
         }
         if answered < ELIXIR_PROTOCOL_VERSION {
             self.reads_elixir.store(false, Ordering::Relaxed);
+        }
+        if answered < CARGO_CACHE_PROTOCOL_VERSION {
+            self.reads_cargo_cache.store(false, Ordering::Relaxed);
         }
     }
 
@@ -754,6 +794,7 @@ fn unexpected(name: &str, reply: &Reply) -> HelperError {
         Reply::Volume { .. } => "a volume's group",
         Reply::VolumeSize { .. } => "the size of a volume",
         Reply::Removed { .. } => "whether a volume was removed",
+        Reply::Target { .. } => "whether a directory was moved",
     };
     HelperError::Protocol(format!("`{name}` was answered with {kind}"))
 }

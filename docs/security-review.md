@@ -1739,6 +1739,77 @@ Not run: the host test in the packaged helper's sandbox (`host_systemd.rs`)
 and the published page of `tests/e2e/install.sh`, which need a booted
 systemd. The other tests give `openat2` the same answer with a seccomp filter.
 
+## The helper and the cache of Rust builds (protocol 11, 2027-01-02)
+
+A Rust build with a cache uses crates and a `target/` directory that the Hub
+kept. Without a cache the requests and the units are as before, and a test pins
+them.
+
+### What a request can choose
+
+Three operations are new: `collect_crates`, `take_target` and `keep_target`. They
+carry a build's id, a space's id and a slot, which is 64 lower-case hexadecimal
+characters and nothing else. `start_build` has a new word for a Rust build that
+says which of the two fixed places below the unit has. No request carries a
+path. The helper makes each path from its own configuration.
+
+### Two fixed places in the unit
+
+Cargo compiles everything again when the path of a directory changed. So the
+unit of a cached build sees its scratch directory at `/openseat-build/scratch`,
+in place of its path on the host, and the crates that the Hub unpacked for it at
+`/openseat-build/crates`, read-only. They are two binds, and the rest of the
+sandbox is the same, which a test compares.
+
+*   The source of each is opened first without following a link. The crates'
+    directory, and each one above it in the cache, must belong to the Hub's user,
+    with no mount on the way. systemd mounts by name later, so the first program
+    of every command compares what it finds at both places with the numbers the
+    helper read, as it does for the other directories.
+*   Nothing else of the data directory is shown: the cache's own directories are
+    the Hub's user's alone (mode 0700).
+*   A unit is refused when another of its directories is in or around
+    `/openseat-build`.
+*   As before, `/proc/self/mountinfo` names where a mount comes from. That now
+    includes the crates' directory, whose name holds the build's own id.
+
+### Crates
+
+`collect_crates` copies the archives that the fetch phase downloaded to a
+directory of the Hub's user. It runs while no unit of the build does. It opens
+directories by handle, and takes a file only when it is a regular one of the
+build's user with one name. It copies 5,000 files, 200 MiB each and 2 GiB in all
+at most, and gives each a number for a name. The helper does not judge what is in
+them: the Hub compares their checksums with the lockfile.
+
+### `target/`
+
+What a build leaves in `target/` is the output of hostile code, and a later build
+runs it. The helper never does, and neither does the Hub. It is kept for a slot
+below its space's directory, and a later build gets it only through that space's
+id and that slot, which the Hub derives.
+
+*   `take_target` works before the build's directory is given to a build. It
+    renames the kept directory, which must be the Hub's user's, over the empty one
+    in the scratch directory. So one build has it, never two.
+*   `keep_target` works after the unit has ended. Everything must belong to the
+    build's user. A file with a set-user-id bit, a socket, a pipe, a device or a
+    mount is refused, as is a tree that is larger than `[builds.rust] disk` or has
+    more than 500,000 entries. Cargo gives the program a second name by a hard
+    link. Changing the owner of such a file would change one outside the tree, so
+    it is copied, and the other name keeps the file.
+*   A directory that is refused stays in the scratch directory and is removed with
+    it. It is renamed to its slot only when all of it is the Hub's user's.
+
+Requests about one build wait for each other. A copy of a large directory holds
+no lock of the other builds.
+
+A taken-over Hub can hand a `target/` to a build of another space. It owns the
+bundles and the kept directories and could do so without the helper.
+
+Not run: both places and the copies on a booted systemd. The host tests in
+`crates/openseat-exec/tests/host_rust.rs` do that.
+
 ## The helper's units of an Elixir build (protocol 10, 2026-12-31)
 
 An Elixir build is two requests `start_build` with the procedure
