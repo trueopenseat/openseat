@@ -26,5 +26,10 @@ sha2.workspace = true
 toml.workspace = true
 uuid.workspace = true
 
+# In a browser (the dashboard) the random bytes of an id come from the
+# page's `crypto`. Only for this target: no other build changes.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+uuid = { workspace = true, features = ["js"] }
+
 [lints]
 workspace = true

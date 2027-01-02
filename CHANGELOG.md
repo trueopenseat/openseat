@@ -51,6 +51,12 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   new key now never gets the number of a missing one, and running the command again
   adds no further key while only such values are left.
 
+### Event streams
+
+- The CLI and the Connect extension read an event stream whose lines end with a
+  lone carriage return, as the standard for event streams asks. The Hub sends
+  what it always sent.
+
 ### Maintenance containers on a slow disk
 
 - On Podman, a move, a bundle or an environment with more data than the
