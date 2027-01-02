@@ -396,10 +396,13 @@ async fn a_ciphertext_copied_to_another_row_does_not_open_and_rotated_keys_do() 
         .unwrap();
     assert_eq!(
         done.left,
-        [format!(
-            "the tokens of the connection of the user {} to the integration {}",
-            admin.name, f.o2.name
-        )]
+        [openseat_integrations::Left {
+            what: format!(
+                "the tokens of the connection of the user {} to the integration {}",
+                admin.name, f.o2.name
+            ),
+            key_id: "1".to_owned(),
+        }]
     );
     // Rows that say they are sealed under the newest key are looked at too.
     let again = rotated.reseal_all().await.unwrap();

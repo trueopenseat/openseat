@@ -67,8 +67,15 @@ impl Keys {
     /// id. A Hub that is running uses it after its next start. Values sealed
     /// with older keys still open as long as their files stay in place.
     pub fn add_secret_key(dir: &Path) -> Result<String> {
+        Self::add_secret_key_above(dir, 0)
+    }
+
+    /// As [`Keys::add_secret_key`], with an id above `named` too: the
+    /// greatest id that a stored value names. Its key file can be missing,
+    /// and its name is then left free for it.
+    pub fn add_secret_key_above(dir: &Path, named: u32) -> Result<String> {
         let keys = Self::read(dir, false)?;
-        let mut id = keys.newest_id().checked_add(1).ok_or_else(|| {
+        let mut id = keys.newest_id().max(named).checked_add(1).ok_or_else(|| {
             Error::key_file(dir, "the key ids are used up; remove keys no value uses")
         })?;
         // Another process may add a key at the same moment: take the next
@@ -234,7 +241,8 @@ impl Keys {
     }
 }
 
-fn secret_file_name(id: u32) -> String {
+/// The name of the file of the secret-encryption key with this id.
+pub fn secret_file_name(id: u32) -> String {
     format!("{SECRET_PREFIX}{id}{KEY_SUFFIX}")
 }
 
@@ -609,6 +617,16 @@ mod tests {
         let a = fs::read_to_string(tmp.path().join("secret-1.key")).unwrap();
         let b = fs::read_to_string(tmp.path().join("signing.key")).unwrap();
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn a_new_key_never_takes_the_name_of_one_that_a_value_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        Keys::load_or_create(tmp.path()).unwrap();
+        assert_eq!(Keys::add_secret_key_above(tmp.path(), 5).unwrap(), "6");
+        assert_eq!(Keys::add_secret_key_above(tmp.path(), 5).unwrap(), "7");
+        assert!(!tmp.path().join("secret-5.key").exists());
+        assert!(Keys::add_secret_key_above(tmp.path(), u32::MAX).is_err());
     }
 
     #[test]

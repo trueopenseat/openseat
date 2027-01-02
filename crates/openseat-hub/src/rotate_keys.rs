@@ -16,15 +16,18 @@
 
 use crate::agent_authority;
 use crate::config;
+use openseat_integrations::Left;
 use openseat_secrets::{
     Keys, Sealer, generated_value_binding, hook_secret_binding, notify_secret_binding,
-    notify_url_binding, secret_binding,
+    notify_url_binding, secret_binding, secret_file_name,
 };
 use openseat_store::HubStore;
 use openseat_store::model::NotifySealed;
 use openseat_store::repo::{GeneratedRepo, HookRepo, IntegrationRepo, NotifyRepo, SpaceRepo};
 use openseat_types::config::HubConfig;
 use openseat_types::id::SpaceId;
+use std::collections::BTreeSet;
+use std::path::Path;
 
 /// Rotates the keys. Returns what to print.
 pub async fn run(config: &HubConfig) -> Result<String, String> {
@@ -79,21 +82,33 @@ async fn name_of(store: &HubStore, space: SpaceId) -> Result<String, String> {
 /// with an error, which says what was done too.
 async fn rotate(config: &HubConfig, store: &HubStore) -> Result<String, String> {
     let dir = &config.server.keys_dir;
-    let added = Keys::add_secret_key(dir).map_err(|e| format!("a key cannot be added: {e}"))?;
-    let keys = Keys::load_or_create(dir).map_err(|e| format!("the keys cannot be read: {e}"))?;
+    crate::listener::install_crypto_provider();
+    let keys = Keys::load(dir).map_err(|e| format!("the keys cannot be read: {e}"))?;
+    let stored = Stored::look(config, store, keys.sealer()).await?;
+    let newest = keys.newest_secret_key_id().to_owned();
+    let added = if stored.only_the_lost_are_left(&newest) {
+        None
+    } else {
+        let added = Keys::add_secret_key_above(dir, stored.greatest())
+            .map_err(|e| format!("a key cannot be added: {e}"))?;
+        Some(added)
+    };
+    let keys = Keys::load(dir).map_err(|e| format!("the keys cannot be read: {e}"))?;
     let sealer = keys.sealer();
-    // What does not open: its kind and its place, never a value.
-    let mut left: Vec<String> = Vec::new();
+    let mut left: Vec<Left> = Vec::new();
     let mut secrets = 0;
     for secret in store.list_all_secrets().await.map_err(|e| e.to_string())? {
         let binding = secret_binding(&secret.space_id.to_string(), &secret.name);
         match again(&sealer, &secret.key_id, &secret.ciphertext, &binding)? {
             Again::Current => {}
-            Again::Lost => left.push(format!(
-                "the secret `{}` of the space {}",
-                secret.name,
-                name_of(store, secret.space_id).await?
-            )),
+            Again::Lost => left.push(Left {
+                what: format!(
+                    "the secret `{}` of the space {}",
+                    secret.name,
+                    name_of(store, secret.space_id).await?
+                ),
+                key_id: secret.key_id.clone(),
+            }),
             Again::Sealed(key_id, ciphertext) => {
                 if store
                     .reseal_secret(
@@ -121,11 +136,14 @@ async fn rotate(config: &HubConfig, store: &HubStore) -> Result<String, String> 
         let binding = generated_value_binding(&value.space_id.to_string(), &value.name);
         match again(&sealer, &value.key_id, &value.ciphertext, &binding)? {
             Again::Current => {}
-            Again::Lost => left.push(format!(
-                "the value `{}` the Hub made for the space {}",
-                value.name,
-                name_of(store, value.space_id).await?
-            )),
+            Again::Lost => left.push(Left {
+                what: format!(
+                    "the value `{}` the Hub made for the space {}",
+                    value.name,
+                    name_of(store, value.space_id).await?
+                ),
+                key_id: value.key_id.clone(),
+            }),
             Again::Sealed(key_id, ciphertext) => {
                 if store
                     .reseal_generated_value(
@@ -152,11 +170,14 @@ async fn rotate(config: &HubConfig, store: &HubStore) -> Result<String, String> 
         let binding = hook_secret_binding(&hook.id.to_string());
         match again(&sealer, old, sealed, &binding)? {
             Again::Current => {}
-            Again::Lost => left.push(format!(
-                "the secret of the push hook {} of the space {}",
-                hook.id,
-                name_of(store, hook.space_id).await?
-            )),
+            Again::Lost => left.push(Left {
+                what: format!(
+                    "the secret of the push hook {} of the space {}",
+                    hook.id,
+                    name_of(store, hook.space_id).await?
+                ),
+                key_id: old.clone(),
+            }),
             Again::Sealed(key_id, ciphertext) => {
                 if store
                     .reseal_hook(hook.id, old, &key_id, &ciphertext)
@@ -195,10 +216,13 @@ async fn rotate(config: &HubConfig, store: &HubStore) -> Result<String, String> 
         ] {
             match again(&sealer, old, sealed, &binding)? {
                 Again::Current => {}
-                Again::Lost => left.push(format!(
-                    "the {what} of the notifications of the space {}",
-                    name_of(store, notify.space_id).await?
-                )),
+                Again::Lost => left.push(Left {
+                    what: format!(
+                        "the {what} of the notifications of the space {}",
+                        name_of(store, notify.space_id).await?
+                    ),
+                    key_id: old.clone(),
+                }),
                 Again::Sealed(key_id, ciphertext) => {
                     if store
                         .reseal_notify(notify.space_id, which, old, &key_id, &ciphertext)
@@ -211,7 +235,6 @@ async fn rotate(config: &HubConfig, store: &HubStore) -> Result<String, String> 
             }
         }
     }
-    crate::listener::install_crypto_provider();
     let integrations = openseat_integrations::Integrations::new(
         store.clone(),
         sealer,
@@ -219,8 +242,16 @@ async fn rotate(config: &HubConfig, store: &HubStore) -> Result<String, String> 
     )?;
     let others = integrations.reseal_all().await.map_err(|e| e.message)?;
     left.extend(others.left);
+    let what_was_done = match added {
+        Some(added) => format!("Added key {added}. Sealed again under it:"),
+        None => format!(
+            "No key was added: every value that opens is sealed under key {newest} already, which \
+             is newer than the keys of the values that do not. Once these open, are set again or \
+             are deleted, the command adds a key. Sealed again:"
+        ),
+    };
     let done = format!(
-        "Added key {added}. Sealed again under it: {secrets} space secret(s), {generated} \
+        "{what_was_done} {secrets} space secret(s), {generated} \
          value(s) the Hub made for a space, {hooks} push hook secret(s), {notifications} \
          notification address(es) and secret(s), and {} client secret(s) and connection \
          token set(s).\nOlder keys stay in {} so that a backup made before can \
@@ -231,16 +262,123 @@ async fn rotate(config: &HubConfig, store: &HubStore) -> Result<String, String> 
     if left.is_empty() {
         return Ok(done);
     }
-    Err(format!(
-        "{done}{} value(s) could not be opened with the keys in {} and were left as they are:\n\
-         \x20 - {}\n\
-         This happens when a database was copied without its keys. Put the missing key file in \
-         that directory if no file of its name is there, and run the command again; or set the \
-         value again (a user whose connection is named connects again).",
+    Err(format!("{done}{}", what_is_left(dir, &left)))
+}
+
+/// What the values that do not open are, and what can be done for each.
+fn what_is_left(dir: &Path, left: &[Left]) -> String {
+    let lines: Vec<String> = left
+        .iter()
+        .map(|left| format!("  - {} (key {})\n", left.what, left.key_id))
+        .collect();
+    let mut missing = BTreeSet::new();
+    let mut there = BTreeSet::new();
+    for left in left {
+        // An id that is none has no file.
+        if let Ok(id) = left.key_id.parse::<u32>() {
+            let file = secret_file_name(id);
+            if dir.join(&file).exists() {
+                there.insert(file);
+            } else {
+                missing.insert(file);
+            }
+        }
+    }
+    let named = |files: BTreeSet<String>| files.into_iter().collect::<Vec<_>>().join(", ");
+    let mut text = format!(
+        "{} value(s) could not be opened with the keys in {} and were left as they are, each with \
+         the key it was sealed under:\n{}This happens when a database was copied without its \
+         keys.",
         left.len(),
         dir.display(),
-        left.join("\n  - ")
-    ))
+        lines.concat()
+    );
+    if !missing.is_empty() {
+        text.push_str(&format!(
+            " If you still have a missing key file ({}), put it into that directory and run the \
+             command again.",
+            named(missing)
+        ));
+    }
+    if !there.is_empty() {
+        text.push_str(&format!(
+            " A key file of the same name is there already ({}), and its key does not open the \
+             value: never replace that file, other values are sealed with it.",
+            named(there)
+        ));
+    }
+    text.push_str(
+        " A value whose key is gone is set again or deleted; the user of a connection connects \
+         again.",
+    );
+    text
+}
+
+/// What the stored values say before anything is changed: the key each is
+/// sealed under, and whether it opens.
+struct Stored(Vec<(String, bool)>);
+
+impl Stored {
+    async fn look(config: &HubConfig, store: &HubStore, sealer: Sealer) -> Result<Self, String> {
+        let text = |e: openseat_store::StoreError| e.to_string();
+        let mut under = Vec::new();
+        let mut see = |key_id: &str, ciphertext: &[u8], binding: &[u8]| {
+            let opens = sealer.open(key_id, ciphertext, binding).is_ok();
+            under.push((key_id.to_owned(), opens));
+        };
+        for secret in store.list_all_secrets().await.map_err(text)? {
+            let binding = secret_binding(&secret.space_id.to_string(), &secret.name);
+            see(&secret.key_id, &secret.ciphertext, &binding);
+        }
+        for value in store.list_all_generated_values().await.map_err(text)? {
+            let binding = generated_value_binding(&value.space_id.to_string(), &value.name);
+            see(&value.key_id, &value.ciphertext, &binding);
+        }
+        for hook in store.sealed_hooks().await.map_err(text)? {
+            if let (Some(key_id), Some(sealed)) = (&hook.secret_key_id, &hook.secret_ciphertext) {
+                see(key_id, sealed, &hook_secret_binding(&hook.id.to_string()));
+            }
+        }
+        for notify in store.sealed_notifications().await.map_err(text)? {
+            let space = notify.space_id.to_string();
+            see(
+                &notify.url_key_id,
+                &notify.url_ciphertext,
+                &notify_url_binding(&space),
+            );
+            see(
+                &notify.secret_key_id,
+                &notify.secret_ciphertext,
+                &notify_secret_binding(&space),
+            );
+        }
+        let integrations = openseat_integrations::Integrations::new(
+            store.clone(),
+            sealer,
+            config::integrations_settings(config)?,
+        )?;
+        under.extend(integrations.sealed_under().await.map_err(|e| e.message)?);
+        Ok(Self(under))
+    }
+
+    /// The greatest id of a key that a value names. A key that is added has a
+    /// greater one, so that it never takes the name of a lost key's file.
+    fn greatest(&self) -> u32 {
+        let ids = self.0.iter().filter_map(|(id, _)| id.parse().ok());
+        ids.max().unwrap_or(0)
+    }
+
+    /// Whether an earlier run did all that can be done: what opens is sealed
+    /// under the newest key, and what does not names an older one. Another
+    /// key would then change nothing for the lost values.
+    fn only_the_lost_are_left(&self, newest: &str) -> bool {
+        let older = |id: &str| match (id.parse::<u32>(), newest.parse::<u32>()) {
+            (Ok(id), Ok(newest)) => id < newest,
+            _ => true,
+        };
+        self.0.iter().any(|(_, opens)| !opens)
+            && (self.0.iter()).all(|(id, opens)| if *opens { id == newest } else { older(id) })
+    }
 }
 
 /// What `rotate-keys` is asked for the agents' authority.
@@ -677,7 +815,7 @@ mod tests {
             said.contains("1 value(s) the Hub made for a space, 1 push hook secret(s)")
                 && said.contains("1 value(s) could not be opened")
                 && said.contains(&format!(
-                    "  - the value `{NAME}` the Hub made for the space sales\n"
+                    "  - the value `{NAME}` the Hub made for the space sales (key 3)\n"
                 )),
             "{said}"
         );
@@ -765,23 +903,44 @@ mod tests {
         Keys::load_or_create(&config.server.keys_dir).unwrap();
         let before = store.list_all_secrets().await.unwrap();
 
-        for _ in 0..3 {
+        for run in 0..3 {
             let said = rotate(&config, &store).await.unwrap_err();
             for named in [
                 "4 value(s) could not be opened".to_owned(),
-                "  - the secret `OLD` of the space sales\n".to_owned(),
-                "  - the secret `NEWER` of the space sales\n".to_owned(),
-                "  - the value `BASE` the Hub made for the space sales\n".to_owned(),
+                "  - the secret `OLD` of the space sales (key 1)\n".to_owned(),
+                "  - the secret `NEWER` of the space sales (key 2)\n".to_owned(),
+                "  - the value `BASE` the Hub made for the space sales (key 2)\n".to_owned(),
                 format!(
-                    "  - the secret of the push hook {} of the space sales\n",
+                    "  - the secret of the push hook {} of the space sales (key 2)\n",
                     hook.id
                 ),
+                "missing key file (secret-2.key)".to_owned(),
+                "is there already (secret-1.key)".to_owned(),
             ] {
                 assert!(said.contains(&named), "{named}: {said}");
             }
             assert!(!said.contains("never shown"), "{said}");
             assert_eq!(store.list_all_secrets().await.unwrap(), before);
+            // Above every id that a value names, and one key for all runs.
+            assert_eq!(said.contains("Added key 3."), run == 0, "{said}");
+            assert_eq!(said.contains("No key was added"), run > 0, "{said}");
+            let keys = Keys::load(&config.server.keys_dir).unwrap();
+            assert_eq!(keys.secret_key_ids(), ["1", "3"]);
         }
+
+        // The advice can be followed: the missing file is put back.
+        std::fs::copy(
+            lost.join("secret-2.key"),
+            config.server.keys_dir.join("secret-2.key"),
+        )
+        .unwrap();
+        let said = rotate(&config, &store).await.unwrap_err();
+        assert!(
+            said.contains("Added key 4. Sealed again under it: 1 space secret(s), 1 value(s)")
+                && said.contains("\n1 value(s) could not be opened")
+                && said.contains("the secret `OLD` of the space sales (key 1)"),
+            "{said}"
+        );
         store.close().await;
     }
 

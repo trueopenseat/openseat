@@ -13,7 +13,9 @@ mod token;
 
 pub use cookie::{MAX_COOKIE_BYTES, open_cookie, seal_cookie};
 pub use error::{Error, Result};
-pub use keys::{KEY_LEN, Keys, check_keys_dir, read_private_file, write_private_file};
+pub use keys::{
+    KEY_LEN, Keys, check_keys_dir, read_private_file, secret_file_name, write_private_file,
+};
 pub use seal::{
     GENERATED_TABLE, HOOK_SECRET_COLUMN, HOOK_TABLE, NOTIFY_SECRET_COLUMN, NOTIFY_TABLE,
     NOTIFY_URL_COLUMN, Sealer, generated_value_binding, hook_secret_binding, notify_secret_binding,

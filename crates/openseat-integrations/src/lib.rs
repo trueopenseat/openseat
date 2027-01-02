@@ -1307,6 +1307,22 @@ impl<S: IntegrationRepo + UserRepo + Clone + Send + Sync + 'static> Integrations
         }
     }
 
+    /// The key each client secret and each connection's tokens say they are
+    /// sealed under, and whether they open.
+    pub async fn sealed_under(&self) -> Result<Vec<(String, bool)>> {
+        let mut under = Vec::new();
+        for integration in self.store.list_integrations().await? {
+            let opens = self.client_secret(&integration).is_ok();
+            under.push((integration.client_secret_key_id, opens));
+        }
+        for connection in self.store.list_connections().await? {
+            let opens = self.open_token(&connection, false).is_ok()
+                && self.open_token(&connection, true).is_ok();
+            under.push((connection.tokens.key_id, opens));
+        }
+        Ok(under)
+    }
+
     /// Seals every integration's client secret and connection's tokens
     /// again under the newest key. What does not open (sealed with a key that
     /// is not here, copied from another row, or damaged) is left as it is and
@@ -1320,10 +1336,10 @@ impl<S: IntegrationRepo + UserRepo + Clone + Send + Sync + 'static> Integrations
         for mut integration in self.store.list_integrations().await? {
             names.insert(integration.id, integration.name.clone());
             let Ok(secret) = self.client_secret(&integration) else {
-                left.push(format!(
-                    "the client secret of the integration {}",
-                    integration.name
-                ));
+                left.push(Left {
+                    what: format!("the client secret of the integration {}", integration.name),
+                    key_id: integration.client_secret_key_id,
+                });
                 continue;
             };
             if integration.client_secret_key_id == current {
@@ -1357,10 +1373,13 @@ impl<S: IntegrationRepo + UserRepo + Clone + Send + Sync + 'static> Integrations
                     .get(&connection.integration_id)
                     .cloned()
                     .unwrap_or_else(|| connection.integration_id.to_string());
-                left.push(format!(
-                    "the tokens of the connection of the user {user} to the integration \
-                     {integration}"
-                ));
+                left.push(Left {
+                    what: format!(
+                        "the tokens of the connection of the user {user} to the integration \
+                         {integration}"
+                    ),
+                    key_id: connection.tokens.key_id,
+                });
                 continue;
             };
             if connection.tokens.key_id == current {
@@ -1404,8 +1423,16 @@ impl<S: IntegrationRepo + UserRepo + Clone + Send + Sync + 'static> Integrations
 pub struct Resealed {
     /// How many rows were sealed again.
     pub count: usize,
-    /// What does not open, by kind and place.
-    pub left: Vec<String>,
+    pub left: Vec<Left>,
+}
+
+/// A stored value that does not open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Left {
+    /// Its kind and place, never the value.
+    pub what: String,
+    /// The key it says it is sealed under.
+    pub key_id: String,
 }
 
 fn now_millis() -> Millis {
