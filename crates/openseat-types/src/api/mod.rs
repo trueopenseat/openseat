@@ -789,10 +789,14 @@ impl SseFrame {
 /// A comment line that keeps an idle event stream open through proxies.
 pub const SSE_KEEP_ALIVE: &str = ": keep-alive\n\n";
 
-/// Reads frames from the bytes of an event stream as they arrive.
+/// Reads frames from the bytes of an event stream as they arrive. A line
+/// ends at `\n`, at `\r\n` or at a lone `\r`.
 #[derive(Debug, Default)]
 pub struct SseDecoder {
     buffer: Vec<u8>,
+    /// The last byte taken was a `\r` that ended a line: a `\n` right
+    /// after it belongs to the same line end.
+    after_cr: bool,
     frame: SseFrame,
     has_data: bool,
     seen_field: bool,
@@ -809,15 +813,30 @@ impl SseDecoder {
     /// Takes the next bytes and returns the frames they complete. An error
     /// means a line grew past [`Self::MAX_LINE`]; stop reading the stream.
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<SseFrame>, SseTooLong> {
+        let bytes = match bytes {
+            [] => bytes,
+            [first, rest @ ..] => {
+                let same_end = std::mem::take(&mut self.after_cr) && *first == b'\n';
+                if same_end { rest } else { bytes }
+            }
+        };
         self.buffer.extend_from_slice(bytes);
         let mut frames = Vec::new();
         let mut start = 0;
-        while let Some(len) = self.buffer[start..].iter().position(|b| *b == b'\n') {
+        while let Some(len) = self.buffer[start..]
+            .iter()
+            .position(|b| matches!(b, b'\n' | b'\r'))
+        {
             let end = start + len;
-            let line = &self.buffer[start..end];
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let line = String::from_utf8_lossy(line).into_owned();
+            let line = String::from_utf8_lossy(&self.buffer[start..end]).into_owned();
             start = end + 1;
+            if self.buffer[end] == b'\r' {
+                match self.buffer.get(start) {
+                    Some(b'\n') => start += 1,
+                    Some(_) => {}
+                    None => self.after_cr = true,
+                }
+            }
             if let Some(frame) = self.line(&line) {
                 frames.push(frame);
             }
@@ -1390,6 +1409,82 @@ mod tests {
                 id: None
             }]
         );
+    }
+
+    /// One stream in the three spellings of a line end: `\n`, `\r\n`, `\r`.
+    fn in_each_spelling(text: &str) -> [Vec<u8>; 3] {
+        ["\n", "\r\n", "\r"].map(|end| text.replace('\n', end).into_bytes())
+    }
+
+    #[test]
+    fn a_line_ends_at_cr_lf_or_both_wherever_the_bytes_are_cut() {
+        // Comments, a field without a value, two lines of data, and blank
+        // lines that complete nothing.
+        let text = ": note\n\nevent: a\nid: 7\ndata: one\ndata: two\n\n\n\
+                    data\n\nretry: 5\nevent: b\ndata: ünï\n\n";
+        let frame = |event: &str, data: &str, id: Option<&str>| SseFrame {
+            event: event.into(),
+            data: data.into(),
+            id: id.map(str::to_owned),
+        };
+        let frames = vec![
+            frame("a", "one\ntwo", Some("7")),
+            frame("", "", None),
+            frame("b", "ünï", None),
+        ];
+        for wire in in_each_spelling(text) {
+            let shown = String::from_utf8_lossy(&wire).into_owned();
+            for cut in 0..=wire.len() {
+                let mut decoder = SseDecoder::new();
+                let mut got = decoder.push(&wire[..cut]).unwrap();
+                // A piece without bytes changes nothing.
+                got.extend(decoder.push(b"").unwrap());
+                got.extend(decoder.push(&wire[cut..]).unwrap());
+                assert_eq!(got, frames, "{shown:?} cut at {cut}");
+            }
+            let mut decoder = SseDecoder::new();
+            let got: Vec<SseFrame> = wire
+                .iter()
+                .flat_map(|byte| decoder.push(&[*byte]).unwrap())
+                .collect();
+            assert_eq!(got, frames, "{shown:?} byte by byte");
+        }
+    }
+
+    #[test]
+    fn a_lone_carriage_return_ends_its_line_at_once() {
+        // The frame does not wait for the byte after its blank line.
+        let mut decoder = SseDecoder::new();
+        assert_eq!(decoder.push(b"data: x\r\r").unwrap().len(), 1);
+        // One `\n` belongs to it; the next one is a line of its own.
+        assert!(decoder.push(b"\n").unwrap().is_empty());
+        assert!(decoder.push(b"data: y\r").unwrap().is_empty());
+        assert_eq!(decoder.push(b"\n\n").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_line_past_the_limit_is_refused_with_any_line_end() {
+        const MAX: usize = SseDecoder::MAX_LINE;
+        for end in ["\n", "\r\n", "\r"] {
+            // The line comes before its end, and its end byte by byte.
+            let refused = |length: usize| {
+                let mut decoder = SseDecoder::new();
+                let line = vec![b'x'; length];
+                let mut pieces = line.chunks(64 * 1024).chain(end.as_bytes().chunks(1));
+                pieces.any(|piece| decoder.push(piece).is_err())
+            };
+            assert!(!refused(MAX), "{end:?}: a line of exactly the limit");
+            assert!(refused(MAX + 1), "{end:?}: one byte more");
+            // In one piece, data past the limit is refused as well.
+            let wire = format!("data: {}{end}", "y".repeat(MAX + 1));
+            assert!(SseDecoder::new().push(wire.as_bytes()).is_err(), "{end:?}");
+            // The limit is for one line, not for the stream.
+            let wire = format!("data: {}{end}{end}", "z".repeat(64 * 1024));
+            let mut decoder = SseDecoder::new();
+            for _ in 0..40 {
+                assert_eq!(decoder.push(wire.as_bytes()).unwrap().len(), 1, "{end:?}");
+            }
+        }
     }
 
     #[test]
