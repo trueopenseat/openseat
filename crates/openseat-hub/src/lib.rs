@@ -7,6 +7,11 @@
 //! operator's content types, and [`eval_child`] checks one in a process of
 //! its own.
 
+// The compiler follows an asynchronous function through everything it
+// waits for. From a request down to a statement on PostgreSQL that is a
+// little more than its default of 128 with sqlx 0.9.
+#![recursion_limit = "256"]
+
 pub mod agent_authority;
 pub mod api;
 pub mod backend_records;
