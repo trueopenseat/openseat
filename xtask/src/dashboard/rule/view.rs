@@ -175,7 +175,7 @@ fn element<'a>(file: &str, tokens: &'a [Token], found: &mut Found) -> Option<&'a
             if name == "href" && !is_address(&rest[..len]) {
                 found.add(
                     Door::Views,
-                    "`href` is not a text that starts with `#`, or `{….href()}`".to_owned(),
+                    "`href` is not a text that starts with `#`, or `{….checked_href()}`".to_owned(),
                 );
             }
             rest = &rest[len..];
@@ -223,7 +223,7 @@ fn check_name(file: &str, component: bool, name: &str, found: &mut Found) {
 }
 
 /// A place in the page, or what a type of ours gives that has read the address.
-/// `tokens::check` sees to it that `href` is written in the files of these types
+/// `tokens::check` sees to it that `checked_href` is written in the files of these types
 /// alone.
 fn is_address(value: &[Token]) -> bool {
     match value {
@@ -231,7 +231,7 @@ fn is_address(value: &[Token]) -> bool {
         [Token::Open('{'), inner @ .., Token::Close('}')] => {
             let call = [
                 Token::Sign('.'),
-                Token::Name("href".to_owned()),
+                Token::Name("checked_href".to_owned()),
                 Token::Open('('),
                 Token::Close(')'),
             ];

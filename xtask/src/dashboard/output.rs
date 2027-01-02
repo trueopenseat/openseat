@@ -14,6 +14,10 @@ use std::path::Path;
 /// The imports that were read and accepted, in `dashboard/`.
 pub const ALLOWED: &str = "dashboard/glue-allow.txt";
 
+/// Begins the line of the list with the SHA-256 of all the rest of the glue: the
+/// runtime of `wasm-bindgen` and `start.js`.
+const REST: &str = "everything beside the imports: ";
+
 /// What the first screen may load, in bytes after gzip 9 (FE-49).
 const BUDGET: usize = 900_000;
 
@@ -100,8 +104,17 @@ pub fn check_calls(text: &str, module: &[u8], allow: &str) -> Vec<String> {
         Err(problems) => return problems,
     };
     let mut problems = Vec::new();
+    let rest = allow.lines().filter_map(|line| line.strip_prefix(REST));
+    if !rest.eq([glue.rest.as_str()]) {
+        problems.push(format!(
+            "the glue beside its imports is not the one that was read; read the change of \
+             app.js, and then write in {ALLOWED}:\n{REST}{}",
+            glue.rest
+        ));
+    }
     let listed: Vec<&str> = allow
         .lines()
+        .filter(|line| !line.starts_with(REST))
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .collect();
     let allowed: BTreeSet<&str> = listed.iter().copied().collect();
@@ -257,6 +270,13 @@ mod tests {
         wasm
     }
 
+    /// A list that fits everything beside the imports of `text`, so that the other
+    /// checks are seen alone.
+    fn listed(text: &str, lines: &str) -> String {
+        let rest = glue::glue(text).map_or_else(|_| String::new(), |glue| glue.rest);
+        format!("{REST}{rest}\n{lines}")
+    }
+
     /// The problems of a page with [`FINE`] and one more import, which stands
     /// on the list.
     fn with(name: &str, body: &str) -> Vec<String> {
@@ -269,12 +289,13 @@ mod tests {
             ],
             &["start"],
         );
-        check_calls(&page(&imports, ""), &wasm, &allow)
+        let text = page(&imports, "");
+        check_calls(&text, &wasm, &listed(&text, &allow))
     }
 
     fn alone(text: &str) -> Vec<String> {
         let wasm = module(&[&format!("__wbg_remove_{HASH}")], &["start"]);
-        check_calls(text, &wasm, &line(FINE.0, FINE.1))
+        check_calls(text, &wasm, &listed(text, &line(FINE.0, FINE.1)))
     }
 
     fn fine() -> String {
@@ -373,6 +394,10 @@ mod tests {
             ),
             ("setAttributeNS", "arg0.setAttributeNS(arg1, arg2);"),
             ("spelt", "arg0.\\u0069nnerText = arg1;"),
+            ("set", "arg0.setHTML(arg1);"),
+            ("new", "const ret = new SomeHTMLParser(arg0);"),
+            ("click", "arg0.click(); /* a remark */"),
+            ("click", "arg0.click(`x`);"),
         ] {
             let problems = with(name, body);
             assert_eq!(problems.len(), 1, "{body}: {problems:?}");
@@ -426,18 +451,19 @@ mod tests {
         let other = "fedcba9876543210";
         let text = page(&import("remove", other, "arg0.remove();"), "");
         let wasm = module(&[&format!("__wbg_remove_{other}")], &["start"]);
-        let allow = line("remove", "arg0.remove();");
+        let allow = listed(&text, &line("remove", "arg0.remove();"));
         assert_eq!(check_calls(&text, &wasm, &allow), Vec::<String>::new());
     }
 
     #[test]
     fn an_unused_line_of_the_list_is_refused() {
         let wasm = module(&[&format!("__wbg_remove_{HASH}")], &["start"]);
-        let allow = line(FINE.0, FINE.1) + "# a remark\n\n" + &line("click", "arg0.click();");
+        let lines = line(FINE.0, FINE.1) + "# a remark\n\n" + &line("click", "arg0.click();");
+        let allow = listed(&page(&fine(), ""), &lines);
         let problems = check_calls(&page(&fine(), ""), &wasm, &allow);
         assert_eq!(problems.len(), 1, "{problems:?}");
         holds(&problems, "an import that is not there: click");
-        let twice = line(FINE.0, FINE.1).repeat(2);
+        let twice = listed(&page(&fine(), ""), &line(FINE.0, FINE.1).repeat(2));
         holds(
             &check_calls(&page(&fine(), ""), &wasm, &twice),
             "a line twice",
@@ -447,7 +473,7 @@ mod tests {
     #[test]
     fn the_module_imports_what_the_glue_gives_and_nothing_more() {
         let text = page(&fine(), "");
-        let allow = line(FINE.0, FINE.1);
+        let allow = listed(&text, &line(FINE.0, FINE.1));
         let name = format!("__wbg_remove_{HASH}");
         let check = |wasm: &[u8]| check_calls(&text, wasm, &allow);
         assert_eq!(check(&module(&[&name], &["start"])), Vec::<String>::new());
@@ -503,6 +529,50 @@ mod tests {
         let names = [&name, "__wbindgen_throw", &format!("__wbg_click_{HASH}")];
         assert_eq!(keep(&all, &names), page(&all, ""));
         assert!(glue::keep_imports("", &BTreeSet::new()).is_err());
+    }
+
+    #[test]
+    fn a_change_beside_the_imports_is_refused() {
+        let wasm = module(&[&format!("__wbg_remove_{HASH}")], &["start"]);
+        let known = "function f() {\n    return __wbg_x_0123456789abcdef;\n}\n";
+        let text = page(&fine(), known);
+        let allow = listed(&text, &line(FINE.0, FINE.1));
+        let check = |rest: &str, allow: &str| check_calls(&page(&fine(), rest), &wasm, allow);
+        assert_eq!(check(known, &allow), Vec::<String>::new());
+        // Another hash, and other documentation.
+        let other = known.replace(HASH, "fedcba9876543210") + "/**\n * New.\n */\n";
+        assert_eq!(check(&other, &allow), Vec::<String>::new());
+        for rest in [
+            known.replace("return", "globalThis.taken = 1; return"),
+            known.to_owned() + "// new\n",
+            known.to_owned() + "fetch('https://example.org');\n",
+        ] {
+            holds(&check(&rest, &allow), "is not the one that was read");
+        }
+        let none = line(FINE.0, FINE.1);
+        holds(&check(known, &none), "is not the one that was read");
+        let twice = format!("{}\n{allow}", allow.lines().next().unwrap());
+        holds(&check(known, &twice), "is not the one that was read");
+    }
+
+    #[test]
+    fn a_comment_has_one_form() {
+        for rest in [
+            // What `wasm-bindgen` makes of `/// */ run(); /*`.
+            "/**\n * */ globalThis.taken = 1; /*\n */\n",
+            "/**\n */ run();\n",
+            "/**\n * a\nrun();\n */\n",
+            "/** run */\n",
+            "/**\n * a\n",
+            "run(); /* a */\n",
+            "*/\n",
+        ] {
+            holds(&alone(&page(&fine(), rest)), "the glue has a comment");
+        }
+        for end in ["\r", "\u{2028}", "\u{2029}"] {
+            let rest = format!("// a{end}run();\n");
+            holds(&alone(&page(&fine(), &rest)), "an end of a line");
+        }
     }
 
     #[test]

@@ -2,6 +2,8 @@
 //! start of the dashboard. The served file holds the glue and `start.js`, so
 //! nothing needs to import from it, and nothing else may be given away.
 
+use super::glue::without_docs;
+
 /// Classes of `wasm-streams`, which Leptos links and nothing here uses.
 const CLASSES: [&str; 3] = [
     "IntoUnderlyingByteSource",
@@ -24,12 +26,22 @@ pub fn take_exports(glue: &str) -> Result<String, String> {
             "the glue has the line `{line}` {n} times, not once"
         )),
     };
+    let lines: Vec<&str> = glue.lines().collect();
+    let code = without_docs(&lines)?;
     let classes = CLASSES.map(|name| format!("export class {name} {{"));
     for line in classes.iter().map(String::as_str).chain([LOADER, START]) {
         once(line)?;
     }
     if glue.trim_end().lines().last() != Some(LOADER) {
         return Err(format!("the last line of the glue is not `{LOADER}`"));
+    }
+    for line in &code {
+        let known = *line == LOADER || *line == START || classes.iter().any(|class| class == line);
+        if !known && names_export(line) {
+            return Err(format!(
+                "the glue has an export that is not expected: `{line}`"
+            ));
+        }
     }
     let mut out = String::with_capacity(glue.len());
     for line in glue.lines() {
@@ -38,10 +50,6 @@ pub fn take_exports(glue: &str) -> Result<String, String> {
         }
         if classes.iter().any(|class| class == line) {
             out.push_str(line.trim_start_matches("export "));
-        } else if line != START && names_export(line) {
-            return Err(format!(
-                "the glue has an export that is not expected: `{line}`"
-            ));
         } else {
             out.push_str(line);
         }
@@ -50,13 +58,8 @@ pub fn take_exports(glue: &str) -> Result<String, String> {
     Ok(out)
 }
 
-/// Whether a line of code has the word `export`. The comments that
-/// `wasm-bindgen` copies from our sources start with `/*` or `*`.
+/// Whether a line of code has the word `export`.
 fn names_export(line: &str) -> bool {
-    let code = line.trim_start();
-    !code.starts_with("/*")
-        && !code.starts_with('*')
-        && code
-            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-            .any(|word| word == "export")
+    line.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .any(|word| word == "export")
 }

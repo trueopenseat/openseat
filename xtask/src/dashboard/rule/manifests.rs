@@ -3,7 +3,7 @@
 //! this file, which a reviewer sees.
 
 use super::{Door, Problem};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use toml::{Table, Value};
 
 const WORKSPACE: &str = r#"
@@ -78,6 +78,9 @@ workspace = true
 /// The channel is compared with the root's elsewhere.
 const TOOLCHAIN: [&str; 3] = ["channel", "components", "targets"];
 
+/// The name of every crate of the lock, so that a review sees a new one.
+const CRATES: &str = "crates.txt";
+
 /// The crates of the repository; each other one is from crates.io.
 const OURS: [&str; 3] = ["dashboard-app", "dashboard-core", "openseat-types"];
 const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
@@ -137,6 +140,22 @@ pub fn check(sources: &BTreeMap<String, String>) -> Vec<Problem> {
             let packages = table.get("package").and_then(Value::as_array);
             if packages.is_none_or(Vec::is_empty) {
                 problem("Cargo.lock", "it names no crate".to_owned());
+            }
+            let names = packages.into_iter().flatten();
+            let names = names.filter_map(|p| p.get("name").and_then(Value::as_str));
+            let there: BTreeSet<&str> = names.collect();
+            let listed = sources.get(CRATES).map_or("", String::as_str);
+            let listed: BTreeSet<&str> = listed
+                .lines()
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .collect();
+            for name in there.symmetric_difference(&listed) {
+                let what = if there.contains(name) {
+                    "is new: a crate comes in by a decision (FE-6); then add it"
+                } else {
+                    "is no longer in the lock"
+                };
+                problem(CRATES, format!("{name} {what}"));
             }
             for package in packages.into_iter().flatten() {
                 let text = |key: &str| package.get(key).and_then(Value::as_str);

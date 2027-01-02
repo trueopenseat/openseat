@@ -190,5 +190,6 @@ fn check(repo: &Path) -> Vec<String> {
     if let Err(more) = rule::check(&repo.join("dashboard")) {
         problems.extend(more.iter().map(ToString::to_string));
     }
+    problems.extend(rule::tracked(repo).iter().map(ToString::to_string));
     problems
 }

@@ -4,6 +4,11 @@
 # what it does, and write the reason above it. What the check refuses in any case
 # is in `xtask/src/dashboard/glue.rs`.
 
+# The SHA-256 of all the rest of `app.js`: the runtime of `wasm-bindgen`, a function
+# for each kind of closure, and `app/src/start.js`. The hashes in names and the
+# documentation are left out. When it changes, read the change of `app.js` itself.
+everything beside the imports: a68108aeccc7c8974f56180e675c0c79d91aa1daf44c661f274a11f6adf8366b
+
 # The module's own start and memory, errors, and calls of a function that it holds.
 __wbindgen_debug_string: function(arg0, arg1) { const ret = debugString(arg1); const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc); const len1 = WASM_VECTOR_LEN; getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true); getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true); }
 __wbindgen_generic: function(arg0, arg1) { const ret = makeMutClosure(arg0, arg1, wasm_bindgen___convert__closures_____invoke___wasm_bindgen___JsValue__core___result__Result_____wasm_bindgen___JsError___true_); return ret; }

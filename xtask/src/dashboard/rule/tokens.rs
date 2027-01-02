@@ -29,6 +29,15 @@ impl fmt::Display for Token {
 /// The tokens of a source. A comment for the documentation is an attribute
 /// here, as it is for the compiler; other comments are gone.
 pub fn read(source: &str) -> Result<Vec<Token>, String> {
+    // The compiler takes `#!` and what is not an attribute behind it for the line
+    // of a shell, and leaves the line out; here a comment may begin in it. It also
+    // does not count a byte order mark, which may stand before.
+    if source.starts_with('\u{feff}') {
+        return Err("a byte order mark".to_owned());
+    }
+    if source.starts_with("#!") && !source.starts_with("#![") {
+        return Err("a first line with `#!`".to_owned());
+    }
     let stream: TokenStream = source.parse().map_err(|e| format!("not Rust: {e}"))?;
     let mut tokens = Vec::new();
     flatten(stream, &mut tokens);
@@ -115,7 +124,7 @@ macro_rules! ui {
 }
 "#;
 
-const MACROS: &[&str] = &[
+pub const MACROS: &[&str] = &[
     "assert",
     "assert_eq",
     "assert_ne",
@@ -169,7 +178,6 @@ const SERDE: &[&str] = &[
 /// another name. Each as `web-sys` spells it, and as the page does.
 const WORDS: &[&str] = &[
     "eval",
-    "Function",
     "Reflect",
     "constructor",
     "__proto__",
@@ -214,7 +222,6 @@ const WORDS: &[&str] = &[
     "set_immediate",
     "importScripts",
     "import_scripts",
-    "Worker",
     "SharedWorker",
     "shared_worker",
     "ServiceWorker",
@@ -243,7 +250,6 @@ const WORDS: &[&str] = &[
     "set_action",
     "createObjectURL",
     "create_object_url",
-    "Blob",
     "set_cookie",
     "set_domain",
     "inline_js",
@@ -258,11 +264,101 @@ const WORDS: &[&str] = &[
     "DirectiveAttribute",
     "BindAttribute",
     "SystemTime",
-    "Instant",
+    "AddAnyAttr",
+    "GlobalAttributes",
+    "GlobalOnAttributes",
+    "OnAttribute",
+    "OnTargetAttribute",
+    "ActionForm",
+    "MultiActionForm",
 ];
 
 /// Names that may be a word of a sentence, but are no name in the code.
-const NAMES: &[&str] = &["cookie", "push_state", "worker"];
+const NAMES: &[&str] = &[
+    "Blob",
+    "Function",
+    "Instant",
+    "Worker",
+    "cookie",
+    "into_inner",
+    "on_target",
+    "ping",
+    "push_state",
+    "worker",
+];
+
+/// The beginnings of the events' names: `onclick`, `set_onerror`. Leptos has a
+/// method for each, which takes a text, and `web-sys` a setter.
+const EVENTS: &[&str] = &[
+    "abort",
+    "after",
+    "animation",
+    "auxclick",
+    "before",
+    "blur",
+    "cancel",
+    "canplay",
+    "change",
+    "click",
+    "close",
+    "command",
+    "context",
+    "copy",
+    "cue",
+    "cut",
+    "dblclick",
+    "drag",
+    "drop",
+    "duration",
+    "emptied",
+    "ended",
+    "error",
+    "focus",
+    "formdata",
+    "fullscreen",
+    "gotpointer",
+    "hash",
+    "input",
+    "invalid",
+    "key",
+    "language",
+    "load",
+    "lostpointer",
+    "message",
+    "mouse",
+    "offline",
+    "online",
+    "page",
+    "paste",
+    "pause",
+    "play",
+    "pointer",
+    "popstate",
+    "progress",
+    "ratechange",
+    "rejection",
+    "reset",
+    "resize",
+    "scroll",
+    "security",
+    "seek",
+    "select",
+    "slot",
+    "stalled",
+    "storage",
+    "submit",
+    "suspend",
+    "timeupdate",
+    "toggle",
+    "touch",
+    "transition",
+    "unhandled",
+    "unload",
+    "volumechange",
+    "waiting",
+    "webkit",
+    "wheel",
+];
 
 /// Calls of a method that no file has: the builders of Leptos, which take what
 /// `ui!` refuses, and the page's own.
@@ -274,6 +370,7 @@ const CALLS: &[&str] = &[
     "directive",
     "domain",
     "formaction",
+    "href",
     "on",
     "open",
     "prop",
@@ -303,12 +400,6 @@ const ONLY_IN: &[(&[&str], bool, &[&str])] = &[
         &[UI, TRANSPORT],
     ),
     (&["JsValue"], true, &[UI, SESSION, TRANSPORT, PREFS]),
-    (&["document", "Document"], false, &[UI]),
-    (
-        &["window", "Window"],
-        false,
-        &[SESSION, TRANSPORT, PREFS, CLOCK],
-    ),
     (
         &[
             "create_element",
@@ -321,13 +412,30 @@ const ONLY_IN: &[(&[&str], bool, &[&str])] = &[
         true,
         &[UI],
     ),
+    (&["Window"], false, &[SESSION, TRANSPORT, PREFS, CLOCK]),
     (&["fetch", "Request", "RequestInit"], false, &[TRANSPORT]),
     (&["localStorage", "local_storage"], true, &[PREFS]),
     (&["sessionStorage", "session_storage"], true, &[SESSION]),
     (
-        &["location", "Location", "history", "History", "set_href"],
-        false,
+        &[
+            "set_href",
+            "location_hash",
+            "location_pathname",
+            "window_event_listener",
+            "window_event_listener_untyped",
+        ],
+        true,
         &[SESSION],
+    ),
+    (
+        &[
+            "debounce",
+            "queue_microtask",
+            "AnimationFrameRequestHandle",
+            "IdleCallbackHandle",
+        ],
+        true,
+        &[CLOCK],
     ),
     (&["replaceState", "replace_state"], true, &[SESSION]),
     (
@@ -348,6 +456,8 @@ const BEGIN: &[(&str, &[&str])] = &[
     ("setTimeout", &[CLOCK]),
     ("set_interval", &[CLOCK]),
     ("setInterval", &[CLOCK]),
+    ("request_animation_frame", &[CLOCK]),
+    ("request_idle_callback", &[CLOCK]),
     ("fetch_with_", &[TRANSPORT]),
     ("post_message_with_", &[]),
     ("send_beacon_with_", &[]),
@@ -363,13 +473,22 @@ const BEGIN: &[(&str, &[&str])] = &[
     ("add_event_listener", &[UI]),
 ];
 
+/// The page's own objects, each a function of Leptos's prelude or a method. The
+/// same word may be the name of a module, a field or a route of ours.
+const OBJECTS: &[(&str, &[&str])] = &[
+    ("document", &[UI]),
+    ("window", &[SESSION, TRANSPORT, PREFS, CLOCK]),
+    ("location", &[SESSION]),
+    ("history", &[SESSION]),
+];
+
 /// What no text holds, whatever stands around it.
-const IN_TEXT: &[&str] = &["javascript:", "data:", "blob:", "<script", "<iframe"];
+const IN_TEXT: &[&str] = &["<script", "<iframe"];
 
 /// The parts of Leptos that are used.
 const LEPTOS: &[&str] = &["ev", "mount", "prelude", "task"];
 
-/// Where `fn href` is written: of the routes, and of an address that was read.
+/// Where `fn checked_href` is written: of the routes, and of an address that was read.
 const ADDRESSES: &[&str] = &["core/src/route.rs", "core/src/safe_url.rs"];
 
 pub fn check(file: &str, tokens: &[Token]) -> Vec<Problem> {
@@ -387,11 +506,25 @@ pub fn check(file: &str, tokens: &[Token]) -> Vec<Problem> {
             let inner = &rest[len.0..len.1];
             check_attribute(file, inner, &rest[len.1 + 1..], &mut starts, &mut found);
             let comment = matches!(inner, [Token::Name(name), Token::Sign('='), Token::Text(_)] if name == "doc");
-            if !comment {
+            if comment {
+                // `wasm-bindgen` copies it into a comment of the glue as it is.
+                if matches!(&inner[2], Token::Text(text) if text.contains("*/")) {
+                    found.add(
+                        Door::Attributes,
+                        "a documentation with `*/`, which ends a comment of the glue".to_owned(),
+                    );
+                }
+                if matches!(&inner[2], Token::Text(text) if hides_a_sign(text)) {
+                    found.add(Door::Spelling, "a documentation hides a sign".to_owned());
+                }
+            } else {
                 check_words(file, inner, &mut found);
             }
             at += len.1 + 1;
             continue;
+        }
+        if rest[0] == Token::Sign('#') {
+            found.add(Door::Spelling, "a `#` that begins no attribute".to_owned());
         }
         if let [Token::Name(name), Token::Sign('!'), ..] = rest
             && name == "macro_rules"
@@ -494,7 +627,7 @@ fn check_attribute(
             inner.len() == 1 && name == "must_use"
                 || matches!(&inner[1..], [Token::Sign('='), Token::Text(_)])
         }
-        ("test", None) => inner.len() == 1,
+        ("test" | "default", None) => inner.len() == 1,
         ("cfg", Some(list)) => matches!(list, [Token::Name(what)] if what == "test"),
         ("derive", Some(list)) => all(
             list,
@@ -541,21 +674,51 @@ fn check_names(file: &str, tokens: &[Token], at: usize, found: &mut Found) {
     if matches!(name.as_str(), "extern" | "unsafe" | "macro") {
         found.add(Door::Spelling, format!("the word `{name}`"));
     }
-    if before == Some(&Token::Sign('.'))
-        && CALLS.contains(&name.as_str())
-        && matches!(rest, [Token::Open('('), ..] | [Token::Sign(':'), ..])
+    let member = before == Some(&Token::Sign('.'));
+    let of_path = tokens[..at].ends_with(&[Token::Sign(':'), Token::Sign(':')]);
+    let in_use = use_before(tokens, at);
+    let called = matches!(rest, [Token::Open('('), ..]);
+    let goes_on = matches!(rest, [Token::Sign(':'), Token::Sign(':'), ..]);
+    if CALLS.contains(&name.as_str())
+        && (member && (called || goes_on) || of_path && !goes_on && in_use.is_none())
     {
-        found.add(Door::Names, format!("the call `.{name}()`"));
+        found.add(Door::Names, format!("the call of `{name}`"));
     }
-    // A view has one for each attribute of its element. Without an argument it is
-    // that of our own types.
-    if before == Some(&Token::Sign('.'))
-        && name == "href"
+    for (object, files) in OBJECTS {
+        // A module, a part of a path, a field, or what a `use` of ours brings.
+        let ours = before == Some(&Token::Name("mod".to_owned()))
+            || matches!(rest, [Token::Sign(':'), ..])
+            || member
+            || in_use.is_some_and(|item| !item.contains(&Token::Name("prelude".to_owned())));
+        if object == name && !files.contains(&file) && (called || !ours) {
+            let files = files.join(", ");
+            found.add(
+                Door::Names,
+                format!("`{name}` of the page is for {files} alone"),
+            );
+        }
+    }
+    let event = name.strip_prefix("set_").unwrap_or(name).strip_prefix("on");
+    if event.is_some_and(|event| EVENTS.iter().any(|begin| event.starts_with(begin))) {
+        found.add(Door::Names, format!("the handler `{name}`"));
+    }
+    if name == "create_element" {
+        let known = matches!(rest, [Token::Open('('), Token::Text(tag), Token::Close(')'), ..]
+            if view::TAGS.contains(&tag.trim_matches('"')));
+        if !known {
+            found.add(
+                Door::Names,
+                "`create_element` without the name of a tag of the list as a text".to_owned(),
+            );
+        }
+    }
+    if member
+        && name == "checked_href"
         && !matches!(rest, [Token::Open('('), Token::Close(')'), ..])
     {
         found.add(
             Door::Names,
-            "the call `.href()` with an argument".to_owned(),
+            "`.checked_href()` with an argument, or not called".to_owned(),
         );
     }
     match name.as_str() {
@@ -572,13 +735,19 @@ fn check_names(file: &str, tokens: &[Token], at: usize, found: &mut Found) {
             if renamed {
                 found.add(Door::Names, "a `use` with another name (`as`)".to_owned());
             }
+            for name in macros_brought(item) {
+                found.add(
+                    Door::Macros,
+                    format!("a `use` that brings another `{name}`"),
+                );
+            }
         }
-        "fn" if matches!(rest.first(), Some(Token::Name(made)) if made == "href")
+        "fn" if matches!(rest.first(), Some(Token::Name(made)) if made == "checked_href")
             && !ADDRESSES.contains(&file) =>
         {
             found.add(
                 Door::Names,
-                format!("`fn href` is for {} alone", ADDRESSES.join(" and ")),
+                format!("`fn checked_href` is for {} alone", ADDRESSES.join(" and ")),
             );
         }
         // `JobId::new()`; with an argument it reads one that is there.
@@ -592,6 +761,42 @@ fn check_names(file: &str, tokens: &[Token], at: usize, found: &mut Found) {
         }
         _ => {}
     }
+}
+
+/// What stands between a `use` and the token at `at`, if one is not yet ended.
+fn use_before(tokens: &[Token], at: usize) -> Option<&[Token]> {
+    for from in (0..at).rev() {
+        match &tokens[from] {
+            Token::Sign(';') => return None,
+            Token::Name(word) if word == "use" => return Some(&tokens[from..at]),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The names of [`MACROS`] that the item of a `use` brings: what is called by
+/// them would then be something else. A `*` brings none: of `leptos::prelude`
+/// that was read in the pinned release, and our own crates give no macro away.
+pub fn macros_brought(item: &[Token]) -> Vec<&str> {
+    let mut found = Vec::new();
+    for (at, token) in item.iter().enumerate() {
+        let Token::Name(name) = token else { continue };
+        let brought = match &item[at + 1..] {
+            [] | [Token::Sign(',') | Token::Close(_), ..] => true,
+            [Token::Name(word), ..] => word == "as",
+            // `vec::{self, …}`
+            [Token::Sign(':'), Token::Sign(':'), list @ ..] => {
+                matches!(list, [Token::Open('{'), ..])
+                    && list[..=end_of(list)].contains(&Token::Name("self".to_owned()))
+            }
+            _ => false,
+        };
+        if brought && name != "ui" && MACROS.contains(&name.as_str()) {
+            found.push(name.as_str());
+        }
+    }
+    found
 }
 
 /// Whether what follows `leptos` is a part of it that is used: one, or a list.
@@ -637,6 +842,9 @@ fn check_words(file: &str, tokens: &[Token], found: &mut Found) {
                     );
                 }
                 let lower = text.to_lowercase();
+                if let Some(scheme) = begins_an_address(&lower) {
+                    found.add(Door::Names, format!("a text that begins with `{scheme}`"));
+                }
                 for part in IN_TEXT.iter().filter(|part| lower.contains(**part)) {
                     found.add(Door::Names, format!("a text with `{part}`"));
                 }
@@ -730,7 +938,24 @@ fn check_generic(tokens: &[Token], found: &mut Found) {
     }
 }
 
-/// Whether a text spells a letter, a digit, `:` or `<` by its number, or goes on
+/// The scheme that a text begins with, if it is one that holds its content. In
+/// the middle of a text it is a word: "No data: try again".
+fn begins_an_address(text: &str) -> Option<&'static str> {
+    let inside = text
+        .trim_start_matches(['b', 'c', 'r', '#'])
+        .strip_prefix('"')?;
+    let inside = inside.trim_start();
+    if inside.starts_with("javascript:") {
+        return Some("javascript:");
+    }
+    ["data:", "blob:"].into_iter().find(|scheme| {
+        inside
+            .strip_prefix(scheme)
+            .is_some_and(|rest| !rest.starts_with(char::is_whitespace))
+    })
+}
+
+/// Whether a text spells a letter, a digit, `:`, `<`, `*` or `/` by its number, or goes on
 /// in the next line behind a `\\`: then the words are not where we look.
 fn hides_a_sign(text: &str) -> bool {
     if text.starts_with('r') || text.starts_with("br") {
@@ -751,7 +976,9 @@ fn hides_a_sign(text: &str) -> bool {
         let sign = number
             .and_then(|n| u32::from_str_radix(&n.replace('_', ""), 16).ok())
             .and_then(char::from_u32);
-        if sign.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '<')) {
+        if sign
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '<' | '*' | '/'))
+        {
             return true;
         }
         // Over the sign behind it, which may be another `\\`.

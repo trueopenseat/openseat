@@ -196,22 +196,13 @@ fn each_evasion_is_refused() {
             "fn f(v: V) { v.prop(\"outerHTML\", \"\") }",
             "`outerHTML`",
         ),
-        (Names, "fn f(v: V) { v.attr(\"a\", \"\") }", "`.attr()`"),
-        (
-            Names,
-            "fn f(v: V) { v.prop::<A>(\"a\", \"\") }",
-            "`.prop()`",
-        ),
-        (Names, "fn f(v: V) { v.style(\"a\") }", "`.style()`"),
-        (Names, "fn f(v: V) { v.href(\"a\") }", "`.href()` with"),
-        (
-            Names,
-            "impl X { fn href(&self) -> String { self.0.clone() } }",
-            "`fn href`",
-        ),
+        (Names, "fn f(v: V) { v.attr(\"a\", \"\") }", "`attr`"),
+        (Names, "fn f(v: V) { v.prop::<A>(\"a\", \"\") }", "`prop`"),
+        (Names, "fn f(v: V) { v.style(\"a\") }", "`style`"),
+        (Names, "fn f(v: V) { v.href(\"a\") }", "`href`"),
         (Names, "fn f() { document() }", "`document`"),
         (Names, "fn f() { window().open() }", "`window`"),
-        (Names, "fn f(w: W) { w.open() }", "`.open()`"),
+        (Names, "fn f(w: W) { w.open() }", "`open`"),
         (
             Names,
             "fn f(e: E) { e.unchecked_into() }",
@@ -238,6 +229,163 @@ fn each_evasion_is_refused() {
         ),
     ] {
         missed.refused(door, SCREEN, text, why);
+    }
+    // Found by the review of this rule.
+    for (door, file, text, why) in [
+        (
+            Attributes,
+            SCREEN,
+            "/// A */ run(); /*\nfn f() {}",
+            "ends a comment",
+        ),
+        (
+            Attributes,
+            SCREEN,
+            "/** A \n/* */ */ fn f() {}",
+            "ends a comment",
+        ),
+        (
+            Attributes,
+            SCREEN,
+            "#[doc = \"*/ run(); /*\"] fn f() {}",
+            "ends a comment",
+        ),
+        (Spelling, SCREEN, "#[doc = \"\\x2a/\"] fn f() {}", "hides"),
+        (Spelling, SCREEN, "fn f() {} # !", "`#`"),
+        (
+            Macros,
+            SCREEN,
+            "use openseat_types::names::format;",
+            "`format`",
+        ),
+        (
+            Macros,
+            SCREEN,
+            "use openseat_types::names::{a, vec};",
+            "`vec`",
+        ),
+        (
+            Macros,
+            SCREEN,
+            "use openseat_types::names::vec::{self};",
+            "`vec`",
+        ),
+        (
+            Names,
+            SCREEN,
+            "fn f(d: D) { d.create_element(\"script\") }",
+            "`create_element`",
+        ),
+        (
+            Names,
+            "app/src/ui.rs",
+            "fn f(d: D) { d.create_element(\"script\") }",
+            "`create_element`",
+        ),
+        (
+            Names,
+            "app/src/ui.rs",
+            "fn f(d: D, n: &str) { d.create_element(n) }",
+            "`create_element`",
+        ),
+        (
+            Names,
+            "app/src/ui.rs",
+            "fn f() { g(D::create_element) }",
+            "`create_element`",
+        ),
+        (
+            Names,
+            SCREEN,
+            "fn f(v: V) { V::attr(v, \"srcdoc\") }",
+            "`attr`",
+        ),
+        (Names, SCREEN, "fn f(w: W) { W::open(w) }", "`open`"),
+        (
+            Names,
+            SCREEN,
+            "fn f(v: V) { v.into_inner() }",
+            "`into_inner`",
+        ),
+        (Names, SCREEN, "fn f(v: V) { v.ping(\"x\") }", "`ping`"),
+        (
+            Names,
+            SCREEN,
+            "fn f(v: V) { v.on_target(c, g) }",
+            "`on_target`",
+        ),
+        (
+            Names,
+            SCREEN,
+            "fn f(v: V) { v.onclick(\"x\") }",
+            "`onclick`",
+        ),
+        (
+            Names,
+            SCREEN,
+            "fn f(v: V) { v.onpointerdown(\"x\") }",
+            "`onpointerdown`",
+        ),
+        (
+            Names,
+            SCREEN,
+            "fn f(v: V) { v.set_onerror(None) }",
+            "`set_onerror`",
+        ),
+        (
+            Names,
+            SCREEN,
+            "fn f(v: V) { OnAttribute::on(v) }",
+            "`OnAttribute`",
+        ),
+        (
+            Names,
+            SCREEN,
+            "fn f(v: V) { GlobalAttributes::lang(v) }",
+            "`GlobalAttributes`",
+        ),
+        (Names, SCREEN, "fn f() { ActionForm(p) }", "`ActionForm`"),
+        (
+            Names,
+            SCREEN,
+            "fn f(v: V) { v.checked_href(\"a\") }",
+            "`.checked_href()` with",
+        ),
+        (
+            Names,
+            SCREEN,
+            "impl X { fn checked_href(&self) {} }",
+            "`fn checked_href`",
+        ),
+        (
+            Names,
+            SCREEN,
+            "fn f() { let d = document; d() }",
+            "`document`",
+        ),
+        (
+            Names,
+            SCREEN,
+            "fn f() { let l = self::location; l() }",
+            "`location`",
+        ),
+        (
+            Names,
+            SCREEN,
+            "fn f() { crate::screens::location() }",
+            "`location`",
+        ),
+        (Names, SCREEN, "fn f(w: W) { w.history() }", "`history`"),
+        (Names, SCREEN, "fn f() { let h = W::history; }", "`history`"),
+    ] {
+        missed.refused(door, file, text, why);
+    }
+    for word in "request_animation_frame request_animation_frame_with_handle debounce \
+         request_idle_callback request_idle_callback_with_handle location_hash location_pathname \
+         window_event_listener window_event_listener_untyped queue_microtask"
+        .split_whitespace()
+    {
+        missed.refused(Names, SCREEN, &format!("fn f() {{ {word}(g) }}"), word);
     }
     // In the files that may do more, the rest is refused all the same.
     missed.refused(
@@ -282,7 +430,7 @@ fn each_word_of_the_design_is_refused_as_code_and_in_a_text() {
          create_attribute insert_adjacent_element insert_adjacent_text insert_adjacent_html \
          define_property set_prototype_of web_socket service_worker import_scripts inner_html \
          outer_html set_html_unsafe create_contextual_fragment create_html_document DomParser \
-         eval Function inline_js js_name Reflect HtmlDocument create_object_url local_storage \
+         eval inline_js js_name Reflect HtmlDocument create_object_url local_storage \
          session_storage replace_state JsCast dyn_into unchecked_into \
          innerHTML outerHTML insertAdjacentHTML setHTMLUnsafe DOMParser srcdoc setTimeout \
          XMLHttpRequest WebSocket EventSource SharedWorker localStorage sessionStorage \
@@ -299,7 +447,7 @@ fn each_word_of_the_design_is_refused_as_code_and_in_a_text() {
         }
     }
     // Words of a sentence: refused as code alone.
-    for word in "domain cookie window document fetch Request history location worker set_href open"
+    for word in "Function Worker Blob Window domain cookie window document fetch Request history location worker set_href open"
         .split_whitespace()
     {
         missed.refused(
@@ -360,8 +508,8 @@ fn each_evasion_in_a_view_is_refused() {
         ("<a href=\"//example.org\"/>", "`href`"),
         ("<a href=address/>", "`href`"),
         ("<a href={address}/>", "`href`"),
-        ("<a href={format!(\"x\").href()}/>", "`href`"),
-        ("<a href={(f)(x).href()}/>", "`href`"),
+        ("<a href={format!(\"x\").checked_href()}/>", "`href`"),
+        ("<a href={(f)(x).checked_href()}/>", "`href`"),
         ("text", "`text` where a tag"),
         ("class = \"x\", <p/>", "`class` where a tag"),
         ("<!DOCTYPE>", "without a plain name"),
@@ -628,8 +776,8 @@ pub fn space<'a>(rows: Vec<Row>, name: &'a str) -> impl IntoView {
     ui! {
         <>
             <a href="#main" class="skip">"To the content"</a>
-            <a href={Route::Space.href()} rel="noreferrer">{name}</a>
-            <a href={row.address.href()}>"Open"</a>
+            <a href={Route::Space.checked_href()} rel="noreferrer">{name}</a>
+            <a href={row.address.checked_href()}>"Open"</a>
             <input type="text" data-1p-ignore aria-label="Name" tabindex=0 disabled=off required/>
             <button on:click:capture={move |_| save.run(())} aria-busy={busy.get()}>"Save"</button>
             <Show when={move || open.get()} fallback={|| ()}>
@@ -653,7 +801,7 @@ pub fn space<'a>(rows: Vec<Row>, name: &'a str) -> impl IntoView {
         ),
         (
             "core/src/route.rs",
-            "impl Route { pub fn href(&self) -> String { String::new() } }",
+            "impl Route { pub fn checked_href(&self) -> String { String::new() } }",
         ),
         (
             "app/src/session.rs",
@@ -671,4 +819,193 @@ pub fn space<'a>(rows: Vec<Row>, name: &'a str) -> impl IntoView {
     ] {
         assert_eq!(with(file, text), [], "{file}");
     }
+    // Ordinary code and ordinary sentences.
+    for text in [
+        "#[derive(Default)] enum Tab { #[default] All, History, Location, Document }",
+        "mod history; use crate::screens::history; fn f() -> Tab { Tab::History }",
+        "mod location; use self::location::Place; fn f(x: location::Place) { x.location; }",
+        "use crate::screens::{document, history}; fn f() { history::screen(document::Kind::New) }",
+        "enum Route { Document(Id), Location, History } fn f(r: Route) { Route::Location; }",
+        "const A: [&str; 3] = [\"No data: try again\", \"Metadata: \", \"Data: 3 rows\"];",
+        "const A: &str = \"A Worker calls a Function in an Instant\";",
+        "fn f(one: One, once: Once) { one.only(once.ongoing()) }",
+    ] {
+        assert_eq!(with(SCREEN, text), [], "{text}");
+    }
+}
+
+#[test]
+fn a_first_line_that_the_compiler_leaves_out_is_refused() {
+    for (begin, why) in [
+        ("#!/*\n", "a first line with `#!`"),
+        ("#! /*\n", "a first line with `#!`"),
+        ("#!/usr/bin/env run\n", "a first line with `#!`"),
+        // Here it is an attribute to the compiler too; nobody writes it.
+        ("#! /* x */ [allow(dead_code)]\n", "a first line with `#!`"),
+        ("\u{feff}#!/*\n", "a byte order mark"),
+        ("\u{feff}", "a byte order mark"),
+    ] {
+        let mut sources = real();
+        let source = sources.get_mut("core/src/lib.rs").unwrap();
+        *source = format!("{begin}{source}// */\n");
+        let problems = check_sources(&sources).unwrap_err();
+        assert!(
+            problems.iter().any(|p| p.door == Door::Spelling
+                && p.file == "core/src/lib.rs"
+                && p.what.contains(why)),
+            "{begin}: {problems:?}"
+        );
+    }
+}
+
+#[test]
+fn a_rule_that_read_nothing_fails() {
+    for file in ["app/src/lib.rs", "core/src/lib.rs"] {
+        let mut sources = real();
+        sources.remove(file);
+        let problems = check_sources(&sources).unwrap_err();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.door == Door::Files && p.file == file && p.what == "it is not there"),
+            "{problems:?}"
+        );
+    }
+    let mut sources = real();
+    for (_, text) in sources.iter_mut().filter(|(file, _)| file.ends_with(".rs")) {
+        text.clear();
+    }
+    let problems = check_sources(&sources).unwrap_err();
+    assert!(problems.iter().any(|p| p.what == "nothing was read"));
+}
+
+#[test]
+fn a_crate_that_is_new_in_the_lock_is_seen() {
+    let mut sources = real();
+    sources.get_mut("Cargo.lock").unwrap().push_str(
+        "\n[[package]]\nname = \"more\"\nversion = \"1.0.0\"\nsource = \
+         \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"00\"\n",
+    );
+    sources.get_mut("crates.txt").unwrap().push_str("gone\n");
+    let problems = check_sources(&sources).unwrap_err();
+    let whats: Vec<&str> = problems.iter().map(|p| p.what.as_str()).collect();
+    assert_eq!(problems.len(), 2, "{whats:?}");
+    assert!(whats[0].starts_with("gone is no longer"), "{whats:?}");
+    assert!(whats[1].starts_with("more is new"), "{whats:?}");
+    sources.remove("crates.txt");
+    assert!(check_sources(&sources).unwrap_err().len() > 100);
+}
+
+#[test]
+fn a_door_in_openseat_types_is_refused() {
+    let dir = repository().unwrap().join("crates/openseat-types");
+    let read = types::check(&dir).unwrap();
+    assert!(read.files > 5 && read.tokens > 5000, "{read:?}");
+    let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+    for (a, b, why) in [
+        (
+            "[package]\n",
+            "[package]\nbuild = \"b.rs\"\n",
+            "`package.build`",
+        ),
+        (
+            "[package]\n",
+            "[package]\nlinks = \"x\"\n",
+            "`package.links`",
+        ),
+        (
+            "[dependencies]\n",
+            "[lib]\nproc-macro = true\n[dependencies]\n",
+            "`lib.proc-macro`",
+        ),
+        (
+            "[dependencies]\n",
+            "[build-dependencies]\nx = \"1\"\n[dependencies]\n",
+            "`build-",
+        ),
+        (
+            "[dependencies]\n",
+            "[dependencies]\nmore.workspace = true\n",
+            "the crate more",
+        ),
+        (
+            "[dependencies]\n",
+            "[target.'cfg(unix)'.dependencies]\nmore.workspace = true\n[dependencies]\n",
+            "the crate more",
+        ),
+        (
+            "uuid.workspace = true",
+            "uuid = { git = \"https://example.org\" }",
+            "the crate uuid",
+        ),
+    ] {
+        assert!(manifest.contains(a), "{a}");
+        let problems = types::check_manifest(&manifest.replacen(a, b, 1));
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.door == Door::Types && p.what.contains(why)),
+            "{b}: {problems:?}"
+        );
+    }
+    for (text, why) in [
+        (
+            "#[macro_export] macro_rules! format { () => {} }",
+            "macro_export",
+        ),
+        (
+            "#[cfg_attr(all(), macro_export)] macro_rules! x { () => {} }",
+            "macro_export",
+        ),
+        ("include!(\"x.inc\");", "`include!`"),
+        ("#[path = \"x.txt\"] mod x;", "`path`"),
+        ("impl X { pub fn checked_href(&self) {} }", "`checked_href`"),
+        ("pub use std::print as format;", "another `format`"),
+        ("pub use x::vec;", "another `vec`"),
+        ("extern crate x;", "`extern`"),
+    ] {
+        let found = types::check_source(&tokens::read(text).unwrap());
+        assert!(
+            found.iter().any(|what| what.contains(why)),
+            "{text}: {found:?}"
+        );
+    }
+    let base = empty("rule-types");
+    assert!(
+        types::check(&base)
+            .unwrap_err()
+            .iter()
+            .any(|p| p.what == "nothing was read")
+    );
+    std::fs::create_dir_all(base.join("src")).unwrap();
+    std::fs::write(base.join("Cargo.toml"), &manifest).unwrap();
+    std::fs::write(base.join("src/lib.rs"), "fn f() {}").unwrap();
+    types::check(&base).unwrap();
+    std::fs::write(base.join("build.rs"), "fn main() {}").unwrap();
+    let problems = types::check(&base).unwrap_err();
+    assert_eq!(problems[0].what, "a build script");
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn a_file_of_git_where_only_tools_write_is_refused() {
+    let base = empty("rule-tracked");
+    let git = |args: &[&str]| {
+        let done = std::process::Command::new("git")
+            .current_dir(&base)
+            .args(args)
+            .output();
+        assert!(done.unwrap().status.success(), "{args:?}");
+    };
+    git(&["init", "-q"]);
+    for dir in ["target", "out", "node_modules"] {
+        std::fs::create_dir_all(base.join("dashboard").join(dir)).unwrap();
+        std::fs::write(base.join("dashboard").join(dir).join("x.rs"), "").unwrap();
+    }
+    assert_eq!(tracked(&base), []);
+    git(&["add", "-f", "dashboard"]);
+    let files: Vec<String> = tracked(&base).into_iter().map(|p| p.file).collect();
+    assert_eq!(files, ["node_modules/x.rs", "out/x.rs", "target/x.rs"]);
+    std::fs::remove_dir_all(base.join(".git")).unwrap();
+    std::fs::remove_dir_all(base).unwrap();
 }

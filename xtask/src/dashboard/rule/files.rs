@@ -12,6 +12,7 @@ const TOP: &[&str] = &[
     "Cargo.lock",
     "Cargo.toml",
     "build.mjs",
+    "crates.txt",
     "deny.toml",
     "glue-allow.txt",
     "package-lock.json",
@@ -31,7 +32,7 @@ const STATIC: &[&str] = &[
 ];
 
 /// What tools make there. Git does not keep it, and it is not read.
-const MADE: &[&str] = &["node_modules", "out", "target"];
+const MADE: [&str; 3] = ["node_modules", "out", "target"];
 
 /// Whether a file may be there.
 pub fn allowed(path: &str) -> bool {
@@ -51,6 +52,34 @@ pub fn allowed(path: &str) -> bool {
             rest.iter().all(|name| plain(name)) && path.ends_with(".rs")
         }
         _ => false,
+    }
+}
+
+/// The files that Git keeps where only tools write. They would not be read.
+pub fn tracked(repo: &Path) -> Vec<Problem> {
+    let problem = |file: &str, what: &str| Problem {
+        door: Door::Files,
+        file: file.to_owned(),
+        what: what.to_owned(),
+    };
+    let output = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["ls-files", "-z", "--"])
+        .args(MADE.map(|dir| format!("dashboard/{dir}")))
+        .output();
+    match output {
+        Ok(output) if output.status.success() => output
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|name| !name.is_empty())
+            .map(|name| {
+                let name = String::from_utf8_lossy(name);
+                let name = name.strip_prefix("dashboard/").unwrap_or(&name);
+                problem(name, "a file where only tools write")
+            })
+            .collect(),
+        Ok(output) => vec![problem("", &String::from_utf8_lossy(&output.stderr))],
+        Err(e) => vec![problem("", &format!("cannot start git: {e}"))],
     }
 }
 

@@ -12,6 +12,7 @@ mod manifests;
 #[cfg(test)]
 mod tests;
 mod tokens;
+mod types;
 mod view;
 
 use std::collections::BTreeMap;
@@ -29,6 +30,7 @@ pub enum Door {
     Names,
     Views,
     Small,
+    Types,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -54,8 +56,13 @@ pub struct Read {
 
 /// Reads `dashboard` below a repository.
 pub fn check(dashboard: &Path) -> Result<Read, Vec<Problem>> {
-    check_sources(&files::read(dashboard)?)
+    let read = check_sources(&files::read(dashboard)?)?;
+    types::check(&dashboard.join("../crates/openseat-types"))?;
+    Ok(read)
 }
+
+/// The files that Git keeps where this rule does not look.
+pub use files::tracked;
 
 /// Checks the files by their path below `dashboard/`.
 fn check_sources(sources: &BTreeMap<String, String>) -> Result<Read, Vec<Problem>> {
@@ -77,6 +84,21 @@ fn check_sources(sources: &BTreeMap<String, String>) -> Result<Read, Vec<Problem
                 what,
             }),
         }
+    }
+    let mut missing = |file: &str, what: &str| {
+        problems.push(Problem {
+            door: Door::Files,
+            file: file.to_owned(),
+            what: what.to_owned(),
+        });
+    };
+    for file in ["app/src/lib.rs", "core/src/lib.rs"] {
+        if !sources.contains_key(file) {
+            missing(file, "it is not there");
+        }
+    }
+    if read.files == 0 || read.tokens == 0 {
+        missing("", "nothing was read");
     }
     if problems.is_empty() {
         Ok(read)

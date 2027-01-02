@@ -377,6 +377,13 @@ fn the_exports_are_taken_only_from_the_text_we_expect() {
             "no start",
             glue.replace("export function start() {", "function start() {"),
         ),
+        (
+            "an export behind a comment that ended early",
+            glue.replace(
+                "export function start() {",
+                "/**\n * */ export let a; /*\n */\nexport function start() {",
+            ),
+        ),
         ("nothing", String::new()),
     ] {
         assert_ne!(changed, glue, "{what}");

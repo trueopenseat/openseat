@@ -6,6 +6,7 @@
 //! The text is cut into words and signs, without the blanks. That is enough for
 //! code which a tool writes; a form that we do not know is refused.
 
+use super::tools::sha256;
 use std::collections::BTreeSet;
 
 /// What stands before the first import and after the last one.
@@ -64,6 +65,9 @@ pub struct Import {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Glue {
     pub imports: Vec<Import>,
+    /// The SHA-256 of everything beside the table of imports, without the hashes
+    /// and the documentation.
+    pub rest: String,
     pub exports: Vec<String>,
     pub classes: Vec<String>,
     /// The module's own exports that the glue uses.
@@ -86,6 +90,9 @@ pub fn glue(text: &str) -> Result<Glue, Vec<String>> {
         let tokens = tokens(&code);
         for why in refused(&tokens) {
             problems.push(format!("refused: import {stem} ({why})"));
+        }
+        if code.contains("/*") || code.contains('`') {
+            problems.push(format!("refused: import {stem} (a comment or a template)"));
         }
         if code.contains('\\') {
             problems.push(format!("refused: import {stem} (a spelling with `\\`)"));
@@ -118,7 +125,16 @@ pub fn glue(text: &str) -> Result<Glue, Vec<String>> {
         }
     }
 
-    let code = code(&outside).join("\n");
+    if text.contains(['\r', '\u{2028}', '\u{2029}']) {
+        problems.push("the glue has an end of a line that is not `\\n`".to_owned());
+    }
+    let whole = without_docs(&outside).map_err(|e| vec![e])?;
+    let rest = sha256(without_hashes(&whole.join("\n")).as_bytes());
+    let code: Vec<&str> = whole
+        .into_iter()
+        .filter(|line| !line.trim_start().starts_with("//") && *line != NAME_OF_A_FUNCTION)
+        .collect();
+    let code = code.join("\n");
     let tokens = tokens(&code);
     for why in refused(&tokens) {
         problems.push(format!("refused beside the imports: {why}"));
@@ -160,6 +176,7 @@ pub fn glue(text: &str) -> Result<Glue, Vec<String>> {
     }
     Ok(Glue {
         imports,
+        rest,
         exports,
         classes: tokens
             .windows(2)
@@ -304,20 +321,30 @@ fn without_hashes(text: &str) -> String {
     out + rest
 }
 
-/// The code of these lines: without line comments, without the comments that
-/// `wasm-bindgen` copies from sources, and without the one line we know.
-fn code<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+/// These lines without the documentation that `wasm-bindgen` copies from sources.
+/// A comment has one form: `/**`, lines that begin with `*`, and `*/`. Another is
+/// an error, because what stands behind a comment that ended early is code.
+pub fn without_docs<'a>(lines: &[&'a str]) -> Result<Vec<&'a str>, String> {
     let mut comment = false;
     let mut out = Vec::new();
     for line in lines {
         let text = line.trim();
-        if comment || text.starts_with("/**") {
-            comment = !text.ends_with("*/");
-        } else if !text.starts_with("//") && *line != NAME_OF_A_FUNCTION {
-            out.push(*line);
+        match (comment, text) {
+            (false, "/**") => comment = true,
+            (true, "*/") => comment = false,
+            (true, _) if (text == "*" || text.starts_with("* ")) && !text.contains("*/") => {}
+            (false, _) if !text.contains("/*") && !text.contains("*/") => out.push(*line),
+            _ => {
+                return Err(format!(
+                    "the glue has a comment in a form that we do not know: `{text}`"
+                ));
+            }
         }
     }
-    out
+    if comment {
+        return Err("the glue has a comment without an end".to_owned());
+    }
+    Ok(out)
 }
 
 fn exports(code: &str) -> Vec<String> {
@@ -383,7 +410,9 @@ fn refused(tokens: &[&str]) -> Vec<&'static str> {
             "open" if called => {
                 found.insert("open");
             }
-            name if member && name.contains("HTML") => {
+            name if name.contains("HTML")
+                && !(name.starts_with("HTML") && name.ends_with("Element")) =>
+            {
                 found.insert("markup from a string");
             }
             _ => {}
