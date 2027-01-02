@@ -9,6 +9,7 @@ pub mod attachments;
 pub mod auth;
 pub mod backends;
 pub mod bundles;
+pub mod caches;
 pub mod changes;
 pub mod content_types;
 pub mod deployments;
@@ -340,6 +341,14 @@ pub fn asked(caller: &Caller, space: &openseat_store::model::Space) -> openseat_
         sets_visibility: caller.p.may_set_who_opens(&space.name),
         client: Some(caller.ctx.client),
         owner: Some(space.owner),
+        // A person by a session, or by the token of `openseat login`. A token
+        // made for a program names nobody, whoever made it: what it builds is
+        // not for the builds of that person (C3).
+        person: (caller.p.session.is_some()
+            || caller.p.dashboard.is_some()
+            || caller.p.signed_in_at.is_some())
+        .then(|| caller.user_id()),
+        clean_build: false,
     }
 }
 
@@ -730,7 +739,7 @@ async fn unrouted() -> Response {
 pub fn router(app: Arc<App>) -> Router {
     use types::{
         access as t_access, addresses as t_addresses, admin as t_admin, auth as t_auth,
-        bundles as t_bundles, changes as t_changes, content_types as t_types,
+        bundles as t_bundles, caches as t_caches, changes as t_changes, content_types as t_types,
         deployments as t_deployments, device as t_device, foreign_bundles as t_foreign,
         galaxies as t_galaxies, groups as t_groups, hooks as t_hooks, hub_socket as t_hub,
         identities as t_identities, instances as t_instances, integrations as t_integrations,
@@ -780,6 +789,7 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_schedules::RESUME, schedules::resume)
         .mount(&t_instances::LIST, instances::list)
         .mount(&t_instances::RESTART, instances::restart)
+        .mount(&t_caches::CLEAR, caches::clear)
         .mount(&t_logs::LOGS, logs::logs)
         .mount(&t_logs::EVENTS, logs::events)
         .mount(&t_logs::HUB_EVENTS, logs::hub_events)

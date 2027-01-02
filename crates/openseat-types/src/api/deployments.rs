@@ -223,6 +223,11 @@ pub struct CreateDeployment {
     /// otherwise be refused with `deploy.in_progress`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wait: bool,
+    /// Build without what earlier builds compiled. Nothing but a Rust build on
+    /// a server with a cache has any. Left out when false: a server of an
+    /// earlier release does not know it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clean_build: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

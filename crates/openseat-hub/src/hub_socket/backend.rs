@@ -474,6 +474,20 @@ impl Environments for SocketBackend {
             .plan_on_image(plan, bundle_dir, space, steps, bundle, image)
     }
 
+    fn caches_rust(&self) -> bool {
+        self.inner.caches_rust()
+    }
+
+    fn plan_with_cache(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+        cache: openseat_exec::env::BuildCache,
+    ) -> Result<EnvironmentSpec> {
+        self.inner.plan_with_cache(plan, bundle_dir, space, cache)
+    }
+
     fn refused_on_image(&self, plan: &EnvironmentPlan, steps: &[PlanStep]) -> Result<()> {
         self.inner.refused_on_image(plan, steps)
     }

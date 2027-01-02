@@ -11,6 +11,7 @@ pub mod admin;
 pub mod auth;
 pub mod backends;
 pub mod bundles;
+pub mod caches;
 pub mod changes;
 pub mod content_types;
 pub mod deployments;
@@ -902,6 +903,7 @@ pub const ROUTES: &[Route] = &[
     changes::GET,
     instances::LIST,
     instances::RESTART,
+    caches::CLEAR,
     logs::LOGS,
     logs::EVENTS,
     logs::HUB_EVENTS,

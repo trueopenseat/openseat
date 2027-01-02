@@ -77,6 +77,9 @@ pub struct RetentionReport {
     /// Trees under the environments' directory that nothing recorded,
     /// removed (stage 5, C97).
     pub unrecorded_trees: u64,
+    /// What of the cache of Rust builds was removed: directories of builds and
+    /// spaces that are gone, and what was over `cache.max_size`.
+    pub cargo_cache: u64,
     /// Published outputs of jobs beyond `outputs_kept`.
     pub outputs: u64,
     pub log_files: u64,
@@ -1107,6 +1110,11 @@ impl<S: Store + 'static> Deployer<S> {
             "unrecorded trees",
             self.sweep_unrecorded_trees(now).await
         );
+        part!(
+            cargo_cache,
+            "the cache of Rust builds",
+            self.clean_cargo_cache(now).await
+        );
         if !renewed.alive() {
             report.stopped = true;
             return;
@@ -1465,6 +1473,8 @@ impl<S: Store + 'static> Deployer<S> {
         // Written with the rows; given to the event writer too, which keeps
         // it once.
         inner.events.record(event);
+        // No build of it runs any more, and nothing asks for these again.
+        self.remove_slots_of(space_id).await;
 
         // The space is gone for every user and for the dispatcher; the Hub
         // owes the removal. Its outputs are served no more.

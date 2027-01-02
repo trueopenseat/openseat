@@ -46,7 +46,7 @@ pub struct DeployArgs {
     follow: Option<DeploymentId>,
     /// Cancel a deployment, by its id, until its version is being
     /// activated. The version that is active stays active.
-    #[arg(long, value_name = "ID", conflicts_with_all = ["wait", "detach", "output", "follow", "from_source", "keep_settings", "galaxy"])]
+    #[arg(long, value_name = "ID", conflicts_with_all = ["wait", "detach", "output", "follow", "from_source", "keep_settings", "galaxy", "clean_build"])]
     cancel: Option<DeploymentId>,
     /// Write the bundle to a file and stop; nothing is sent.
     #[arg(long, short, value_name = "FILE")]
@@ -80,6 +80,10 @@ pub struct DeployArgs {
     /// and openseat.toml's settings are not used.
     #[arg(long, conflicts_with_all = ["output", "follow", "from_source"])]
     keep_settings: bool,
+    /// Build without anything that earlier Rust builds of the space compiled.
+    /// The next deployment uses it again; `openseat cache clear` removes it.
+    #[arg(long, conflicts_with_all = ["output", "follow"])]
+    clean_build: bool,
     /// Make the space in this galaxy if it does not exist yet. One that
     /// exists elsewhere is refused before anything is uploaded; `openseat
     /// spaces move` moves it.
@@ -666,6 +670,7 @@ pub fn deploy(ctx: &Ctx, args: DeployArgs) -> Result<()> {
             wait: args.wait,
             foreign_bundle_id: None,
             keep_settings: args.keep_settings,
+            clean_build: args.clean_build,
         },
         None,
     )?;
@@ -797,6 +802,7 @@ fn deploy_from_source(ctx: &Ctx, args: &DeployArgs) -> Result<()> {
             wait: args.wait,
             foreign_bundle_id: None,
             keep_settings: false,
+            clean_build: args.clean_build,
         },
     )?;
     // Remembered once the Hub accepted it: the next deployment from the
