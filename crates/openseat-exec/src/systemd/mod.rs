@@ -14,6 +14,8 @@
 pub mod helper_client;
 pub mod protocol;
 pub mod runtime_dir;
+#[cfg(test)]
+mod target_reuse;
 pub mod volumes;
 
 use crate::backend::{
@@ -23,7 +25,9 @@ use crate::backend::{
     Status, Storage, VolumeSupport, VolumeUse, io_error, unknown_instance,
 };
 use crate::connect;
-use crate::env::{BuildJob, BuildOutcome, BuildRunner, BuildSettings, CachePlaces, EnvBuilder};
+use crate::env::{
+    BuildJob, BuildOutcome, BuildRunner, BuildSettings, CachePlaces, EnvBuilder, StillCurrent,
+};
 use crate::logs::{self, LogStream};
 use crate::probe;
 use crate::runs;
@@ -184,12 +188,32 @@ pub struct SystemdBackend {
     can_arm: std::sync::atomic::AtomicBool,
     /// What the kind knows of its volumes beside the helper's answers.
     volumes: volumes::Volumes,
+    /// See [`Self::with_still_current`].
+    still_current: Option<Asked>,
+}
+
+/// A [`StillCurrent`] that can be printed.
+#[derive(Clone)]
+struct Asked(StillCurrent);
+
+impl std::fmt::Debug for Asked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StillCurrent")
+    }
 }
 
 impl SystemdBackend {
     pub fn new(layout: Layout, client: HelperClient, builds: BuildSettings) -> Self {
         let slots = crate::env::BuildSlots::for_settings(&builds);
         Self::with_slots(layout, client, builds, slots)
+    }
+
+    /// Has builds keep their `target` directories, each only when
+    /// `still_current` says that no clearing came meanwhile.
+    #[must_use]
+    pub fn with_still_current(mut self, still_current: StillCurrent) -> Self {
+        self.still_current = Some(Asked(still_current));
+        self
     }
 
     /// As `new`, with builds that take their turn from `slots`, shared with
@@ -223,6 +247,7 @@ impl SystemdBackend {
                 .and_then(|text| name_service_warning(&text)),
             can_arm: std::sync::atomic::AtomicBool::new(false),
             volumes: volumes::Volumes::default(),
+            still_current: None,
         }
     }
 
@@ -286,11 +311,9 @@ impl SystemdBackend {
         request: &crate::env::ResolveRequest,
         log: LogSink,
     ) -> Result<crate::env::Resolved> {
-        let runner = HelperRunner {
-            client: Arc::clone(&self.client),
-            layout: self.layout.clone(),
-        };
-        self.builder.resolve(request, log, &runner).await
+        self.builder
+            .resolve(request, log, &self.build_runner())
+            .await
     }
 
     /// Removes what a resolution of this id left, after a restart or a
@@ -525,11 +548,7 @@ impl Backend for SystemdBackend {
     }
 
     async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
-        let runner = HelperRunner {
-            client: Arc::clone(&self.client),
-            layout: self.layout.clone(),
-        };
-        self.builder.prepare(spec, log, &runner).await
+        self.builder.prepare(spec, log, &self.build_runner()).await
     }
 
     async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
@@ -1060,12 +1079,23 @@ async fn discard_build(
     removed
 }
 
+/// `340 MiB` or `1.2 GiB`.
+fn size_text(bytes: u64) -> String {
+    const GIB: u64 = 1 << 30;
+    if bytes < GIB {
+        return format!("{} MiB", bytes.div_ceil(1 << 20));
+    }
+    format!("{}.{} GiB", bytes / GIB, bytes % GIB * 10 / GIB)
+}
+
 /// Runs a build in a build unit. The helper makes the unit's commands
 /// itself from the procedure's name; the commands in the job are what the
 /// `process` backend runs and are not sent.
 struct HelperRunner {
     client: Arc<HelperClient>,
     layout: Layout,
+    /// Without it no `target` directory is kept.
+    still_current: Option<StillCurrent>,
 }
 
 impl BuildRunner for HelperRunner {
@@ -1266,15 +1296,20 @@ impl BuildRunner for HelperRunner {
                 })
                 .await;
         };
-        self.client
-            .perform(Operation::PrepareBuild {
-                build_id: id,
-                environment_key: key.clone(),
-            })
-            .await
-            .map_err(Error::from)?;
         let unit = self.client.prefix().build_unit(id);
         let deadline = Instant::now() + fetch.map_or(compile.timeout, |f| f.timeout);
+        let prepare = Operation::PrepareBuild {
+            build_id: id,
+            environment_key: key.clone(),
+        };
+        // First, while the build's directory is still the Hub's: what was kept
+        // is handed to the build's user with the rest.
+        if self.take_target(compile).await {
+            self.client.prepare_large_build(prepare).await
+        } else {
+            self.client.perform(prepare).await
+        }
+        .map_err(Error::from)?;
         let mut close = Some(close);
         let phases = fetch.into_iter().map(|job| (job, 0)).chain([(compile, 1)]);
         for (job, step) in phases {
@@ -1337,6 +1372,7 @@ impl BuildRunner for HelperRunner {
                 }
             }
         }
+        self.keep_target(compile).await;
         if let Err(e) = self
             .client
             .perform(Operation::FinishBuild {
@@ -1477,7 +1513,96 @@ impl BuildRunner for HelperRunner {
     }
 }
 
+/// How long the Hub may take to say whether a generation is still the space's.
+const STILL_CURRENT_LIMIT: Duration = Duration::from_secs(10);
+
 impl HelperRunner {
+    /// Gives the build the `target` directory that an earlier one of its space
+    /// left, if there is one, and says so in the build's log. Whatever fails
+    /// costs time alone: the build compiles everything.
+    async fn take_target(&self, job: &BuildJob) -> bool {
+        let Some(target) = job.cache.as_ref().and_then(|cache| cache.target.as_ref()) else {
+            return false;
+        };
+        let taken = self
+            .client
+            .move_target(Operation::TakeTarget {
+                build_id: job.build_id,
+                space_id: target.space,
+                slot: target.slot.clone(),
+            })
+            .await;
+        let line = match &taken {
+            Ok(true) => {
+                target.taken.set();
+                let dir = self.layout.build(job.build_id).join("target");
+                let size = tokio::task::spawn_blocking(move || crate::env::measure_tree(&dir));
+                match size.await {
+                    Ok(bytes) if bytes < u64::MAX => {
+                        format!("cache    target of {} taken", size_text(bytes))
+                    }
+                    _ => "cache    target taken".to_owned(),
+                }
+            }
+            Ok(false) => "cache    none: first build".to_owned(),
+            Err(e) => {
+                tracing::warn!("a build cannot take a kept target directory: {e}");
+                "cache    none: what an earlier build left cannot be used".to_owned()
+            }
+        };
+        self.say(job, &line);
+        taken.unwrap_or(false)
+    }
+
+    /// Keeps the `target` directory of a build whose compile succeeded, for
+    /// the next build of its space. Whatever fails costs the next build time.
+    async fn keep_target(&self, job: &BuildJob) {
+        let Some((cache, target)) =
+            (job.cache.as_ref()).and_then(|cache| Some((cache, cache.target.as_ref()?)))
+        else {
+            return;
+        };
+        if !cache.target_lasts.get() {
+            return;
+        }
+        // Asked last, so that a clearing during the build wins. One that comes
+        // later finds the directory, or the slot's generation is no longer
+        // asked for.
+        let current = match &self.still_current {
+            Some(ask) => {
+                tokio::time::timeout(STILL_CURRENT_LIMIT, ask(target.space, target.generation))
+                    .await
+                    .unwrap_or(false)
+            }
+            None => false,
+        };
+        if !current {
+            return;
+        }
+        let kept = self
+            .client
+            .move_target(Operation::KeepTarget {
+                build_id: job.build_id,
+                space_id: target.space,
+                slot: target.slot.clone(),
+            })
+            .await;
+        if let Err(e) = kept {
+            tracing::warn!("the target directory of a build cannot be kept: {e}");
+            self.say(
+                job,
+                "cache    target not kept; the next build compiles everything",
+            );
+        }
+    }
+
+    /// Adds a line to the log of a build.
+    fn say(&self, job: &BuildJob, line: &str) {
+        if let Err(e) = logs::append_line(&job.log, line) {
+            tracing::warn!("cannot write the build log: {e}");
+        }
+    }
+
     /// Waits until the build unit of a phase has ended or `deadline`
     /// has passed. The unit's end is told from its record: the kernel's
     /// out-of-memory kill, the disk watch's own status, or any other failure.
@@ -1821,6 +1946,7 @@ impl SystemdBackend {
         HelperRunner {
             client: Arc::clone(&self.client),
             layout: self.layout.clone(),
+            still_current: self.still_current.as_ref().map(|asked| asked.0.clone()),
         }
     }
 
@@ -3262,6 +3388,7 @@ mod tests {
         let runner = HelperRunner {
             client: Arc::new(HelperClient::new(&f.helper.socket)),
             layout: f.layout.clone(),
+            still_current: None,
         };
         let job = job(&f.layout);
         assert_eq!(runner.run(&job).await.unwrap(), BuildOutcome::Succeeded);
@@ -3427,6 +3554,7 @@ mod tests {
         HelperRunner {
             client: Arc::new(HelperClient::new(&helper.socket)),
             layout: layout.clone(),
+            still_current: None,
         }
     }
 
@@ -3972,6 +4100,7 @@ mod tests {
         let runner = HelperRunner {
             client: Arc::new(HelperClient::new(&f.helper.socket)),
             layout: f.layout.clone(),
+            still_current: None,
         };
         let outcome = runner.run(&job(&f.layout)).await.unwrap();
         assert_eq!(
@@ -4000,6 +4129,7 @@ mod tests {
         let runner = HelperRunner {
             client: Arc::new(HelperClient::new(&f.helper.socket)),
             layout: f.layout.clone(),
+            still_current: None,
         };
         let with_steps = || {
             let mut job = job(&f.layout);
@@ -4050,6 +4180,7 @@ mod tests {
         let runner = HelperRunner {
             client: Arc::new(HelperClient::new(&f.helper.socket)),
             layout: f.layout.clone(),
+            still_current: None,
         };
         let job = job(&f.layout);
         let cut = tokio::time::timeout(Duration::from_millis(300), runner.run(&job)).await;
@@ -4076,6 +4207,7 @@ mod tests {
         let runner = HelperRunner {
             client: Arc::new(HelperClient::new(&f.helper.socket)),
             layout: f.layout.clone(),
+            still_current: None,
         };
         let mut job = job(&f.layout);
         job.timeout = Duration::from_millis(300);

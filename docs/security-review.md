@@ -1807,8 +1807,35 @@ no lock of the other builds.
 A taken-over Hub can hand a `target/` to a build of another space. It owns the
 bundles and the kept directories and could do so without the helper.
 
-Not run: both places and the copies on a booted systemd. The host tests in
-`crates/openseat-exec/tests/host_rust.rs` do that.
+### Which build gets which `target/`
+
+The Hub names the slot: SHA-256 over the strategy, the scope (the person), the
+generation of the space's cache, the toolchain with all that `rustc -vV` says,
+the platform with its C library, the profile, the features and the digest of the
+vendored crates. The space is the one that the build is for, and nothing of a
+bundle names it. A build of nobody in particular has no slot.
+
+*   A `target/` is kept only after a compile that succeeded with the crates it
+    was asked to use. A build that failed loses the one it took.
+*   Right before it is kept, the Hub asks whether the generation is still the
+    space's. So a clearing during a build wins. No answer within ten seconds, and
+    nobody to ask, are "no".
+*   A clearing between that question and the move can leave a directory of an old
+    generation. No build asks for it again, and the cleaner has to remove it.
+*   A build that may have failed for its cache is made once more without it. The
+    reasons are the disk limit, a full disk, a failed fetch for the store and a
+    compile that met a read-only file system. A hostile project can cause that
+    second try, in the time that one build has.
+
+### What was seen on a booted systemd
+
+The host tests in `crates/openseat-exec/tests/host_rust.rs` ran with systemd 255
+in namespaces of a machine without the controllers `memory`, `pids` and `cpu`:
+the second build compiled the project alone, a file left in `target/` was found
+by the same person in the same space and generation and by nobody else, and the
+token of a registry reached the fetch and not the compile. In the unit `/`,
+`/openseat-build` and the crates could not be written. Not seen: a limit of the
+disk or of memory on a cached build.
 
 ## The helper's units of an Elixir build (protocol 10, 2026-12-31)
 

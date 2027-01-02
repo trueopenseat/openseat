@@ -3,6 +3,9 @@
 //! its directories at the same two paths while a phase runs, and the Hub has
 //! them at their own places between the phases.
 
+#![allow(dead_code)]
+
+use super::tls_stand_in::stand_in_with;
 use super::toolchain::TestToolchain;
 use openseat_exec::backend::{BoxFuture, Interpreter};
 use openseat_exec::env::cargo_lock::CargoRegistry;
@@ -83,6 +86,11 @@ pub struct Registry {
 
 impl Registry {
     pub async fn start() -> Registry {
+        Registry::start_with(None).await
+    }
+
+    /// With a token, a request without it is answered 401.
+    pub async fn start_with(token: Option<String>) -> Registry {
         let tmp = tempfile::tempdir().unwrap();
         let mut crates = Vec::new();
         for name in ["one", "two", "winonly"] {
@@ -111,15 +119,32 @@ impl Registry {
         let asked: Arc<Mutex<Vec<String>>> = Arc::default();
         let gone: Arc<Mutex<Option<String>>> = Arc::default();
         let (seen, missing) = (Arc::clone(&asked), Arc::clone(&gone));
-        let (authority, port) = super::stand_in_with(move |port| {
+        let (authority, port) = stand_in_with(move |port| {
             Arc::new(move |head: &str| {
                 let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
                 seen.lock().unwrap().push(path.clone());
+                if let Some(token) = &token {
+                    let given = head.lines().find_map(|line| {
+                        let (name, value) = line.split_once(": ")?;
+                        name.eq_ignore_ascii_case("authorization").then(|| value.trim())
+                    });
+                    if given != Some(token.as_str()) {
+                        return (
+                            "401 Unauthorized".to_owned(),
+                            vec![(
+                                "WWW-Authenticate".to_owned(),
+                                "Cargo login_url=\"https://localhost/login\"".to_owned(),
+                            )],
+                            Vec::new(),
+                        );
+                    }
+                }
                 let ok = |body: Vec<u8>| ("200 OK".to_owned(), Vec::new(), body);
                 let none = || ("404 Not Found".to_owned(), Vec::new(), Vec::new());
                 if path == "/corp/config.json" {
                     return ok(format!(
-                        "{{\"dl\":\"https://localhost:{port}/dl/{{crate}}/{{version}}/download\",\"api\":null}}"
+                        "{{\"dl\":\"https://localhost:{port}/dl/{{crate}}/{{version}}/download\",\"api\":null,\"auth-required\":{}}}",
+                        token.is_some()
                     )
                     .into_bytes());
                 }
@@ -266,6 +291,17 @@ impl Registry {
         let at = |name: &str| self.tmp.path().join(name);
         let env = [("SSL_CERT_FILE", at("ca.pem").display().to_string())];
         let mut settings = BuildSettings {
+            extra_env: env.map(|(name, value)| (name.to_owned(), value)).into(),
+            ..self.settings(toolchain, false)
+        };
+        change(&mut settings);
+        EnvBuilder::new(Layout::new(at("data"), at("run")), settings)
+    }
+
+    /// The settings of builds that use the registry. `token` is whether the
+    /// fetch is shown one.
+    pub fn settings(&self, toolchain: &TestToolchain, token: bool) -> BuildSettings {
+        BuildSettings {
             rust: vec![Interpreter {
                 version: toolchain.release.clone(),
                 path: toolchain.cargo.clone(),
@@ -273,16 +309,13 @@ impl Registry {
             cargo_registries: vec![CargoRegistry {
                 name: "corp".into(),
                 index: self.index(),
-                token: false,
+                token,
             }],
             proxy_ports: vec![self.port],
             allowed_hosts: vec!["localhost".into(), "git.example.test".into()],
-            extra_env: env.map(|(name, value)| (name.to_owned(), value)).into(),
             timeout: Duration::from_secs(300),
             ..BuildSettings::default()
-        };
-        change(&mut settings);
-        EnvBuilder::new(Layout::new(at("data"), at("run")), settings)
+        }
     }
 }
 

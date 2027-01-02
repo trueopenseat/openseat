@@ -356,6 +356,30 @@ impl HelperClient {
         }
     }
 
+    /// `TakeTarget` or `KeepTarget`: whether a directory was moved.
+    pub async fn move_target(
+        &self,
+        operation: Operation,
+    ) -> std::result::Result<bool, HelperError> {
+        let name = operation.name();
+        match self.call_within(operation, CARGO_CACHE_TIMEOUT).await? {
+            Reply::Target { moved } => Ok(moved),
+            other => Err(unexpected(name, &other)),
+        }
+    }
+
+    /// `PrepareBuild` for a build that took a `target` directory, all of which
+    /// is handed to the build's user.
+    pub async fn prepare_large_build(
+        &self,
+        operation: Operation,
+    ) -> std::result::Result<(), HelperError> {
+        match self.call_within(operation, CARGO_CACHE_TIMEOUT).await? {
+            Reply::Done => Ok(()),
+            other => Err(unexpected("prepare_build", &other)),
+        }
+    }
+
     /// Asks whether the helper reads version 9 of the protocol, which
     /// everything about volumes needs. As [`Self::can_build_rust`], by an
     /// old operation sent in the newer version; but the error of an earlier
