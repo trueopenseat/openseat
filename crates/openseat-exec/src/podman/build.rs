@@ -68,7 +68,6 @@ use crate::podman::spec::{
     Role,
 };
 use crate::podman::{drift, ids, images, rundir};
-use openseat_shim::exit::ExitRecord;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::SpaceId;
 use openseat_types::paths::BUILD_RELAY_PORT;
@@ -847,7 +846,7 @@ impl PodmanBackend {
         op: MaintOp,
         tree: Tree,
         limit: Duration,
-    ) -> std::result::Result<ExitRecord, MaintError> {
+    ) -> std::result::Result<maint::Finished, MaintError> {
         let live = live.clone();
         held(lease, async move {
             live.maint.run(&op, &tree, None, limit).await
@@ -869,11 +868,7 @@ impl PodmanBackend {
         let ended = self.maint_held(lease, live, op, tree, limit).await?;
         match ended.status {
             Some(0) => Ok(()),
-            status => Err(MaintError::Failed {
-                op: word,
-                tree: path,
-                status: status.unwrap_or(-1),
-            }),
+            _ => Err(MaintError::failed(word, path, ended)),
         }
     }
 

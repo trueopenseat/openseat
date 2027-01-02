@@ -26,6 +26,17 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 - The log of a deployment names the uploaded program of an environment, and the
   version of Erlang/OTP beside that of Elixir.
 
+### Maintenance containers on a slow disk
+
+- On Podman, a move, a bundle or an environment with more data than the
+  memory limit of a maintenance container (256 MiB) could fail on a slow disk
+  with status 137: the kernel counts the pages not yet written to the disk
+  against that limit, and killed the container. Maintenance now brings what it
+  packs and unpacks to the disk in steps of 16 MiB.
+- When a maintenance container ends with a status that is not its own, the
+  error and the Hub's log say whether the runtime recorded a kill for memory,
+  and what the operator can do.
+
 ### A cache of Rust builds
 
 - With `strategy = "curated"` in the new table `[cache]`, a Rust build on a

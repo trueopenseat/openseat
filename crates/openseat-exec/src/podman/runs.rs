@@ -1894,7 +1894,10 @@ impl PodmanBackend {
             Some(maint::status::AS_ASKED | maint::status::SOMETHING_ELSE) => Ok(true),
             other => Err(Error::new(
                 ErrorCode::BackendRuntimeUnavailable,
-                format!("whether the run's directory is there cannot be told: status {other:?}"),
+                format!(
+                    "whether the run's directory is there cannot be told: status {other:?}{}",
+                    found.said_of_memory()
+                ),
             )),
         }
     }

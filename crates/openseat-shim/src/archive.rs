@@ -74,6 +74,8 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 const BLOCK: usize = 512;
+/// A page of a file in memory.
+const PAGE: u64 = 4096;
 /// The longest name a header holds: `prefix`, a slash, `name`.
 pub const MAX_NAME: usize = 255;
 /// The longest target of a link a header holds.
@@ -607,6 +609,65 @@ fn close(
     Ok(())
 }
 
+/// What was written is brought to the disk each time this many bytes more
+/// wait for it, by a caller whose memory is bounded: the pages of a file
+/// not yet on the disk count against the memory limit of a container, and
+/// when a slow disk does not take them fast enough, the kernel kills the
+/// container at that limit instead of making it wait. At most twice this
+/// much waits at any time.
+pub const WRITE_STEP: u64 = 16 * 1024 * 1024;
+
+/// What is to be brought to the disk.
+#[derive(Clone, Copy, Debug)]
+pub enum Written<'a> {
+    /// The content of this file, more of which follows.
+    File(BorrowedFd<'a>),
+    /// Everything on the file system of this descriptor: many small files.
+    Everything(BorrowedFd<'a>),
+}
+
+/// Brings `what` to the disk and waits for it.
+pub fn to_disk(what: Written<'_>) -> rustix::io::Result<()> {
+    match what {
+        Written::File(fd) => rustix::fs::fdatasync(fd),
+        Written::Everything(fd) => rustix::fs::syncfs(fd),
+    }
+}
+
+/// A file written from its start to its end, whose content `flush` is asked
+/// to bring to the disk after each [`WRITE_STEP`].
+pub struct Stepwise<F> {
+    file: std::fs::File,
+    waiting: u64,
+    flush: F,
+}
+
+impl<F: FnMut(Written<'_>) -> rustix::io::Result<()>> Stepwise<F> {
+    pub fn new(file: std::fs::File, flush: F) -> Self {
+        Stepwise {
+            file,
+            waiting: 0,
+            flush,
+        }
+    }
+}
+
+impl<F: FnMut(Written<'_>) -> rustix::io::Result<()>> Write for Stepwise<F> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.waiting >= WRITE_STEP {
+            (self.flush)(Written::File(self.file.as_fd()))?;
+            self.waiting = 0;
+        }
+        let n = self.file.write(bytes)?;
+        self.waiting = self.waiting.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
 /// Unpacks the archive into the directory `into`, as the caller's own.
 pub fn unpack(
     input: &mut impl Read,
@@ -625,6 +686,22 @@ pub fn unpack_as(
     limits: Limits,
     owner: Option<(u32, u32)>,
 ) -> Result<Summary, Refusal> {
+    unpack_by(input, into, limits, owner, &mut |_| Ok(()))
+}
+
+/// As [`unpack_as`], asking `flush` to bring to the disk what was written
+/// each time [`WRITE_STEP`] bytes more wait for it (normally [`to_disk`]).
+/// An error of `flush` is a failed write of the entry.
+pub fn unpack_by(
+    input: &mut impl Read,
+    into: BorrowedFd<'_>,
+    limits: Limits,
+    owner: Option<(u32, u32)>,
+    flush: &mut dyn FnMut(Written<'_>) -> rustix::io::Result<()>,
+) -> Result<Summary, Refusal> {
+    // What waits for the disk of the entries made, each counted as the
+    // whole pages of its content and one for itself.
+    let mut waiting = 0u64;
     let mut summary = Summary::default();
     let mut stack: Vec<Open> = Vec::new();
     let owner = owner.map(|(u, g)| (Uid::from_raw(u), Gid::from_raw(g)));
@@ -826,10 +903,22 @@ pub fn unpack_as(
                     ));
                 }
                 let mut file = std::fs::File::from(fd);
-                let copied =
-                    io::copy(&mut input.by_ref().take(h.size), &mut file).map_err(|e| {
-                        refuse(format!("cannot be written: {e}")).of(RefusalKind::of_write(&e))
-                    })?;
+                let unwritten = |e: io::Error| {
+                    refuse(format!("cannot be written: {e}")).of(RefusalKind::of_write(&e))
+                };
+                let mut copied = 0;
+                while copied < h.size {
+                    let step = (h.size - copied).min(WRITE_STEP);
+                    let n =
+                        io::copy(&mut input.by_ref().take(step), &mut file).map_err(unwritten)?;
+                    copied += n;
+                    if n < step {
+                        break;
+                    }
+                    if copied < h.size {
+                        flush(Written::File(file.as_fd())).map_err(|e| unwritten(e.into()))?;
+                    }
+                }
                 if copied != h.size {
                     return Err(refuse(
                         "is cut short: the archive ends inside it".to_owned(),
@@ -851,7 +940,18 @@ pub fn unpack_as(
                 })?;
                 summary.files += 1;
                 summary.bytes = summary.bytes.saturating_add(h.size);
+                // What the steps above left of it.
+                let last = h.size.checked_sub(1).map_or(0, |n| n % WRITE_STEP + 1);
+                waiting += last.next_multiple_of(PAGE);
             }
+        }
+        waiting += PAGE;
+        if waiting >= WRITE_STEP {
+            flush(Written::Everything(into)).map_err(|e| {
+                refuse(format!("cannot be brought to the disk: {e}"))
+                    .of(RefusalKind::of_write(&e.into()))
+            })?;
+            waiting = 0;
         }
         summary.entries += 1;
         summary.depth = summary.depth.max(depth);
@@ -1233,5 +1333,90 @@ mod tests {
         }
         let r = unpack(&mut archive.as_slice(), target.as_fd(), WIDE).unwrap_err();
         assert_eq!(r.kind, RefusalKind::Io, "{r}");
+    }
+
+    /// What was written never waits for the disk in more than twice
+    /// [`WRITE_STEP`], for one large file, many small ones, and a mix; the
+    /// content is whole; and a disk that fails or is full is no refusal of
+    /// the archive.
+    #[test]
+    fn what_is_unpacked_goes_to_the_disk_in_steps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let big = usize::try_from(WRITE_STEP).unwrap() * 2 + 5;
+        let bytes: Vec<u8> = (0..big).map(|n| (n % 251) as u8).collect();
+        let small: &[u8] = &bytes[..6000];
+        let trees: [(&str, Vec<&[u8]>, usize, usize); 4] = [
+            ("large", vec![&bytes], 2, 0),
+            ("exact", vec![&bytes[..big - 5]], 1, 1),
+            ("small", vec![small; 2000], 0, 1),
+            ("mixed", vec![&bytes[..big / 2 - 4096]; 3], 0, 3),
+        ];
+        for (name, files, in_files, of_all) in trees {
+            let src = tmp.path().join(name);
+            std::fs::create_dir(&src).unwrap();
+            for (n, content) in files.iter().enumerate() {
+                std::fs::write(src.join(format!("f{n}")), content).unwrap();
+            }
+            let mut archive = Vec::new();
+            pack(tree_dir(&src).as_fd(), &mut archive, WIDE).unwrap();
+            let unpack_with = |to: &str, answer: rustix::io::Result<()>| {
+                let into = tmp.path().join(format!("{name}-{to}"));
+                std::fs::create_dir(&into).unwrap();
+                let (mut file, mut all) = (0, 0);
+                let done = unpack_by(
+                    &mut archive.as_slice(),
+                    tree_dir(&into).as_fd(),
+                    WIDE,
+                    None,
+                    &mut |what| {
+                        match what {
+                            Written::File(_) => file += 1,
+                            Written::Everything(_) => all += 1,
+                        }
+                        to_disk(what).unwrap();
+                        answer
+                    },
+                );
+                (into, done, (file, all))
+            };
+            let (into, done, asked) = unpack_with("whole", Ok(()));
+            assert_eq!(done.unwrap().files, files.len() as u64, "{name}");
+            assert_eq!(asked, (in_files, of_all), "{name}");
+            for (n, content) in files.iter().enumerate() {
+                let there = std::fs::read(into.join(format!("f{n}"))).unwrap();
+                assert!(there == *content, "{name} f{n}");
+            }
+            for (to, e, kind) in [
+                ("full", Errno::NOSPC, RefusalKind::NoSpace),
+                ("fails", Errno::IO, RefusalKind::Io),
+            ] {
+                let (_, done, asked) = unpack_with(to, Err(e));
+                assert_eq!(done.unwrap_err().kind, kind, "{name}");
+                assert_eq!(asked.0 + asked.1, 1, "{name}");
+            }
+        }
+    }
+
+    /// The same for the archive `pack` writes.
+    #[test]
+    fn an_archive_goes_to_the_disk_in_steps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("archive");
+        let chunk = vec![7u8; 1 << 20];
+        let steps = std::cell::Cell::new(0u64);
+        let mut out = Stepwise::new(std::fs::File::create(&path).unwrap(), |what| {
+            assert!(matches!(what, Written::File(_)));
+            steps.set(steps.get() + 1);
+            to_disk(what)
+        });
+        for _ in 0..40 {
+            out.write_all(&chunk).unwrap();
+        }
+        drop(out);
+        assert_eq!(steps.get(), 2);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 40 << 20);
+        let mut full = Stepwise::new(std::fs::File::create(&path).unwrap(), |_| Err(Errno::NOSPC));
+        let e = (0..40).find_map(|_| full.write_all(&chunk).err()).unwrap();
+        assert_eq!(RefusalKind::of_write(&e), RefusalKind::NoSpace);
     }
 }
