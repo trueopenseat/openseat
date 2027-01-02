@@ -34,7 +34,8 @@ const VOLUME_WALK_TIMEOUT: Duration = Duration::from_secs(330);
 const VOLUME_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// How long the helper is given to copy crates or to hand over a `target`
-/// directory, which can have many thousand files.
+/// directory, which can have many thousand files. The helper ends such work
+/// itself after five minutes.
 const CARGO_CACHE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// What went wrong with a request to the helper.
@@ -368,15 +369,13 @@ impl HelperClient {
         }
     }
 
-    /// `PrepareBuild` for a build that took a `target` directory, all of which
-    /// is handed to the build's user.
-    pub async fn prepare_large_build(
-        &self,
-        operation: Operation,
-    ) -> std::result::Result<(), HelperError> {
+    /// [`Self::perform`] for a request about a build that keeps its `target`
+    /// directory: it walks many files, or waits for one that does.
+    pub async fn perform_long(&self, operation: Operation) -> std::result::Result<(), HelperError> {
+        let name = operation.name();
         match self.call_within(operation, CARGO_CACHE_TIMEOUT).await? {
             Reply::Done => Ok(()),
-            other => Err(unexpected("prepare_build", &other)),
+            other => Err(unexpected(name, &other)),
         }
     }
 

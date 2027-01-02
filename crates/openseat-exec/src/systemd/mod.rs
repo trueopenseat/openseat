@@ -26,7 +26,8 @@ use crate::backend::{
 };
 use crate::connect;
 use crate::env::{
-    BuildJob, BuildOutcome, BuildRunner, BuildSettings, CachePlaces, EnvBuilder, StillCurrent,
+    BuildJob, BuildOutcome, BuildRunner, BuildSettings, CachePlaces, EnvBuilder, JobTarget,
+    StillCurrent,
 };
 use crate::logs::{self, LogStream};
 use crate::probe;
@@ -1287,14 +1288,22 @@ impl BuildRunner for HelperRunner {
         }
         let key = compile.environment_key.clone();
         let id = compile.build_id;
+        // A request about a build that keeps its `target` directory may take
+        // long, or wait for the one before it.
+        let long = compile.cache.as_ref().is_some_and(|c| c.target.is_some());
+        let perform = |operation| async move {
+            if long {
+                self.client.perform_long(operation).await
+            } else {
+                self.client.perform(operation).await
+            }
+        };
         let cleanup = || async {
-            let _ = self
-                .client
-                .perform(Operation::RemoveBuild {
-                    build_id: id,
-                    environment_key: key.clone(),
-                })
-                .await;
+            let _ = perform(Operation::RemoveBuild {
+                build_id: id,
+                environment_key: key.clone(),
+            })
+            .await;
         };
         let unit = self.client.prefix().build_unit(id);
         let deadline = Instant::now() + fetch.map_or(compile.timeout, |f| f.timeout);
@@ -1304,12 +1313,21 @@ impl BuildRunner for HelperRunner {
         };
         // First, while the build's directory is still the Hub's: what was kept
         // is handed to the build's user with the rest.
-        if self.take_target(compile).await {
-            self.client.prepare_large_build(prepare).await
-        } else {
-            self.client.perform(prepare).await
+        let took = match self.take_target(compile).await {
+            Ok(took) => took,
+            Err(e) => {
+                cleanup().await;
+                return Err(e);
+            }
+        };
+        if let Err(e) = perform(prepare).await {
+            if let Some(target) = took {
+                // The build is made again without what it took.
+                target.spoiled.set();
+                cleanup().await;
+            }
+            return Err(e.into());
         }
-        .map_err(Error::from)?;
         let mut close = Some(close);
         let phases = fetch.into_iter().map(|job| (job, 0)).chain([(compile, 1)]);
         for (job, step) in phases {
@@ -1367,20 +1385,25 @@ impl BuildRunner for HelperRunner {
                 }
                 Ok(BuildOutcome::Succeeded) => {}
                 Ok(other) => {
+                    // Cargo ended by itself with an error: what it compiled
+                    // until then is as good as after a success (D25), and the
+                    // next build needs it after a typing error.
+                    if let BuildOutcome::Failed { step: 1, code } = other
+                        && code == Some(CARGO_ERROR)
+                    {
+                        self.keep_target(compile).await;
+                    }
                     cleanup().await;
                     return Ok(crate::env::elixir_mix::command_of_unit(other, job));
                 }
             }
         }
         self.keep_target(compile).await;
-        if let Err(e) = self
-            .client
-            .perform(Operation::FinishBuild {
-                build_id: id,
-                environment_key: key.clone(),
-            })
-            .await
-        {
+        let finish = Operation::FinishBuild {
+            build_id: id,
+            environment_key: key.clone(),
+        };
+        if let Err(e) = perform(finish).await {
             // What the helper did not hand over is still the unit's.
             cleanup().await;
             return Err(e.into());
@@ -1513,16 +1536,21 @@ impl BuildRunner for HelperRunner {
     }
 }
 
+/// The status of a Cargo that ended with an error of its own.
+const CARGO_ERROR: i32 = 101;
+
 /// How long the Hub may take to say whether a generation is still the space's.
 const STILL_CURRENT_LIMIT: Duration = Duration::from_secs(10);
 
 impl HelperRunner {
     /// Gives the build the `target` directory that an earlier one of its space
     /// left, if there is one, and says so in the build's log. Whatever fails
-    /// costs time alone: the build compiles everything.
-    async fn take_target(&self, job: &BuildJob) -> bool {
+    /// costs time alone: the build compiles everything. An error says that the
+    /// directory may be there and must not be used, and the job's `spoiled`
+    /// is set.
+    async fn take_target<'a>(&self, job: &'a BuildJob) -> Result<Option<&'a JobTarget>> {
         let Some(target) = job.cache.as_ref().and_then(|cache| cache.target.as_ref()) else {
-            return false;
+            return Ok(None);
         };
         let taken = self
             .client
@@ -1532,30 +1560,65 @@ impl HelperRunner {
                 slot: target.slot.clone(),
             })
             .await;
-        let line = match &taken {
-            Ok(true) => {
-                target.taken.set();
-                let dir = self.layout.build(job.build_id).join("target");
-                let size = tokio::task::spawn_blocking(move || crate::env::measure_tree(&dir));
-                match size.await {
-                    Ok(bytes) if bytes < u64::MAX => {
-                        format!("cache    target of {} taken", size_text(bytes))
-                    }
-                    _ => "cache    target taken".to_owned(),
-                }
+        match taken {
+            Ok(true) => {}
+            Ok(false) => {
+                self.say(job, "cache    none: first build");
+                return Ok(None);
             }
-            Ok(false) => "cache    none: first build".to_owned(),
             Err(e) => {
                 tracing::warn!("a build cannot take a kept target directory: {e}");
-                "cache    none: what an earlier build left cannot be used".to_owned()
+                self.say(
+                    job,
+                    "cache    none: what an earlier build left cannot be used",
+                );
+                // Without an answer the helper may still move it.
+                if !matches!(e, HelperError::Refused { .. }) {
+                    target.spoiled.set();
+                    return Err(e.into());
+                }
+                return Ok(None);
             }
-        };
-        self.say(job, &line);
-        taken.unwrap_or(false)
+        }
+        let (dir, ready) = (self.layout.build(job.build_id), target.clone());
+        let made = tokio::task::spawn_blocking(move || {
+            ready.make_ready(&dir).map_err(|why| {
+                // The build goes on with an empty one.
+                let target = dir.join("target");
+                let emptied = crate::env::remove_tree(&target)
+                    .and_then(|()| std::fs::create_dir(&target))
+                    .is_ok();
+                (why, emptied)
+            })
+        });
+        match made.await {
+            Ok(Ok(bytes)) => {
+                target.taken.set();
+                self.say(
+                    job,
+                    &format!("cache    target of {} taken", size_text(bytes)),
+                );
+                Ok(Some(target))
+            }
+            Ok(Err((why, true))) => {
+                self.say(
+                    job,
+                    &format!("cache    none: what was kept is not used: {why}"),
+                );
+                Ok(None)
+            }
+            _ => {
+                target.spoiled.set();
+                Err(Error::new(
+                    ErrorCode::RestorePackageBuildFailed,
+                    "what an earlier build left cannot be used or removed",
+                ))
+            }
+        }
     }
 
-    /// Keeps the `target` directory of a build whose compile succeeded, for
-    /// the next build of its space. Whatever fails costs the next build time.
+    /// Keeps the `target` directory of a build whose compile ended by itself,
+    /// for the next build of its space. Whatever fails costs the next build time.
     async fn keep_target(&self, job: &BuildJob) {
         let Some((cache, target)) =
             (job.cache.as_ref()).and_then(|cache| Some((cache, cache.target.as_ref()?)))

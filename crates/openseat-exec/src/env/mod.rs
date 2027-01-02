@@ -20,6 +20,7 @@ pub mod prebuilt;
 pub mod python_uv;
 pub mod r_renv;
 pub mod rust_cargo;
+mod target_times;
 pub mod toolchain;
 mod two_phase;
 
@@ -639,8 +640,14 @@ pub struct JobTarget {
     /// The generation that is part of the slot. The directory is kept only
     /// while it is the space's.
     pub generation: u64,
+    /// The directory of vendored crates in the project, whose files keep the
+    /// one time they have: their digest is in the slot.
+    pub fixed: Option<PathBuf>,
     /// Set by the runner when it gave the build a kept directory.
     pub taken: Flag,
+    /// Set by the runner when it could not begin for what it took, or may have
+    /// taken: the build is made without a cache.
+    pub spoiled: Flag,
 }
 
 /// Asked right before a `target` directory is kept: is this generation still

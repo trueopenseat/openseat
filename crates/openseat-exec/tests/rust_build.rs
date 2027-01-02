@@ -892,6 +892,91 @@ async fn the_second_build_fetches_nothing_from_the_registry() {
     }
 }
 
+/// The program a build returns is its own, also when the `target` directory it
+/// takes was kept after its project was copied, or by a clock that is ahead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_earlier_program_is_never_taken_for_the_builds_own() {
+    own_program("").await;
+}
+
+/// A build script that names no files is judged by other times than a crate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_earlier_build_scripts_output_is_never_taken_for_the_builds_own() {
+    own_program(
+        "fn main() {\n    let note = std::fs::read_to_string(\"note.txt\").unwrap();\n    \
+         println!(\"cargo::rustc-env=NOTE={note}\");\n}\n",
+    )
+    .await;
+}
+
+async fn own_program(script: &str) {
+    let Some(toolchain) = toolchain::toolchain_or_skip("an_earlier_program_is_never") else {
+        return;
+    };
+    let registry = rust_cache::Registry::start().await;
+    let bundle = registry.project(script);
+    let source = |text: &str| {
+        let note = match script {
+            "" => format!("\"{text}\""),
+            _ => "env!(\"NOTE\")".to_owned(),
+        };
+        let main = format!("fn main() {{ println!(\"{text} {{}}\", {note}); }}\n");
+        std::fs::write(bundle.join("src/main.rs"), main).unwrap();
+        std::fs::write(bundle.join("note.txt"), text).unwrap();
+    };
+    let b = registry.builder_with(&toolchain, |settings| settings.max_rust_concurrent = 2);
+    let runner = rust_cache::Cached::new(&registry);
+    let plan = plan("app", None, &[]);
+    let build = || async {
+        let spec = b
+            .plan_with_cache(&plan, &bundle, runner.space, rust_cache::cache())
+            .unwrap();
+        let (sink, lines) = LogSink::collect();
+        let built = b.prepare(spec, sink, &runner).await;
+        let log = lines.lock().unwrap().join("\n");
+        (said(&built.unwrap_or_else(|e| panic!("{e}\n{log}"))), log)
+    };
+    source("first");
+    assert_eq!(build().await.0, "first first");
+
+    // One copies its project, another compiles and keeps, the one takes.
+    source("older");
+    let signs = [(); 2].map(|()| std::sync::Arc::new(tokio::sync::Notify::new()));
+    *runner.waits.lock().unwrap() = Some(signs.clone());
+    let [copied, go] = signs;
+    let other = async {
+        copied.notified().await;
+        source("later");
+        let (said, _) = build().await;
+        go.notify_one();
+        said
+    };
+    let ((older, log), later) = tokio::join!(build(), other);
+    assert_eq!(
+        (older.as_str(), later.as_str()),
+        ("older older", "later later")
+    );
+    // And it had the directory.
+    assert!(!log.contains("Compiling one v"), "{log}");
+
+    // Kept by a clock that is ahead, twice at the same time.
+    let now = std::time::SystemTime::now();
+    let ahead = now + std::time::Duration::from_secs(3600);
+    for text in ["ahead", "again"] {
+        runner.date_kept(ahead);
+        source(text);
+        let (said, log) = build().await;
+        assert_eq!(said, format!("{text} {text}"), "{log}");
+        assert!(!log.contains("Compiling one v"), "{log}");
+    }
+    // So far ahead that it is not used.
+    runner.date_kept(now + std::time::Duration::from_secs(400 * 24 * 3600));
+    source("far");
+    let (said, log) = build().await;
+    assert_eq!(said, "far far", "{log}");
+    assert!(log.contains("Compiling one v"), "{log}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_crate_missing_fetches_everything() {
     let Some(toolchain) = toolchain::toolchain_or_skip("one_crate_missing_fetches_everything")

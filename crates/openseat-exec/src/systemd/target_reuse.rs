@@ -13,6 +13,7 @@ use openseat_types::id::{BuildId, UserId};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 const LOCK: &str = "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n";
 
@@ -48,6 +49,19 @@ struct Known {
     units: std::collections::HashMap<String, UnitInfo>,
     /// The ends of the next compile units; then they are good.
     ends: VecDeque<End>,
+    /// How far ahead the times of a directory are that is taken.
+    ahead: Duration,
+    /// Takes that move the directory and then give no valid answer, and
+    /// preparations that are refused.
+    lost_takes: u32,
+    bad_prepares: u32,
+    /// How long the requests take that walk a build's files.
+    slow: Duration,
+    /// Whether a directory is kept without a valid answer.
+    lost_keeps: bool,
+    /// For each preparation, whether what was kept was there, and then whether
+    /// the project was newer.
+    prepared: Vec<Option<bool>>,
 }
 
 struct World {
@@ -188,6 +202,13 @@ impl World {
 /// What the helper does, on directories that are all the Hub's.
 fn answer(known: &mut Known, layout: &Layout, request: &Request) -> Outcome {
     let reply = |reply| Outcome::Ok { reply };
+    if matches!(
+        request.operation.name(),
+        "prepare_build" | "keep_target" | "finish_build" | "remove_build"
+    ) {
+        // Or the client's own clock would stand still with it.
+        tokio::task::block_in_place(|| std::thread::sleep(known.slow));
+    }
     match &request.operation {
         Operation::List => reply(Reply::Units { units: Vec::new() }),
         Operation::TakeTarget {
@@ -199,11 +220,39 @@ fn answer(known: &mut Known, layout: &Layout, request: &Request) -> Outcome {
             if moved {
                 let target = layout.build(*build_id).join("target");
                 std::fs::write(target.join("kept"), vec![1u8; 2 << 20]).unwrap();
+                let file = std::fs::File::open(target.join("kept")).unwrap();
+                file.set_modified(SystemTime::now() + known.ahead).unwrap();
+            }
+            if known.lost_takes > 0 {
+                known.lost_takes -= 1;
+                return reply(Reply::Done);
             }
             reply(Reply::Target { moved })
         }
+        Operation::PrepareBuild { build_id, .. } => {
+            let build = layout.build(*build_id);
+            let time = |name: &str| std::fs::metadata(build.join(name))?.modified();
+            let kept = time("target/kept").ok();
+            let newer = kept.map(|kept| {
+                ["project", "project/main.rs"]
+                    .iter()
+                    .all(|name| time(name).unwrap() > kept)
+            });
+            known.prepared.push(newer);
+            if known.bad_prepares > 0 {
+                known.bad_prepares -= 1;
+                return Outcome::Error {
+                    code: HelperErrorCode::Refused,
+                    message: "the tree is refused".into(),
+                };
+            }
+            reply(Reply::Done)
+        }
         Operation::KeepTarget { space_id, slot, .. } => {
             let moved = known.kept.insert((*space_id, slot.clone()));
+            if known.lost_keeps {
+                return reply(Reply::Done);
+            }
             reply(Reply::Target { moved })
         }
         Operation::StartBuild { build_id, rust, .. } => {
@@ -421,7 +470,10 @@ fn reuse_job(world: &World) -> BuildJob {
     let lasts = Flag::default();
     lasts.set();
     let log = world.layout.data_dir().join("build.log");
-    std::fs::create_dir_all(world.layout.build(build_id).join("target")).unwrap();
+    for dir in ["target", "project"] {
+        std::fs::create_dir_all(world.layout.build(build_id).join(dir)).unwrap();
+    }
+    std::fs::write(world.layout.build(build_id).join("project/main.rs"), "").unwrap();
     std::fs::write(&log, "").unwrap();
     BuildJob {
         build_id,
@@ -445,7 +497,9 @@ fn reuse_job(world: &World) -> BuildJob {
                 space: world.space,
                 slot: "5e".repeat(32),
                 generation: 1,
+                fixed: None,
                 taken: Flag::default(),
+                spoiled: Flag::default(),
             }),
         }),
         rust: Some(openseat_types::helper_protocol::RustStart {
@@ -465,7 +519,7 @@ fn reuse_job(world: &World) -> BuildJob {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn only_a_build_that_succeeded_keeps_its_target() {
+async fn only_a_compile_that_ended_by_itself_keeps_its_target() {
     let world = World::new();
     let runner = world.backend.build_runner();
     let removed = [
@@ -483,11 +537,12 @@ async fn only_a_build_that_succeeded_keeps_its_target() {
         ..failed(137, "")
     };
     for (end, outcome) in [
+        // Not a status of Cargo: something else ended the unit.
         (
-            failed(101, ""),
+            failed(1, ""),
             BuildOutcome::Failed {
                 step: 1,
-                code: Some(101),
+                code: Some(1),
             },
         ),
         (oom, BuildOutcome::OutOfMemory { step: 1 }),
@@ -521,6 +576,22 @@ async fn only_a_build_that_succeeded_keeps_its_target() {
         (world.sent().contains(&"keep_target"), world.kept()),
         (false, 0)
     );
+    // One with an error in the source keeps it (D25), after the same question.
+    let error = failed(101, "");
+    for (generation, kept) in [(2, 0), (1, 1)] {
+        world.generation.store(generation, Ordering::SeqCst);
+        world.ends(&[error]);
+        let job = reuse_job(&world);
+        let close = Box::pin(async { Ok(()) });
+        let ended = runner.run_two_phases(None, &job, close).await.unwrap();
+        let code = Some(101);
+        assert_eq!(ended, BuildOutcome::Failed { step: 1, code });
+        let mut sent = removed.to_vec();
+        if kept == 1 {
+            sent.insert(3, "keep_target");
+        }
+        assert_eq!((world.sent(), world.kept()), (sent, kept));
+    }
     // And the one that succeeds.
     let job = reuse_job(&world);
     let close = Box::pin(async { Ok(()) });
@@ -563,6 +634,114 @@ async fn a_clearing_during_a_build_wins() {
         runner.run_two_phases(None, &job, close).await.unwrap();
         assert!(!world.sent().contains(&"keep_target"));
     }
+}
+
+/// What was kept is older than the project before Cargo sees it, or is not used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_project_is_made_newer_than_what_it_takes() {
+    let world = World::new();
+    let mine = || world.cache_of(Some(world.person));
+    let hour = Duration::from_secs(3600);
+    world.build("1", None, mine()).await.0.unwrap();
+    for (ahead, prepared, says) in [
+        (hour, Some(true), "cache    target of 2 MiB taken"),
+        (72 * hour, None, "cache    none: what was kept is not used"),
+    ] {
+        world.sent();
+        {
+            let mut known = world.known.lock().unwrap();
+            known.ahead = ahead;
+            known.prepared.clear();
+        }
+        let (built, log) = world.build(says, None, mine()).await;
+        built.unwrap();
+        assert!(log.contains(says), "{log}");
+        assert_eq!(world.known.lock().unwrap().prepared, [prepared]);
+        assert_eq!(world.sent(), BUILT_AND_KEPT);
+    }
+}
+
+/// Work on many files may take longer than other requests, and a directory that
+/// cannot be kept fails no build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_work_on_a_target_fails_no_build() {
+    let world = World::new();
+    let client = HelperClient::new(&world.helper.socket).with_timeout(Duration::from_secs(1));
+    let runner = HelperRunner {
+        client: client.into(),
+        ..world.backend.build_runner()
+    };
+    for (end, lost_keeps, last) in [
+        (GOOD, false, "finish_build"),
+        (GOOD, true, "finish_build"),
+        (failed(101, ""), true, "remove_build"),
+    ] {
+        world.ends(&[end]);
+        {
+            let mut known = world.known.lock().unwrap();
+            known.slow = Duration::from_millis(1500);
+            known.lost_keeps = lost_keeps;
+        }
+        let job = BuildJob {
+            timeout: Duration::from_secs(60),
+            ..reuse_job(&world)
+        };
+        let close = Box::pin(async { Ok(()) });
+        let ended = runner.run_two_phases(None, &job, close).await.unwrap();
+        assert_eq!(ended == BuildOutcome::Succeeded, last == "finish_build");
+        let mut sent = BUILT_AND_KEPT;
+        sent[4] = last;
+        assert_eq!(world.sent(), sent);
+        // It is done, and not only asked for.
+        let tried = world.layout.build(job.build_id);
+        assert!(!tried.exists());
+    }
+}
+
+/// A build that cannot begin for what it took is made without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_that_cannot_begin_with_what_it_took_begins_without() {
+    let world = World::new();
+    let mine = || world.cache_of(Some(world.person));
+    for lost in [false, true] {
+        world
+            .build(&format!("{lost}"), Some("vendor"), mine())
+            .await
+            .0
+            .unwrap();
+        world.sent();
+        {
+            let mut known = world.known.lock().unwrap();
+            known.prepared.clear();
+            known.lost_takes = u32::from(lost);
+            known.bad_prepares = u32::from(!lost);
+        }
+        let (built, log) = world
+            .build(&format!("{lost} 2"), Some("vendor"), mine())
+            .await;
+        built.unwrap_or_else(|e| panic!("{e}\n{log}"));
+        assert!(
+            log.contains("it is made once more without the cache"),
+            "{log}"
+        );
+        let mut sent = vec!["take_target", "prepare_build", "remove_build"];
+        if lost {
+            sent.remove(1);
+        }
+        sent.extend(BUILT);
+        assert_eq!(world.sent(), sent);
+        assert_eq!(world.known.lock().unwrap().prepared.last(), Some(&None));
+    }
+    // One that took nothing is not tried again.
+    world.known.lock().unwrap().kept.clear();
+    world.known.lock().unwrap().bad_prepares = 1;
+    world
+        .build("last", Some("vendor"), mine())
+        .await
+        .0
+        .unwrap_err();
+    assert_eq!(world.sent()[..2], ["take_target", "prepare_build"]);
+    assert!(!world.sent().contains(&"start_build"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -654,6 +833,11 @@ async fn a_compile_that_met_a_read_only_file_system_is_tried_once_without_the_st
         ("error: Read-only file system (os error 30)", None, 2),
         ("Os { code: 30, kind: ReadOnlyFilesystem }", None, 2),
         ("error[E0425]: cannot find value `x`", None, 1),
+        // Its files are another user's, too.
+        ("cp: cannot create 'x': Permission denied", None, 2),
+        ("Custom: could not write (os error 13)", None, 2),
+        ("Os { code: 13, kind: PermissionDenied }", None, 2),
+        ("error: Permission denied", Some("vendor"), 1),
         // Without the store nothing of it is read-only.
         ("error: Read-only file system", Some("vendor"), 1),
     ]

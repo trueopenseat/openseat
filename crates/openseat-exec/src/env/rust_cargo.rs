@@ -1535,20 +1535,20 @@ async fn build_once(
     let job_cache = places.as_ref().map(|_| JobCache {
         crates: crates.as_ref().map(|(crates, _)| crates.dir.clone()),
         target_lasts: Flag::default(),
-        target: cache
-            .filter(|cache| cache.keep_target)
-            .map(|cache| JobTarget {
-                space: spec.space_id,
-                slot: target_slot(
-                    &cache.scope,
-                    &rust.toolchain,
-                    &rust.selection,
-                    &builder.platform,
-                    rust.vendor_digest.as_deref(),
-                ),
-                generation: cache.scope.generation,
-                taken: Flag::default(),
-            }),
+        target: cache.filter(|_| keep_target).map(|cache| JobTarget {
+            space: spec.space_id,
+            slot: target_slot(
+                &cache.scope,
+                &rust.toolchain,
+                &rust.selection,
+                &builder.platform,
+                rust.vendor_digest.as_deref(),
+            ),
+            generation: cache.scope.generation,
+            fixed: (rust.vendor.as_ref()).map(|vendor| dirs.project.join(vendor)),
+            taken: Flag::default(),
+            spoiled: Flag::default(),
+        }),
     });
     let complete = crates.as_ref().is_some_and(|(_, complete)| *complete);
     if let Some(job_cache) = &job_cache
@@ -1751,11 +1751,14 @@ async fn build_once(
     let limits = &settings.rust_limits;
     let ended = phases
         .run(runner, proxy, fetch, compile, limits.disk, fetched)
-        .await?;
+        .await;
+    let target = job_cache.as_ref().and_then(|cache| cache.target.as_ref());
+    let ended = ended.map_err(|error| Stopped {
+        error,
+        by: target.and_then(|target| target.spoiled.get().then_some(CACHE)),
+    })?;
     let with_store = crates.is_some().then_some(STORE);
-    let with_target = (job_cache.as_ref())
-        .and_then(|cache| cache.target.as_ref())
-        .and_then(|target| target.taken.get().then_some(CACHE));
+    let with_target = target.and_then(|target| target.taken.get().then_some(CACHE));
     match &ended.outcome {
         super::BuildOutcome::Succeeded => {}
         stopped @ (super::BuildOutcome::TimedOut
@@ -1776,12 +1779,12 @@ async fn build_once(
             let tail = super::log_tail(log_path, 4096.min(len.saturating_sub(log_from)));
             let error = rust_failure(*step, *code, &tail, &ended.report);
             // A compile that fails is the project's fault, but for a crate that
-            // writes into its own source, which the store shows read-only.
+            // writes into its own source, which it cannot with the store.
             let by_the_store = with_store.is_some()
                 && error.code != ErrorCode::RestoreLockfileOutdated
                 && (*step == 0 || {
                     let log_path = log_path.to_path_buf();
-                    two_phase::long(lease, move || says_read_only(&log_path, log_from)).await?
+                    two_phase::long(lease, move || says_refused(&log_path, log_from)).await?
                 });
             return Err(Stopped {
                 by: with_store.filter(|_| by_the_store),
@@ -1862,14 +1865,21 @@ async fn build_once(
     Ok(phases.finish(&builder.platform)?)
 }
 
-/// Whether the log of a build says that a file system is read-only (D23). The
-/// words are those of the C library and of Rust's own errors.
-fn says_read_only(log: &Path, from: u64) -> bool {
+/// Whether the log of a build says that a file could not be written (D23): the
+/// crates of the store are on a read-only file system and belong to another
+/// user. The words are those of the C library and of Rust's own errors.
+fn says_refused(log: &Path, from: u64) -> bool {
+    const WORDS: [&str; 6] = [
+        "Read-only file system",
+        "os error 30)",
+        "ReadOnlyFilesystem",
+        "Permission denied",
+        "os error 13)",
+        "PermissionDenied",
+    ];
     let mut found = false;
     let _ = two_phase::for_each_line(log, from, |line| {
-        found |= ["Read-only file system", "os error 30", "ReadOnlyFilesystem"]
-            .iter()
-            .any(|words| line.contains(words));
+        found |= WORDS.iter().any(|words| line.contains(words));
     });
     found
 }

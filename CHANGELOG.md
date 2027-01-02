@@ -25,11 +25,12 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   as before. A Hub with an older helper builds without the cache and says so in
   the build's log. See
   [docs/security-review.md](./docs/security-review.md#the-helper-and-the-cache-of-rust-builds-protocol-11-2027-01-02).
-- The builder can also keep the `target/` directory of a build that succeeded, for
-  the next build of the same person in the same space with the same toolchain,
-  platform, profile, features and vendored crates. A build that fails with a
-  cache on a full disk, or because a crate writes into its own source, is made
-  once more without it. No deployment uses it yet.
+- The builder can also keep the `target/` directory of a build whose compile
+  succeeded or ended with an error of the source, for the next build of the same
+  person in the same space with the same toolchain, platform, profile, features
+  and vendored crates. A build that fails with a cache on a full disk, or because
+  a file could not be written, is made once more without it. No deployment uses it
+  yet.
 - Migration 43 adds the table `cargo_cache_generations`, which stays empty for
   now. See
   [docs/upgrade.md](./docs/upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-52e2).

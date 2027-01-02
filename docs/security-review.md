@@ -1779,7 +1779,8 @@ sandbox is the same, which a test compares.
 directory of the Hub's user. It runs while no unit of the build does. It opens
 directories by handle, and takes a file only when it is a regular one of the
 build's user with one name. It copies 5,000 files, 200 MiB each and 2 GiB in all
-at most, and gives each a number for a name. The helper does not judge what is in
+at most, and gives each a number for a name. A file that is mostly holes is left
+out. The helper does not judge what is in
 them: the Hub compares their checksums with the lockfile.
 
 ### `target/`
@@ -1798,11 +1799,26 @@ id and that slot, which the Hub derives.
     more than 500,000 entries. Cargo gives the program a second name by a hard
     link. Changing the owner of such a file would change one outside the tree, so
     it is copied, and the other name keeps the file.
+*   A copy cannot fill the disk. A file to be copied is refused when it is mostly
+    holes, and a copy leaves free what the watch of a build keeps free.
+*   A tree may be 127 directories deep, one less than `prepare_build` accepts, so
+    what is kept can always be given to the next build. Of one directory no more
+    names are read than the tree may still have entries. `prepare_build` accepts
+    2,000,000.
 *   A directory that is refused stays in the scratch directory and is removed with
     it. It is renamed to its slot only when all of it is the Hub's user's.
 
 Requests about one build wait for each other. A copy of a large directory holds
-no lock of the other builds.
+no lock of the other builds, and neither does `prepare_build` while it gives the
+files to the build's user. The user is chosen under the lock, and the directory of
+the environment, which is made in the same step, keeps the id from everyone else.
+The build's own directory stays the Hub's until the end, so the user cannot reach
+what is his already. Then, under the lock again, the helper looks whether that
+environment is still the one it made, and gives the directory only then.
+`finish_build` and `remove_build` hold the lock for as long as before.
+
+The helper ends the work on a build's files after five minutes, and the Hub waits
+ten. A directory that could not be kept fails no build.
 
 A taken-over Hub can hand a `target/` to a build of another space. It owns the
 bundles and the kept directories and could do so without the helper.
@@ -1815,23 +1831,53 @@ the platform with its C library, the profile, the features and the digest of the
 vendored crates. The space is the one that the build is for, and nothing of a
 bundle names it. A build of nobody in particular has no slot.
 
-*   A `target/` is kept only after a compile that succeeded with the crates it
-    was asked to use. A build that failed loses the one it took.
+*   A `target/` is kept after a compile with the crates it was asked to use that
+    Cargo ended itself: with success, or with an error (status 101), so that a
+    typing error does not cost everything that was compiled. Cargo notes a crate
+    as done only when it is. A build that ended for its time, memory or disk, by a
+    stop or a cancel, loses the one it took.
+*   A `target/` that itself makes every compile fail is therefore kept too, until
+    the cache is cleared. Its owner made it, and nobody else gets it.
 *   Right before it is kept, the Hub asks whether the generation is still the
     space's. So a clearing during a build wins. No answer within ten seconds, and
     nobody to ask, are "no".
 *   A clearing between that question and the move can leave a directory of an old
     generation. No build asks for it again, and the cleaner has to remove it.
 *   A build that may have failed for its cache is made once more without it. The
-    reasons are the disk limit, a full disk, a failed fetch for the store and a
-    compile that met a read-only file system. A hostile project can cause that
+    reasons are the disk limit, a full disk, a failed fetch for the store, a
+    taken directory that could not be given to the build, and a compile whose log
+    says that a file system is read-only or a permission was denied. A hostile project can cause that
     second try, in the time that one build has.
+
+### The program is the build's own
+
+Cargo takes a crate of the project as compiled when its files are not newer than
+what `target/` notes. A build copies its project before it takes the directory. If
+another one compiled in between, or on a node whose clock is ahead, Cargo would
+give that one's program for this build's. So after a directory was taken, and
+before anything is given to the build's user, the Hub looks at the time of
+everything in it, by handles and following no link. It gives every file and
+directory of the project one time that is later than all of them and than now.
+
+*   A directory with a time more than a day ahead is not used. The same holds when
+    a time cannot be read or set. The build then starts with an empty one.
+*   For a crate with a build script that names no files, Cargo asks whether the
+    newest time is the same as at the last build, not whether it is later. Such a
+    script runs again in any case: `build.rs` is newer than what was compiled of it.
+*   Crates in the project by a path, and the files a build script names
+    (`rerun-if-changed`), are files of the project and get the time too.
+*   Vendored crates keep their one fixed time: their digest is in the slot. The
+    crates of a registry are known by their checksums, and a git source by its
+    commit, which is in the path of its files.
+*   Not covered: a build script that names a file of the host, such as a library
+    in `/usr`. Cargo sees a change of it only when its time is later.
 
 ### What was seen on a booted systemd
 
 The host tests in `crates/openseat-exec/tests/host_rust.rs` ran with systemd 255
 in namespaces of a machine without the controllers `memory`, `pids` and `cpu`:
-the second build compiled the project alone, a file left in `target/` was found
+the second build compiled the project alone, also with a `target/` whose times were
+ahead, a file left in `target/` was found
 by the same person in the same space and generation and by nobody else, and the
 token of a registry reached the fetch and not the compile. In the unit `/`,
 `/openseat-build` and the crates could not be written. Not seen: a limit of the

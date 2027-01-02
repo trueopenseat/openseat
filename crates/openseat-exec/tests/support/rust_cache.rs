@@ -334,6 +334,9 @@ pub struct Cached {
     pub no_crates: Option<Error>,
     /// Whether the compile never ends, and that it has begun.
     pub hangs: Option<Arc<tokio::sync::Notify>>,
+    /// Has the next build say that its project is copied, and wait, before it
+    /// takes the kept `target` directory.
+    pub waits: Mutex<Option<[Arc<tokio::sync::Notify>; 2]>>,
 }
 
 impl Cached {
@@ -349,11 +352,26 @@ impl Cached {
             no_places: None,
             no_crates: None,
             hangs: None,
+            waits: Mutex::default(),
         }
     }
 
     pub fn kept(&self) -> bool {
         self.target.exists()
+    }
+
+    /// Sets the times of everything in the kept `target` directory.
+    pub fn date_kept(&self, time: std::time::SystemTime) {
+        fn set(path: &Path, time: std::time::SystemTime) {
+            if path.is_dir() {
+                for entry in std::fs::read_dir(path).unwrap() {
+                    set(&entry.unwrap().path(), time);
+                }
+            }
+            let file = std::fs::File::open(path).unwrap();
+            file.set_modified(time).unwrap();
+        }
+        set(&self.target, time);
     }
 
     fn pairs(&self, job: &BuildJob) -> Vec<(PathBuf, PathBuf)> {
@@ -416,6 +434,11 @@ impl BuildRunner for Cached {
         compile: &BuildJob,
         close: BoxFuture<'_, Result<()>>,
     ) -> Result<BuildOutcome> {
+        let waits = self.waits.lock().unwrap().take();
+        if let Some([copied, go]) = waits {
+            copied.notify_one();
+            go.notified().await;
+        }
         if let Some(fetch) = fetch {
             let start = fetch.rust.as_ref().unwrap();
             self.fetches
@@ -442,6 +465,14 @@ impl BuildRunner for Cached {
         if lasts && self.target.exists() {
             let _ = std::fs::remove_dir_all(&target);
             copy(&self.target, &target);
+            // As the runner of systemd does.
+            let cache = compile.cache.as_ref().unwrap();
+            let build = self.layout.build(compile.build_id);
+            let ready = (cache.target.as_ref().unwrap()).make_ready(&build);
+            if ready.is_err() {
+                std::fs::remove_dir_all(&target).unwrap();
+                std::fs::create_dir(&target).unwrap();
+            }
         }
         let ended = match self.phase(compile).await? {
             BuildOutcome::Failed { step, code } => BuildOutcome::Failed {

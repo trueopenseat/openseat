@@ -367,6 +367,24 @@ impl Registry {
         space: SpaceId,
         cache: Option<BuildCache>,
     ) -> (String, String) {
+        let (built, log) = self.try_build(plan, bundle, space, cache).await;
+        let built = built.unwrap_or_else(|e| panic!("{e}\n{log}"));
+        let out = std::process::Command::new(built.path.join("bin/app"))
+            .output()
+            .unwrap();
+        (String::from_utf8_lossy(&out.stdout).trim().to_owned(), log)
+    }
+
+    async fn try_build(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle: &Path,
+        space: SpaceId,
+        cache: Option<BuildCache>,
+    ) -> (
+        openseat_types::error::Result<openseat_exec::backend::EnvironmentRef>,
+        String,
+    ) {
         self.registry.asked.lock().unwrap().clear();
         let backend = SystemdBackend::new(
             self.layout.clone(),
@@ -382,7 +400,6 @@ impl Registry {
         let (sink, lines) = LogSink::collect();
         let built = backend.prepare(spec, sink).await;
         let log = lines.lock().unwrap().join("\n");
-        let built = built.unwrap_or_else(|e| panic!("{e}\n{log}"));
         for left in [
             self.layout.build(build),
             self.layout.cargo_crates(build),
@@ -390,11 +407,19 @@ impl Registry {
         ] {
             assert!(!left.exists(), "{} is left\n{log}", left.display());
         }
-        let out = std::process::Command::new(built.path.join("bin/app"))
-            .output()
-            .unwrap();
-        (String::from_utf8_lossy(&out.stdout).trim().to_owned(), log)
+        (built, log)
     }
+}
+
+/// Sets the times of everything in `path`.
+fn date(path: &Path, time: std::time::SystemTime) {
+    if path.is_dir() {
+        for entry in std::fs::read_dir(path).unwrap() {
+            date(&entry.unwrap().path(), time);
+        }
+    }
+    let file = std::fs::File::open(path).unwrap();
+    file.set_modified(time).unwrap();
 }
 
 fn cache_of(person: UserId, generation: u64) -> Option<BuildCache> {
@@ -447,6 +472,32 @@ async fn a_small_change_compiles_one_crate() {
         assert!(log.contains("cache    target of "), "{log}");
         assert_eq!(compiled(&log), ["app"], "{log}");
         assert!(server.registry.asked.lock().unwrap().is_empty(), "{log}");
+
+        // Kept by a clock that is ahead: the program is the build's own.
+        let hour = std::time::Duration::from_secs(3600);
+        let kept = server.layout.cargo_targets(space);
+        date(&kept, std::time::SystemTime::now() + hour);
+        server.registry.change_source("3");
+        let (said, log) = server
+            .build(&plan, &bundle, space, cache_of(person, 1))
+            .await;
+        assert_eq!(said, "one two 3", "{log}");
+        assert_eq!(compiled(&log), ["app"], "{log}");
+
+        // After an error in the source nothing else is compiled again.
+        let main = bundle.join("src/main.rs");
+        std::fs::write(main, "fn main() { nothing }\n").unwrap();
+        let (built, log) = server
+            .try_build(&plan, &bundle, space, cache_of(person, 1))
+            .await;
+        assert!(built.is_err() && log.contains("E0425"), "{log}");
+        server.registry.change_source("4");
+        let (said, log) = server
+            .build(&plan, &bundle, space, cache_of(person, 1))
+            .await;
+        assert_eq!(said, "one two 4", "{log}");
+        assert!(log.contains("cache    target of "), "{log}");
+        assert_eq!(compiled(&log), ["app"], "{log}");
     }
 }
 
