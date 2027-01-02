@@ -755,7 +755,12 @@ async fn an_instance_that_never_listens_is_told_the_lines() {
     let begin = async |behaviour: Behaviour, mix_exs: &str| {
         hub.fake.push_behaviour(behaviour);
         let begun = hub.begin(space.id, &files(&own, mix_exs)).await;
-        hub.until_state(begun.id, DeploymentState::Starting).await;
+        // An instance that ends by itself can be over between two looks.
+        hub.until("the start or the end", || async {
+            let state = hub.deployment(begun.id).await.state;
+            state == DeploymentState::Starting || state.is_terminal()
+        })
+        .await;
         hub.finish_as_time_passes(begun.id).await
     };
 
