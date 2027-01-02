@@ -1981,6 +1981,91 @@ async fn the_refusal_names_both_ways_to_a_server_permission() {
     );
 }
 
+/// Clearing what the Rust builds of a space keep is deploying: by the role
+/// in the space, by a token that names it, and by the galaxy that owns it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clearing_a_cache_needs_deploy_in_the_space() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    let (mgr, _) = account(&f, "mgr", "publisher").await;
+    let (vwr, _) = account(&f, "vwr", "viewer").await;
+    let (stranger, _) = account(&f, "pub-plain", "publisher").await;
+    let sales = make_space(&f, &owner, "sales").await;
+    make_space(&f, &owner, "other").await;
+    let put = call(
+        &f,
+        "PUT",
+        "/api/v1/spaces/sales/access",
+        &owner,
+        Some(sales.revision),
+        serde_json::json!({"visibility": "private", "rules": [
+            {"principal_kind": "user", "principal": "mgr", "role": "collaborator"},
+            {"principal_kind": "user", "principal": "vwr", "role": "viewer"},
+        ]}),
+    )
+    .await;
+    assert_eq!(put.outcome(), (200, None));
+    let clear = async |token: &str, space: &str| {
+        let path = format!("/api/v1/spaces/{space}/cache/clear");
+        let body = Body::empty();
+        send(&f, "POST", &path, token, body).await
+    };
+    let (ci, _) = entry_token(&f, &owner, &["space.deploy:other"]).await;
+    assert_eq!(clear(&vwr, "sales").await.status, 403);
+    assert_eq!(clear(&stranger, "sales").await.status, 404);
+    // As the neighbours: a token is told of a space that it names none of.
+    let restart = "/api/v1/spaces/sales/restart";
+    let neighbour = send(&f, "POST", restart, &ci, Body::empty()).await;
+    assert_eq!(clear(&ci, "sales").await.outcome(), neighbour.outcome());
+    assert!([403, 404].contains(&neighbour.status.as_u16()));
+    {
+        use openseat_store::repo::CargoCacheRepo;
+        let generation = f.app.store.cargo_cache_generation(sales.id).await.unwrap();
+        assert_eq!(generation, 0, "no refusal changed anything");
+    }
+    let cleared = clear(&mgr, "sales").await;
+    assert_eq!(cleared.status, 200);
+    assert_eq!(
+        cleared.json(),
+        serde_json::json!({
+            "generation": 1, "freed_bytes": 0,
+            "serving_from_cache": false, "deploying_from_cache": false
+        })
+    );
+    assert_eq!(clear(&ci, "other").await.json()["generation"], 1);
+    let events = events_of(&f, "cache.cleared", 2).await;
+    for event in &events {
+        assert_eq!(
+            event.detail,
+            serde_json::json!({"generation": 1, "freed_bytes": 0})
+        );
+    }
+
+    // A space of a galaxy: who deploys there clears there.
+    let made = call(
+        &f,
+        "POST",
+        "/api/v1/galaxies",
+        &f.admin,
+        None,
+        serde_json::json!({"name": "analytics", "owner": "pub-plain"}),
+    )
+    .await;
+    assert_eq!(made.status, 201, "{:?}", made.json());
+    let made = call(
+        &f,
+        "POST",
+        "/api/v1/galaxies/analytics/spaces",
+        &stranger,
+        None,
+        serde_json::json!({"name": "shared", "type": "fastapi"}),
+    )
+    .await;
+    assert_eq!(made.status, 201, "{:?}", made.json());
+    assert_eq!(clear(&owner, "shared").await.status, 404);
+    assert_eq!(clear(&stranger, "shared").await.status, 200);
+}
+
 /// The real Hub binary and the real command line: what `docs/cli.md` says
 /// a CI token needs is what it needs, and each entry of it is needed.
 #[test]

@@ -245,8 +245,13 @@ pub struct Principal {
     pub session: Option<SessionId>,
     /// The token, when the request came with one.
     pub token: Option<TokenId>,
-    /// For an interactive token, issued by `openseat login`: when its
-    /// person signed in. `None` for any other credential.
+    /// Whether the token was issued by `openseat login`, to a person. It says
+    /// whose work a request is and gives no right: what needs a sign-in in
+    /// person asks [`Principal::signed_in_at`]. Not set for a token that an
+    /// earlier release issued without a proven sign-in.
+    pub login_token: bool,
+    /// For a token issued by `openseat login` whose sign-in the Hub saw
+    /// proved: when that was. `None` for any other credential.
     pub signed_in_at: Option<Millis>,
     /// For a sign-in session: when its person signed in by proof (the
     /// password checked, or a provider asked to sign them in again). `None`
@@ -933,6 +938,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             session: Some(session.id),
             token: None,
             signed_in_at: None,
+            login_token: false,
             session_signed_in_at: session.signed_in_at,
             session_started_at: Some(session.created_at),
             dashboard: None,
@@ -1009,6 +1015,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 scopes: Some(found.scopes),
                 session: None,
                 token: Some(found.token.id),
+                login_token: found.token.interactive,
                 signed_in_at: found
                     .token
                     .interactive

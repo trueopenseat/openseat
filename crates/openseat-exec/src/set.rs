@@ -74,6 +74,12 @@ pub trait Records: Send + Sync + 'static {
     /// A backend's state. `None`: not recorded, which is taken as open.
     fn state<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<BackendState>>>;
 
+    /// Whether a generation is still that of a space's cache of Rust builds.
+    /// Without it no backend keeps a `target` directory.
+    fn still_current(&self) -> Option<crate::env::StillCurrent> {
+        None
+    }
+
     /// The space's container-side id (stage 4.3, C76, C125(1)), if it has
     /// one: while the space exists, and after its deletion while the id is
     /// being released. A request-not-found error when the space does not

@@ -2060,6 +2060,21 @@ impl SystemdBackend {
 }
 
 crate::backend::environments_of_backend!(SystemdBackend, {
+    fn caches_rust(&self) -> bool {
+        true
+    }
+
+    fn plan_with_cache(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &std::path::Path,
+        space: SpaceId,
+        cache: crate::env::BuildCache,
+    ) -> Result<EnvironmentSpec> {
+        self.env_builder()
+            .plan_with_cache(plan, bundle_dir, space, Some(cache))
+    }
+
     /// Elixir needs a helper of its release. A Rust build asks for its own
     /// when it is restored.
     fn able_to_build(&self, plan: &EnvironmentPlan) -> crate::backend::BoxFuture<'_, Result<()>> {

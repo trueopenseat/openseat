@@ -538,6 +538,21 @@ impl Environments for Scripted {
     ) -> Result<EnvironmentSpec> {
         Environments::plan_with_steps(&*self.envs(), plan, bundle_dir, space, steps, bundle)
     }
+    // As the `systemd` kind, whose Rust builds have a cache when the
+    // configuration names one.
+    fn caches_rust(&self) -> bool {
+        true
+    }
+    fn plan_with_cache(
+        &self,
+        plan: &openseat_types::plan::EnvironmentPlan,
+        bundle_dir: &std::path::Path,
+        space: SpaceId,
+        cache: openseat_exec::env::BuildCache,
+    ) -> Result<EnvironmentSpec> {
+        self.envs()
+            .plan_with_cache(plan, bundle_dir, space, Some(cache))
+    }
     fn plan_on_image(
         &self,
         plan: &openseat_types::plan::EnvironmentPlan,
@@ -873,6 +888,7 @@ pub fn config() -> DeployConfig {
         publishers: Default::default(),
         kinds: Default::default(),
         rust: Default::default(),
+        cache: Default::default(),
         volumes: openseat_deploy::VolumeRules::in_dir("/tmp"),
     }
 }

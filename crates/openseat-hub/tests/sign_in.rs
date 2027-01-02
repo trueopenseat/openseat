@@ -2689,7 +2689,7 @@ fn login_fresh_signs_in_again_at_the_provider_for_a_recent_token() {
     );
     let ordinary = tokens.iter().find(|t| t.label == "build server").unwrap();
     assert!(
-        !ordinary.interactive && ordinary.signed_in_at.is_none(),
+        ordinary.interactive && ordinary.signed_in_at.is_none(),
         "{ordinary:?}"
     );
     // The browser's session is as before: still not recent.

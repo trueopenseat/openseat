@@ -1070,6 +1070,11 @@ and its message names `builds.rust.memory`. The detail `cause` is
 `out_of_memory`. Use fewer codegen units or no `lto` in the release profile,
 or ask the operator to raise the key.
 
+On a Hub that keeps what Rust builds compile, a build that began with what an
+earlier one compiled and failed says so. If nothing in the project explains the
+failure, `openseat deploy --clean-build` builds without it, and
+`openseat cache clear --space <name>` removes it.
+
 The message of an Elixir build names the command that failed and has the last
 lines it wrote. Before them it says what to change, where that is known:
 *   **`tailwind` or `esbuild`**: the project wants a version that the server

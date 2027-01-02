@@ -46,7 +46,7 @@ const MAX_RATIO: u64 = 20;
 /// The disk's block, for what a small file takes.
 const BLOCK: u64 = 4096;
 /// How the name of an archive begins while it is written.
-const UNFINISHED: &str = ".new-";
+pub const UNFINISHED: &str = ".new-";
 /// The file that Cargo reads in each crate of a directory source, and the
 /// one it writes itself and takes from no archive.
 const CHECKSUM_FILE: &str = ".cargo-checksum.json";
@@ -359,6 +359,7 @@ pub fn clear_leftovers(layout: &Layout) -> usize {
     names(&layout.cargo_all_incoming())
         .into_iter()
         .chain(names(&layout.cargo_all_crates()))
+        .chain(names(&layout.cargo_removing()))
         .chain(unfinished)
         .filter(|path| remove_tree(path).is_ok())
         .count()

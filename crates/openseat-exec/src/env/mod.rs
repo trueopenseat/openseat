@@ -3249,6 +3249,31 @@ fn read_note(note: &Path) -> Note {
     }
 }
 
+/// The builds that a note names, each with the name of the tree it makes, for
+/// whoever removes what builds left. `None` for a note that is not understood.
+pub fn noted_builds(layout: &Layout) -> std::io::Result<Vec<(String, Option<BuildId>)>> {
+    let dir = layout.environment("x").with_file_name("");
+    let entries = match std::fs::read_dir(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other?,
+    };
+    let mut builds = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(tree) = name.to_str().and_then(|n| n.strip_prefix(".building-")) else {
+            continue;
+        };
+        let tree = tree.strip_suffix(".new").unwrap_or(tree);
+        match read_note(&entry.path()) {
+            Note::Absent => {}
+            Note::Build(id) => builds.push((tree.to_owned(), Some(id))),
+            Note::Unknown => builds.push((tree.to_owned(), None)),
+        }
+    }
+    Ok(builds)
+}
+
 /// The error for a note that is not understood ([`Note::Unknown`]): what
 /// lies at the key's place is left as it is, for the operator.
 fn unknown_note(note: &Path) -> Error {

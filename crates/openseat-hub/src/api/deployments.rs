@@ -150,7 +150,10 @@ pub async fn create(
         .with_detail(serde_json::json!({ "missing": names, "backend": backend }))
         .into());
     }
-    let asked = super::asked(&caller, &granted.space);
+    let asked = openseat_deploy::Asked {
+        clean_build: body.clean_build,
+        ..super::asked(&caller, &granted.space)
+    };
     // A held foreign bundle is converted by the deployment (stage 3b).
     if let Some(held) = body.foreign_bundle_id {
         if body.bundle_id.is_some() || body.from_source.is_some() {

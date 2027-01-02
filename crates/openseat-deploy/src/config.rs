@@ -4,7 +4,7 @@ use crate::bundle::BundleLimits;
 use openseat_content::Platform;
 use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::meta::ContentMode;
-use openseat_types::config::{BackendKind, HubConfig, IdRange, RustConfig};
+use openseat_types::config::{BackendKind, CacheConfig, HubConfig, IdRange, RustConfig};
 use openseat_types::settings::{OperatorLimits, ServerDefaults};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -255,6 +255,8 @@ pub struct DeployConfig {
     /// The `[rust]` table: whether a publisher may bring a finished
     /// program, and the largest one that is accepted.
     pub rust: RustConfig,
+    /// The `[cache]` table.
+    pub cache: CacheConfig,
     pub volumes: VolumeRules,
 }
 
@@ -480,6 +482,7 @@ impl DeployConfig {
                 .map(|b| (b.name.clone(), b.kind))
                 .collect(),
             rust: config.rust.clone(),
+            cache: config.cache.clone(),
             volumes: VolumeRules {
                 measured_quotas: config.storage.measured_quotas,
                 scan_interval: config.galaxies.volume_scan_interval.as_std(),

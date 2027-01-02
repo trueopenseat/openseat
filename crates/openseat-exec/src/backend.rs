@@ -2080,6 +2080,26 @@ pub trait Environments: Send + Sync + 'static {
         bundle: &str,
     ) -> Result<EnvironmentSpec>;
 
+    /// Whether a Rust build on this backend may use what earlier ones
+    /// downloaded and compiled: then [`Environments::plan_with_cache`] plans it
+    /// (RS-22). A wrapper must forward both.
+    fn caches_rust(&self) -> bool {
+        false
+    }
+
+    /// As `plan`, for a Rust build that may use `cache`, which is part of its
+    /// key. On a backend that caches nothing it is `plan`.
+    fn plan_with_cache(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+        cache: crate::env::BuildCache,
+    ) -> Result<EnvironmentSpec> {
+        let _ = cache;
+        self.plan(plan, bundle_dir, space)
+    }
+
     /// As `plan_with_steps`, inside an image (stage 4.3): the interpreter
     /// is chosen among the image's, and the image's id is part of the key
     /// (`platform.image`). A kind without images refuses it

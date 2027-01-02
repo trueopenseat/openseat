@@ -223,6 +223,11 @@ pub struct CreateDeployment {
     /// otherwise be refused with `deploy.in_progress`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wait: bool,
+    /// Build without what earlier builds compiled. Nothing but a Rust build on
+    /// a server with a cache has any. Left out when false: a server of an
+    /// earlier release does not know it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clean_build: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -490,6 +495,7 @@ mod tests {
                 wait: false,
                 foreign_bundle_id: None,
                 keep_settings: false,
+                clean_build: false,
             },
             body.clone(),
         );
@@ -501,8 +507,22 @@ mod tests {
                 wait: true,
                 foreign_bundle_id: None,
                 keep_settings: false,
+                clean_build: false,
             },
             json!({"bundle_id": BUNDLE, "wait": true}),
+        );
+        // Left out when false: a server of the release before refuses a field
+        // that it does not know.
+        round_trip(
+            &CreateDeployment {
+                bundle_id: Some(BUNDLE.parse().unwrap()),
+                from_source: None,
+                wait: false,
+                foreign_bundle_id: None,
+                keep_settings: false,
+                clean_build: true,
+            },
+            json!({"bundle_id": BUNDLE, "clean_build": true}),
         );
         assert!(serde_json::from_value::<CreateDeployment>(json!({"bundle_id": "nope"})).is_err());
     }

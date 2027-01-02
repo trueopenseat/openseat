@@ -78,6 +78,8 @@ enum Command {
     Addresses(cmd::addresses::AddressesArgs),
     /// Replace a space's instances.
     Restart(cmd::space::RestartArgs),
+    /// Clear what the Rust builds of a space keep for later ones.
+    Cache(cmd::cache::CacheArgs),
     /// Delete a space with its versions, settings and secrets.
     Delete(cmd::space::DeleteArgs),
     /// The content types installed on the server.
@@ -130,6 +132,7 @@ fn main() -> ExitCode {
         Command::Access(args) => cmd::space::access(&ctx, args),
         Command::Addresses(args) => cmd::addresses::run(&ctx, args),
         Command::Restart(args) => cmd::space::restart(&ctx, args),
+        Command::Cache(args) => cmd::cache::run(&ctx, args),
         Command::Delete(args) => cmd::space::delete(&ctx, args),
         Command::ContentTypes(args) => cmd::content_types::run(&ctx, args),
         Command::Tokens(args) => cmd::admin::own_tokens(&ctx, args),

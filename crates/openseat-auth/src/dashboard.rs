@@ -288,6 +288,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             session: None,
             token: Some(found.token),
             signed_in_at: None,
+            login_token: false,
             session_signed_in_at: None,
             session_started_at: None,
             dashboard: Some(DashboardSession {

@@ -204,7 +204,7 @@ pub const READ_AS_ADMIN: [Route; 3] = [
 pub fn table() -> &'static [Row] {
     use types::{
         access as t_access, addresses as t_addresses, admin as t_admin, auth as t_auth,
-        bundles as t_bundles, changes as t_changes, content_types as t_types,
+        bundles as t_bundles, caches as t_caches, changes as t_changes, content_types as t_types,
         deployments as t_deployments, device as t_device, foreign_bundles as t_foreign,
         galaxies as t_galaxies, groups as t_groups, hooks as t_hooks, hub_socket as t_hub,
         identities as t_identities, instances as t_instances, integrations as t_integrations,
@@ -445,6 +445,11 @@ pub fn table() -> &'static [Row] {
         row!(t_instances::LIST, Need::Space(Perm::SpaceLogsRead), Dash::Read, also: &[Perm::ServerStatusRead]),
         row!(
             t_instances::RESTART,
+            Need::Space(Perm::SpaceDeploy),
+            Dash::Review
+        ),
+        row!(
+            t_caches::CLEAR,
             Need::Space(Perm::SpaceDeploy),
             Dash::Review
         ),

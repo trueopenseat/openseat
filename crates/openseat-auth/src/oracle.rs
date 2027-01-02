@@ -461,6 +461,7 @@ mod tests {
             session: None,
             token: None,
             signed_in_at: None,
+            login_token: false,
             session_signed_in_at: None,
             session_started_at: None,
             dashboard: None,

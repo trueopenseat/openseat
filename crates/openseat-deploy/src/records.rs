@@ -7,7 +7,8 @@
 use openseat_exec::BoxFuture;
 use openseat_exec::set::{AbsentImages, BackendState, Records, StoredUid};
 use openseat_store::repo::{
-    BackendRepo, DeploymentRepo, ImageRepo, RebuildRepo, RunRepo, SpaceRepo, VolumeRepo,
+    BackendRepo, CargoCacheRepo, DeploymentRepo, ImageRepo, RebuildRepo, RunRepo, SpaceRepo,
+    VolumeRepo,
 };
 use openseat_types::error::Result;
 use openseat_types::error::{Error, ErrorCode};
@@ -34,6 +35,7 @@ impl<S> StoreRecords<S> {
 impl<S> Records for StoreRecords<S>
 where
     S: BackendRepo
+        + CargoCacheRepo
         + DeploymentRepo
         + ImageRepo
         + RebuildRepo
@@ -42,6 +44,24 @@ where
         + VolumeRepo
         + 'static,
 {
+    /// Read from the database at each question. One that does not answer is a
+    /// "no".
+    fn still_current(&self) -> Option<openseat_exec::env::StillCurrent> {
+        let store = Arc::clone(&self.store);
+        Some(Arc::new(move |space, generation| {
+            let store = Arc::clone(&store);
+            Box::pin(async move {
+                match store.cargo_cache_generation(space).await {
+                    Ok(now) => now == generation,
+                    Err(e) => {
+                        tracing::warn!("whether a cache was cleared is not known: {e}");
+                        false
+                    }
+                }
+            })
+        }))
+    }
+
     fn volume_group(&self, id: VolumeId) -> BoxFuture<'_, Result<Option<u32>>> {
         Box::pin(async move {
             let volume = self.store.volume(id).await?.ok_or_else(|| {

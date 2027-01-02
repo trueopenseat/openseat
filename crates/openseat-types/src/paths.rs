@@ -253,7 +253,18 @@ impl Layout {
 
     /// The `target` directories kept for a space, `<slot>` each.
     pub fn cargo_targets(&self, space: SpaceId) -> PathBuf {
-        self.cargo_cache().join("targets").join(space.to_string())
+        self.cargo_all_targets().join(space.to_string())
+    }
+
+    /// Where the directories of [`Layout::cargo_targets`] are.
+    pub fn cargo_all_targets(&self) -> PathBuf {
+        self.cargo_cache().join("targets")
+    }
+
+    /// Where a directory of the cache is renamed to before it is removed, so
+    /// that no build takes one that is half gone.
+    pub fn cargo_removing(&self) -> PathBuf {
+        self.cargo_cache().join("removing")
     }
 
     /// A space's writable data directory, kept across versions.

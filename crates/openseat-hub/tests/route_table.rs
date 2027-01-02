@@ -13,7 +13,7 @@ use openseat_store::model::SpaceRole;
 use openseat_store::repo::{GalaxyRepo, UserRepo};
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
 use openseat_types::api::{
-    Method, Route, access, addresses, admin, backends, bundles, changes, content_types,
+    Method, Route, access, addresses, admin, backends, bundles, caches, changes, content_types,
     deployments, foreign_bundles, galaxies, groups, hooks, hub_socket, identities, images,
     instances, integrations, interpreters, logs, mail, nodes, params, rebuilds, roles, runs,
     schedules, secrets, sources, spaces, tokens, users, variants, versions,
@@ -650,6 +650,7 @@ const SPACE_WRITE_ROUTES: &[Route] = &[
     sources::UNFOLLOW,
     sources::DELETE,
     instances::RESTART,
+    caches::CLEAR,
     runs::CREATE,
     runs::CANCEL,
     spaces::CREATE,
@@ -875,6 +876,7 @@ const NEEDS_A_COLLABORATOR: &[Route] = &[
     sources::PUT,
     sources::DELETE,
     instances::RESTART,
+    caches::CLEAR,
     runs::CREATE,
     runs::CANCEL,
     schedules::PUT,

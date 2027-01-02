@@ -369,7 +369,9 @@ openseat deploy    # sends the source, builds it on the server, starts it
 ```
 
 The first build compiles every crate. A later deployment of the same source,
-such as one that changes only `openseat.toml`, builds nothing.
+such as one that changes only `openseat.toml`, builds nothing. One of changed
+source compiles every crate again, unless the operator has turned on the
+[cache](./configuration.md#cache).
 
 *   **Detects:** a `Cargo.toml` whose `[dependencies]` name `axum`,
     `actix-web`, `warp`, `poem`, `salvo` or `hyper`, by the name of the

@@ -351,18 +351,7 @@ pub fn make(
                 }),
             )
         }
-        BackendKind::Systemd => Arc::new(
-            SystemdBackend::with_slots(
-                layout.clone(),
-                HelperClient::for_prefix(layout.prefix()),
-                builds,
-                slots.clone(),
-            )
-            .with_volume_settings(VolumeSettings {
-                volume_gids: config.isolation.volume_gids.is_some(),
-                project_ids: config.storage.project_ids.is_some(),
-            }),
-        ),
+        BackendKind::Systemd => Arc::new(systemd(config, layout, builds, slots, &*records)),
         // The kind's settings, its images and the Hub's limits of a
         // bundle; the host as installed (piece 4.3-F).
         BackendKind::Podman => Arc::new(
@@ -412,6 +401,31 @@ pub fn make(
     check_declarations(entry.kind, &backend.capabilities())
         .map_err(|why| format!("the backend `{}`: {why}", entry.name))?;
     Ok(backend)
+}
+
+/// The `systemd` kind, for the Hub and for its `check`. The records say whether
+/// a cache was cleared during a build (RS-22).
+fn systemd(
+    config: &HubConfig,
+    layout: &Layout,
+    builds: BuildSettings,
+    slots: &BuildSlots,
+    records: &dyn Records,
+) -> SystemdBackend {
+    let backend = SystemdBackend::with_slots(
+        layout.clone(),
+        HelperClient::for_prefix(layout.prefix()),
+        builds,
+        slots.clone(),
+    )
+    .with_volume_settings(VolumeSettings {
+        volume_gids: config.isolation.volume_gids.is_some(),
+        project_ids: config.storage.project_ids.is_some(),
+    });
+    match records.still_current() {
+        Some(still_current) => backend.with_still_current(still_current),
+        None => backend,
+    }
 }
 
 /// The `kubernetes` kind for `entry` (stage 6, piece 6.1-D1): the client

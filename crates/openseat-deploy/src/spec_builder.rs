@@ -1001,6 +1001,7 @@ mod tests {
 
     pub(crate) fn config() -> DeployConfig {
         DeployConfig {
+            cache: Default::default(),
             node_id: "node-1".into(),
             one_member: true,
             node_timeout: std::time::Duration::from_secs(30),

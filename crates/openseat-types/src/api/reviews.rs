@@ -159,6 +159,9 @@ pub enum ReviewChange {
     /// Following of the space's Git source turned off (`DELETE
     /// /spaces/{name}/source/follow`). Confirm.
     SourceUnfollow {},
+    /// What the Rust builds of the space keep for later ones cleared (`POST
+    /// /spaces/{name}/cache/clear`). Confirm.
+    CacheClear {},
     /// The space's mail settings set, as `PUT /spaces/{name}/mail` takes
     /// them: the whole of both lists. Confirm. The variants' own settings
     /// are not part of it.
@@ -495,6 +498,7 @@ impl std::fmt::Debug for ReviewChange {
                 .field("on_success", on_success)
                 .field("on_failure", on_failure)
                 .finish(),
+            Self::CacheClear {} => f.debug_struct("CacheClear").finish(),
             Self::NotifyClear {} => f.debug_struct("NotifyClear").finish(),
             Self::UserCreate { name, email, role } => f
                 .debug_struct("UserCreate")
@@ -872,7 +876,12 @@ mod tests {
                 .unwrap(),
             plain
         );
-        for kind in ["source_clear", "source_unfollow", "notify_clear"] {
+        for kind in [
+            "source_clear",
+            "source_unfollow",
+            "notify_clear",
+            "cache_clear",
+        ] {
             let body = serde_json::json!({ "kind": kind });
             let read = serde_json::from_value::<ReviewChange>(body.clone()).unwrap();
             assert_eq!(serde_json::to_value(&read).unwrap(), body);
