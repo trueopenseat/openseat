@@ -1161,11 +1161,12 @@ runs beside this one and can delete a space that has a row, but its `db copy`
 refuses the database: do that with this release.
 
 The cache itself ([`[cache]`](./configuration.md#cache)) is off unless
-`strategy = "curated"` is set. Set it when every node runs this release, and on all
-of them: one of the release before refuses the value at start, and the nodes of a
-cluster must agree: change it as
-[the table `[rust]`](./cluster.md#changing-the-table-rust). In the time between, `openseat cache clear` needs a Hub of
-this release, and `openseat deploy --clean-build` is refused by an older one.
+`strategy = "curated"` is set. Set it when every node runs this release: one of the
+release before refuses the value at start. The nodes of a cluster must agree, so
+it is changed on them as
+[the table `[rust]`](./cluster.md#changing-the-table-rust) is. In the time
+between, `openseat cache clear` needs a Hub of this release, and
+`openseat deploy --clean-build` is refused by an older one.
 
 Before you turn it on:
 
