@@ -623,6 +623,18 @@ fn a_second_deployment_takes_what_the_first_compiled_until_it_is_cleared() {
     assert_eq!(first.len(), 1, "{first:?}");
     deploy("two", &[]);
     assert_eq!(kept(), first, "the second did not take it");
+    // G-3: the same source with other settings is not built at all.
+    let settings = dir.join("openseat.toml");
+    let mut more = std::fs::read_to_string(&settings).unwrap();
+    more.push_str("\n[capacity]\nmax_instances = 2\n");
+    std::fs::write(&settings, more).unwrap();
+    let same = admin(&hub, Some(&dir), &["deploy"]).ok().all();
+    let reused = "the environment exists already; nothing is built";
+    assert!(
+        same.contains(reused) && !same.contains("Compiling"),
+        "{same}"
+    );
+    assert_eq!(kept(), first);
     deploy("three", &["--clean-build"]);
     assert_eq!(kept(), first, "a clean build touched it");
 

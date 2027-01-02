@@ -197,6 +197,31 @@ async fn two_people_of_one_space_have_two_targets() {
     assert!(built(&hub, space, "1", by(other)).await.is_none());
 }
 
+/// G-6: the backend could keep something, and with `none` it is asked for what
+/// it was always asked for, whoever deploys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn under_none_nobody_has_a_cache_and_nothing_is_built_twice() {
+    let hub = Hub::new().await;
+    let space = rust_space(&hub, "sales").await;
+    let first = built(&hub, space, "1", by(hub.user)).await.unwrap();
+    assert_eq!(cache_of(&first), None);
+    let clean = Asked {
+        clean_build: true,
+        ..by(hub.user)
+    };
+    for asked in [Asked::by_the_hub(), by(UserId::new()), clean] {
+        assert_eq!(built(&hub, space, "1", asked).await, None);
+    }
+    assert!(!hub.layout.cargo_archives().exists());
+    assert!(!hub.layout.cargo_targets(space).exists());
+
+    // The same Hub with `curated` asks for a cache: the fake can have one.
+    let on = Hub::on(hub.host.clone(), curated("1GiB"));
+    let cached = built(&on, space, "1", by(hub.user)).await.unwrap();
+    assert_eq!(cache_of(&cached), scope(hub.user, 0));
+    assert_ne!(content_key(&cached), content_key(&first));
+}
+
 /// The key without the number of its tree.
 fn content_key(spec: &EnvironmentSpec) -> String {
     spec.key.split('.').next().unwrap().to_owned()

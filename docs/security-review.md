@@ -1812,6 +1812,12 @@ at most, and gives each a number for a name. A file that is mostly holes is left
 out. The helper does not judge what is in
 them: the Hub compares their checksums with the lockfile.
 
+It does so twice: before an archive goes into the store, and again at every use,
+while it unpacks the archive for a build. One that changed on the disk in between
+is removed and fetched again. So an archive that a build of one space brought is
+safe for another: it is what the registry serves for that checksum, or it is not
+used.
+
 ### `target/`
 
 What a build leaves in `target/` is the output of hostile code, and a later build
@@ -1853,6 +1859,20 @@ A taken-over Hub can hand a `target/` to a build of another space. It owns the
 bundles and the kept directories and could do so without the helper.
 
 ### Which build gets which `target/`
+
+What a build leaves in `target/` cannot be checked like an archive. Hostile code
+in a project or in one of its crates can change it, so that a later build makes
+another program than its source says. What that reaches:
+
+*   the later builds of the same person in the same space, and the program that
+    the space then serves. Who can put code into a build there can deploy any
+    program there already; the difference is that it stays after the code is gone
+    from the source, until the cache is cleared;
+*   no other person, also in the same space, no other space, and nothing of the
+    Hub or the helper, which run nothing of it;
+*   no deployment that runs without a person: following a Git source, a token
+    made for a program and a rebuild have no `target/`, because nobody looks at
+    what they build. `openseat deploy --clean-build` has none either.
 
 The Hub names the slot: the generation of the space's cache in 16 digits, and 48
 digits of a SHA-256 over the strategy, the scope (the person), the same

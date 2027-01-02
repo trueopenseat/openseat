@@ -2192,6 +2192,96 @@ mod tests {
         )
     }
 
+    /// The parts of a key in the order and the form that the release before the
+    /// cache hashed them. Written out here, and not taken from
+    /// [`environment_key`], because the path of the toolchain is another in
+    /// each run of a test.
+    fn recorded(parts: &[(&str, &str)]) -> String {
+        let mut hasher = Sha256::new();
+        for (name, value) in parts {
+            hasher.update(name.as_bytes());
+            hasher.update([0]);
+            hasher.update((value.len() as u64).to_be_bytes());
+            hasher.update(value.as_bytes());
+        }
+        hex(&hasher.finalize())
+    }
+
+    /// G-6: the projects `rust-std` and `flask`, planned without a cache, have
+    /// the keys they had on `main` before there was one. This test passed there
+    /// too, without the lines about `none`. A change to a value recorded here
+    /// means that every environment of the kind is built again on upgrade.
+    #[test]
+    fn under_none_every_key_is_what_it_was() {
+        use openseat_types::config::CacheStrategy;
+        use openseat_types::id::UserId;
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let tmp = tempfile::tempdir().unwrap();
+        let flask = EnvironmentPlan::PythonUv {
+            lockfile: "uv.lock".into(),
+            python: None,
+        };
+        for backend in ["systemd", "process"] {
+            let mut b = builder(tmp.path(), &[("1.97.0", "1.97.0")], "2.39");
+            b.settings.backend = backend.into();
+            b.settings.python = vec![Interpreter {
+                version: "3.13.1".into(),
+                path: "/usr/bin/python3.13".into(),
+            }];
+            let b = b.with_uv_version("uv 0.11.0".into());
+            let cargo = tmp.path().join("tc-1.97.0/bin/cargo");
+            let program = recorded(&[
+                ("openseat-env", "1"),
+                ("kind", "rust_cargo/Cargo.lock"),
+                ("procedure", "1"),
+                (
+                    "lockfile",
+                    "61c09716c9d61d588a4e8fd5c378a6f1f072a7fab3ef6ce27930a046bea70014",
+                ),
+                ("interpreter.version", "1.97.0"),
+                ("interpreter.path", cargo.to_str().unwrap()),
+                ("platform.os", "ubuntu"),
+                ("platform.os_version", "24.04"),
+                ("platform.arch", "x86_64"),
+                ("platform.libc", "glibc 2.39"),
+                ("backend", backend),
+                ("cache.strategy", "none"),
+                ("cache.scope", "private"),
+                ("cache.generation", "0"),
+                ("repositories", "0"),
+                ("tool", toolchain::tests::RUSTC_VV),
+                ("space", SPACE),
+                (
+                    "source",
+                    "b4ee7c8e9c924753796325c0472dd4e0c42def97ac0e8aa9d321c5d26c77f311",
+                ),
+                (
+                    "selection",
+                    "package=\nbin=rust-std\nfeatures=\ndefault_features=true\nprofile=release\n",
+                ),
+                ("vendor", ""),
+                ("registries", "0"),
+            ]);
+            let python = match backend {
+                "systemd" => "791357d0db805411df90dc005d7591b3ae996a5bfba6e4c282ab8499af949964",
+                _ => "7eee713e3017e58f8c18e0f2bdf0081f660643fbb9b855b36c79d863e619b94c",
+            };
+            for (project, plan, before) in [
+                ("rust-std", &plan(), program.as_str()),
+                ("flask", &flask, python),
+            ] {
+                let root = fixtures.join(project);
+                let today = b.plan(plan, &root, space()).unwrap();
+                assert_eq!(today.key, before, "{project} on {backend}");
+                // `none` is no cache, whoever asks and however often the cache
+                // was cleared.
+                let none = CacheScope::of(CacheStrategy::None, Some(UserId::new()), 4);
+                let none = b.plan_with_cache(plan, &root, space(), BuildCache::of(none));
+                assert_eq!(none.unwrap().key, before, "{project} on {backend}");
+            }
+        }
+    }
+
     #[test]
     fn the_source_digest_leaves_out_what_cargo_must_not_read_and_refuses_links() {
         use std::os::unix::fs::PermissionsExt;
