@@ -879,7 +879,9 @@ impl PgStore {
         let pool = self.pool();
         // The pool opens a connection when none is idle.
         pool.set_connect_options(for_a_new_connection(&self.inner.options));
-        pool.acquire().await.map_err(map_error)
+        // Boxed: sqlx 0.9 no longer boxes the making of a connection, and
+        // every method of the store would hold its state, 3 KiB, in its own.
+        Box::pin(pool.acquire()).await.map_err(map_error)
     }
 
     /// Runs a read on a connection of the pool, under the client-side
