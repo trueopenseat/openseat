@@ -1569,6 +1569,13 @@ kind's note says which (C142(1)):
     (written and synced), and only then does the Hub remove the neutral
     form.
 
+Maintenance writes the archive and the tree to the disk in steps of 16
+MiB, because pages that wait for the disk count against the 256 MiB a
+maintenance container may use. When such a container still ends with a
+status that is not its own (137 is a kill), the error and the Hub's log
+say whether the runtime recorded a kill for memory. `journalctl -k` on the
+host has the kernel's report.
+
 The note is removed after the last removal. A removal cut off, by a stop
 of the Hub or by its own time limit, is continued from the note (see "A
 repeat finishes").
