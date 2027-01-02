@@ -5666,6 +5666,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "proc-macro2",
  "rustix",
  "serde_json",
  "sha2 0.10.9",

@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 flate2.workspace = true
+# Reads the dashboard's sources for the build rule.
+proc-macro2 = { version = "1", default-features = false }
 serde_json.workspace = true
 sha2.workspace = true
 toml.workspace = true

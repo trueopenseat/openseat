@@ -11,6 +11,7 @@ mod glue;
 mod glue_exports;
 mod output;
 mod place;
+mod rule;
 #[cfg(test)]
 mod tests;
 mod tools;
@@ -180,5 +181,8 @@ fn check(repo: &Path) -> Vec<String> {
         Err(problem) => problems.push(problem),
     }
     problems.extend(build::check_copies(repo));
+    if let Err(more) = rule::check(&repo.join("dashboard")) {
+        problems.extend(more.iter().map(ToString::to_string));
+    }
     problems
 }

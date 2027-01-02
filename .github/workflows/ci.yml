@@ -64,6 +64,11 @@ jobs:
       # Only the code of a backend kind names that kind (C37, C53).
       - name: Kind-neutral code
         run: cargo xtask check-kinds
+      # The dashboard in Rust, without building it: its sources follow the
+      # build rule, and its built files call in the page what was read and
+      # accepted.
+      - name: The dashboard's Rust sources and built files follow the rule
+        run: cargo xtask check-dashboard
       # Every test program of the cluster is built and run by the job
       # `cluster` (C136(1)).
       - name: The cluster's tests are in the workflow

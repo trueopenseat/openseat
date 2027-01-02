@@ -15,6 +15,10 @@
 //! a string or a template or a concatenation outside `dom.ts`, and the
 //! concatenation of two literals (a name cannot be built to dodge a word).
 //!
+//! The two scripts of the Rust dashboard, the one that starts the module and
+//! the theme's, follow the same rule. Its Rust sources are read by
+//! `cargo xtask check-dashboard`.
+//!
 //! The rule has its own tests: a table of evasions, each of which is refused,
 //! and the real sources, which pass.
 
@@ -866,6 +870,64 @@ fn each_evasion_is_refused() {
         found.extend(member_violations("app.js", &tokens));
         assert!(!found.is_empty(), "app.js: not refused: {source}");
     }
+}
+
+/// Whether the theme's script does the one thing it may: it reads the choice
+/// that is kept, sets it as an attribute, and says that scripts run.
+fn theme_script_problems(source: &str) -> Vec<String> {
+    let mut found = violations("theme-init.js", source);
+    let code = squashed(&lex(source));
+    for (may, call, word) in [
+        (
+            "theme-init.js: the word `localStorage`",
+            "localStorage.getItem(\"os-theme\")",
+            "localStorage",
+        ),
+        (
+            "theme-init.js: `setAttribute(` is for dom.ts alone",
+            "root.setAttribute(\"data-theme\",t)",
+            "setAttribute",
+        ),
+    ] {
+        if code.matches(word).count() == 1 && code.contains(call) {
+            found.retain(|problem| problem != may);
+        }
+    }
+    found
+}
+
+#[test]
+fn the_start_and_the_themes_script_follow_the_rule() {
+    use sha2::{Digest, Sha256};
+    let read = |file: &str| std::fs::read_to_string(dashboard_dir().join(file)).unwrap();
+    let start = read("app/src/start.js");
+    assert_eq!(violations("start.js", &start), Vec::<String>::new());
+    let theme = read("static/theme-init.js");
+    assert_eq!(theme_script_problems(&theme), Vec::<String>::new());
+    assert!(lex(&start).len() > 50 && lex(&theme).len() > 50);
+
+    // What is allowed in the theme's script is allowed there alone, and once.
+    assert_eq!(violations("start.js", &theme).len(), 2);
+    for more in [
+        "localStorage.getItem(\"other\");",
+        "localStorage.setItem(\"os-theme\", \"x\");",
+        "document.body.setAttribute(\"title\", t);",
+        "document.body.innerHTML = t;",
+    ] {
+        assert!(
+            !theme_script_problems(&format!("{theme}{more}")).is_empty(),
+            "{more}"
+        );
+    }
+    let other = theme.replace("os-theme", "token");
+    assert!(!theme_script_problems(&other).is_empty());
+
+    let sum = Sha256::digest(theme.as_bytes());
+    let sum: String = sum.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        theme_record()["sha256"]["theme-init.js"].as_str(),
+        Some(sum.as_str())
+    );
 }
 
 #[test]
