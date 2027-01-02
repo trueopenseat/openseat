@@ -7,6 +7,7 @@
 //! dashboard` builds the Rust dashboard, and `check-dashboard` checks what is
 //! committed of it.
 
+#[cfg(unix)]
 mod dashboard;
 mod site;
 
@@ -301,8 +302,15 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        #[cfg(unix)]
         Some("dashboard") => dashboard::main(std::env::args().skip(2)),
+        #[cfg(unix)]
         Some("check-dashboard") => dashboard::check_main(),
+        #[cfg(not(unix))]
+        Some("dashboard" | "check-dashboard") => {
+            eprintln!("the dashboard is built and checked on Linux and macOS alone");
+            ExitCode::FAILURE
+        }
         Some("site") => site::main(std::env::args().skip(2)),
         Some("site-urls") => site::urls_main(std::env::args().skip(2)),
         Some("site-tools") => site::tools_main(),

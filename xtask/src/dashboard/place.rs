@@ -98,18 +98,16 @@ pub fn open_place(root: &Path) -> Result<Place, String> {
     if !found.is_dir() {
         return Err(format!("{shown} is a link or a file; remove it"));
     }
-    // The owner of the process, as the system says it.
-    let me = std::fs::metadata("/proc/self")
-        .map_err(|e| format!("cannot tell who runs this: /proc/self: {e}"))?
-        .uid();
+    let me = rustix::process::geteuid().as_raw();
     may_use(root, found.uid(), me, found.mode())?;
     let kind = if root == Path::new(FIXED) {
         PlaceKind::One
     } else {
         PlaceKind::Elsewhere
     };
-    // Ours would not read one above, but Cargo run by hand in the copy would.
-    refuse(root.ancestors().map(|dir| dir.join(".cargo")))?;
+    for problem in configurations_above(root) {
+        eprintln!("dashboard: {problem}");
+    }
     locked(root, kind)
 }
 
@@ -118,8 +116,8 @@ pub fn may_use(root: &Path, owner: u32, me: u32, mode: u32) -> Result<(), String
     let shown = root.display();
     if owner != me {
         return Err(format!(
-            "{shown} belongs to another user (number {owner}), who could change the build; \
-             that user has to remove it"
+            "{shown} belongs to {}, who could change the build; that user has to remove it",
+            user(owner)
         ));
     }
     if mode & 0o077 != 0 {
@@ -128,6 +126,20 @@ pub fn may_use(root: &Path, owner: u32, me: u32, mode: u32) -> Result<(), String
         ));
     }
     Ok(())
+}
+
+/// A user as a message names it: the name in the system's list, and the number.
+fn user(number: u32) -> String {
+    let list = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let name = list.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        (fields.nth(1)?.parse() == Ok(number)).then_some(name)
+    });
+    match name {
+        Some(name) => format!("the user {name} ({number})"),
+        None => format!("the user with the number {number}"),
+    }
 }
 
 /// Opens a directory of the repository for a build that is only a try.
@@ -152,8 +164,11 @@ fn locked(root: &Path, kind: PlaceKind) -> Result<Place, String> {
         }
         Err(TryLockError::Error(e)) => return Err(format!("{}: {e}", path.display())),
     }
-    for name in ["cargo", "rustup", "tools", "target", "home"] {
+    for name in ["src", "cargo", "rustup", "tools", "target", "home"] {
         let dir = root.join(name);
+        if dir.is_symlink() {
+            return Err(format!("{} is a link; remove it", dir.display()));
+        }
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let place = Place {
@@ -168,32 +183,41 @@ fn locked(root: &Path, kind: PlaceKind) -> Result<Place, String> {
 /// Cargo reads a configuration in its home, in the directory it runs in and in
 /// each one above, and one can name another compiler. Our Cargo runs in `/`,
 /// so that nobody can add one above while it runs. One that is already there,
-/// in the place or in `/`, is refused.
+/// in the place or in `/`, is refused; for the rest see
+/// [`configurations_above`].
 pub fn refuse_configuration(place: &Place) -> Result<(), String> {
     let workspace = place.sources().join("dashboard");
     let inside = workspace
         .ancestors()
         .filter(|dir| dir.starts_with(&place.root) || *dir == Path::new("/"));
-    refuse(
-        inside
-            .map(|dir| dir.join(".cargo"))
-            .chain([place.cargo_home()]),
-    )
+    let dirs = inside
+        .map(|dir| dir.join(".cargo"))
+        .chain([place.cargo_home()]);
+    match configurations(dirs).first() {
+        None => Ok(()),
+        Some(file) => Err(format!("{file} would change the build; remove it")),
+    }
 }
 
-fn refuse(dirs: impl Iterator<Item = PathBuf>) -> Result<(), String> {
-    for dir in dirs {
-        for name in ["config", "config.toml"] {
-            let file = dir.join(name);
-            if file.symlink_metadata().is_ok() {
-                return Err(format!(
-                    "{} would change a build here; remove it",
-                    file.display()
-                ));
-            }
-        }
-    }
-    Ok(())
+/// What to say of the configurations between `/` and the place. Our Cargo does
+/// not read them, but Cargo that a person runs in the copy would.
+pub fn configurations_above(root: &Path) -> Vec<String> {
+    let dirs = root.ancestors().skip(1);
+    let dirs = dirs.filter(|dir| *dir != Path::new("/"));
+    configurations(dirs.map(|dir| dir.join(".cargo")))
+        .iter()
+        .map(|file| format!("{file} is not read here, but by Cargo that you run in the copy"))
+        .collect()
+}
+
+/// The configurations in `dirs`, each with its owner.
+fn configurations(dirs: impl Iterator<Item = PathBuf>) -> Vec<String> {
+    dirs.flat_map(|dir| [dir.join("config"), dir.join("config.toml")])
+        .filter_map(|file| {
+            let found = file.symlink_metadata().ok()?;
+            Some(format!("{} of {}", file.display(), user(found.uid())))
+        })
+        .collect()
 }
 
 /// Copies [`INPUTS`] of `repo` into the place, and removes what is there and
@@ -202,11 +226,19 @@ fn refuse(dirs: impl Iterator<Item = PathBuf>) -> Result<(), String> {
 pub fn copy_inputs(repo: &Path, place: &Place) -> Result<Vec<PathBuf>, String> {
     let mut files = BTreeSet::new();
     for input in INPUTS {
-        gather(repo, Path::new(input), &mut files)?;
+        let input = Path::new(input);
+        if let Some(link) = input.ancestors().find(|p| repo.join(p).is_symlink())
+            && link != Path::new("")
+        {
+            return Err(format!(
+                "{} is a link or no file",
+                repo.join(link).display()
+            ));
+        }
+        gather(repo, input, &mut files)?;
     }
     let sources = place.sources();
     let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
-    std::fs::create_dir_all(&sources).map_err(|e| failed(&sources, e))?;
     forget(&sources, Path::new(""), &files)?;
     for file in &files {
         let (from, to) = (repo.join(file), sources.join(file));

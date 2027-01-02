@@ -19,11 +19,6 @@
 <main id="main">
 <div id="note" role="status"></div>
 <div id="alert" class="visually-hidden" role="alert" aria-atomic="false"></div>
-<noscript>
-<h1>OpenSeat dashboard</h1>
-<p>The dashboard needs JavaScript, which this browser has turned off.</p>
-<p>Use <a href="{{hub_origin}}/">the Hub's list of spaces</a>, or the command-line program <code>openseat</code>.</p>
-</noscript>
 <div id="no-wasm" hidden>
 <h1>OpenSeat dashboard</h1>
 <p>The dashboard needs WebAssembly, which this browser has turned off.</p>
@@ -35,7 +30,11 @@
 <p>If that does not help, use <a href="{{hub_origin}}/">the Hub's list of spaces</a>, or the command-line program <code>openseat</code>.</p>
 </div>
 <div id="view">
-<p id="loading" hidden>Loading.</p>
+<h1>OpenSeat dashboard</h1>
+<p>Loading. If this stays, load the page again, or use <a href="{{hub_origin}}/">the Hub's list of spaces</a>.</p>
+<noscript>
+<p>It stays in this browser, which has JavaScript turned off: the dashboard needs it. The command-line program <code>openseat</code> does not.</p>
+</noscript>
 </div>
 </main>
 </div>

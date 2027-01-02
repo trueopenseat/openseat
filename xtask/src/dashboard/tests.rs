@@ -1,13 +1,13 @@
-use super::build::{check_manifest, compare, publish};
+use super::build::{check_copies, check_manifest, compare, forget_results, publish};
 use super::glue_exports::take_exports;
 use super::place::{
-    NETWORK_NAMES, Place, command, copy_inputs, may_use, network_command, open_elsewhere,
-    open_place, refuse_configuration,
+    NETWORK_NAMES, Place, command, configurations_above, copy_inputs, may_use, network_command,
+    open_elsewhere, open_place, refuse_configuration,
 };
 use super::tools::{self, Archive, agree, check_components, sha256, unpack};
 use super::*;
 use std::collections::BTreeMap;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -45,8 +45,7 @@ fn the_options_that_do_not_go_together_are_refused() {
 }
 
 #[test]
-fn the_place_is_refused_when_it_is_a_link_belongs_to_another_or_has_a_cargo_configuration_above_it()
-{
+fn the_place_is_refused_when_it_is_a_link_belongs_to_another_or_has_a_cargo_configuration() {
     let base = empty("place");
     let root = base.join("here");
     drop(open_place(&root).unwrap());
@@ -63,16 +62,26 @@ fn the_place_is_refused_when_it_is_a_link_belongs_to_another_or_has_a_cargo_conf
     may_use(&root, 1000, 1000, 0o40700).unwrap();
     for (owner, me) in [(1000, 1001), (1000, 0), (0, 1000)] {
         let e = may_use(&root, owner, me, 0o40700).unwrap_err();
-        assert!(e.contains("belongs to another user"), "{e}");
+        assert!(e.contains("belongs to the user"), "{e}");
+        assert!(e.contains(&owner.to_string()), "{e}");
     }
+    let e = may_use(&root, 0, 1000, 0o40700).unwrap_err();
+    assert!(e.contains("the user root (0)"), "{e}");
     std::fs::set_permissions(&root, PermissionsExt::from_mode(0o770)).unwrap();
     let e = open_place(&root).unwrap_err();
     assert!(e.contains("other users may open"), "{e}");
     std::fs::set_permissions(&root, PermissionsExt::from_mode(0o700)).unwrap();
 
+    for name in ["src", "cargo", "target"] {
+        let dir = root.join(name);
+        std::fs::remove_dir_all(&dir).unwrap();
+        symlink(&base, &dir).unwrap();
+        let e = open_place(&root).unwrap_err();
+        assert!(e.contains(name) && e.contains("is a link"), "{e}");
+        std::fs::remove_file(&dir).unwrap();
+    }
+
     for file in [
-        ".cargo/config.toml",
-        ".cargo/config",
         "here/.cargo/config.toml",
         "here/src/.cargo/config.toml",
         "here/src/dashboard/.cargo/config",
@@ -80,12 +89,16 @@ fn the_place_is_refused_when_it_is_a_link_belongs_to_another_or_has_a_cargo_conf
     ] {
         put(&base, file, "");
         let e = open_place(&root).unwrap_err();
-        assert!(e.contains(file), "{file}: {e}");
+        let me = rustix::process::geteuid().as_raw().to_string();
+        assert!(e.contains(file) && e.contains(&me), "{file}: {e}");
         std::fs::remove_file(base.join(file)).unwrap();
     }
-    // For a try, the configuration of the repository above does not count: our
-    // Cargo does not run below it. One in the place does.
+    // One above is not read, because our Cargo runs in `/`: a word is enough.
+    assert_eq!(configurations_above(&root), Vec::<String>::new());
     put(&base, ".cargo/config.toml", "");
+    let above = configurations_above(&root);
+    assert!(above.len() == 1 && above[0].contains(".cargo/config.toml"));
+    drop(open_place(&root).unwrap());
     let place = open_elsewhere(&root).unwrap();
     put(&root, "cargo/config.toml", "");
     assert!(refuse_configuration(&place).is_err());
@@ -210,6 +223,12 @@ fn the_copy_holds_the_inputs_and_forgets_what_is_gone() {
     let e = copy_inputs(&repo, &place).unwrap_err();
     assert!(e.contains("host.rs is a link"), "{e}");
     std::fs::remove_file(repo.join("dashboard/app/src/host.rs")).unwrap();
+    std::fs::rename(repo.join("dashboard/static"), base.join("static")).unwrap();
+    symlink(base.join("static"), repo.join("dashboard/static")).unwrap();
+    let e = copy_inputs(&repo, &place).unwrap_err();
+    assert!(e.contains("static is a link"), "{e}");
+    std::fs::remove_file(repo.join("dashboard/static")).unwrap();
+    std::fs::rename(base.join("static"), repo.join("dashboard/static")).unwrap();
     std::fs::remove_file(repo.join("dashboard/Cargo.lock")).unwrap();
     let e = copy_inputs(&repo, &place).unwrap_err();
     assert!(e.contains("Cargo.lock"), "{e}");
@@ -432,7 +451,12 @@ fn a_tool_with_another_checksum_is_not_unpacked() {
         .arg(&file)
         .arg("-C")
         .arg(base.join("made"))
-        .arg("tool-1")
+        // Files of another user, which only root would keep as such.
+        .args(if cfg!(target_os = "linux") {
+            &["--owner=12345", "--group=12345", "tool-1"][..]
+        } else {
+            &["tool-1"]
+        })
         .status()
         .unwrap();
     assert!(made.success());
@@ -464,6 +488,8 @@ fn a_tool_with_another_checksum_is_not_unpacked() {
     unpack(&place, &file, &good).unwrap();
     let program = tools::program(&place, &good).unwrap();
     assert_eq!(std::fs::read_to_string(&program).unwrap(), "the tool");
+    let owner = std::fs::metadata(&program).unwrap().uid();
+    assert_eq!(owner, rustix::process::geteuid().as_raw());
     // Only the members that are named.
     assert!(!program.ancestors().nth(2).unwrap().join("README").exists());
     std::fs::remove_dir_all(base).unwrap();
@@ -499,6 +525,16 @@ fn compare_names_a_changed_a_missing_and_an_extra_file() {
     std::fs::remove_file(committed.join("app.js")).unwrap();
     symlink(built.join("app.js"), committed.join("app.js")).unwrap();
     assert_eq!(compare(&built, &committed).unwrap_err(), ["app.js differs"]);
+    // Nothing is written through a link.
+    let outside = base.join("outside");
+    std::fs::write(&outside, "kept").unwrap();
+    std::fs::remove_file(committed.join("app.js")).unwrap();
+    symlink(&outside, committed.join("app.js")).unwrap();
+    publish(&built, &committed).unwrap();
+    compare(&built, &committed).unwrap();
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "kept");
+    symlink(&committed, base.join("link")).unwrap();
+    assert!(publish(&built, &base.join("link")).is_err());
 
     let nothing = base.join("nothing");
     std::fs::create_dir(&nothing).unwrap();
@@ -540,4 +576,90 @@ fn the_committed_files_are_those_of_their_manifest() {
     std::fs::remove_file(dir.join("manifest.toml")).unwrap();
     says("manifest.toml");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_build_that_makes_no_module_does_not_find_the_last_one() {
+    let base = empty("stale");
+    let place = open_place(&base.join("here")).unwrap();
+    let module = "wasm32-unknown-unknown/release/dashboard_app.wasm";
+    for all in [false, true] {
+        put(&place.target(), module, "of the last build");
+        put(&place.target(), "release/deps/kept", "");
+        forget_results(&place, all).unwrap();
+        assert!(!place.target().join(module).exists());
+        assert_eq!(place.target().join("release/deps/kept").exists(), !all);
+        // Nothing to forget is no error.
+        forget_results(&place, all).unwrap();
+        assert!(place.target().is_dir());
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn the_copied_files_are_compared_with_their_sources_without_a_build() {
+    let base = empty("copies");
+    let repo = repository().unwrap();
+    let files = [
+        "dashboard/static/rust.html",
+        "dashboard/static/theme-init.js",
+        "dashboard/app/src/start.js",
+    ];
+    for file in files {
+        put(
+            &base,
+            file,
+            &std::fs::read_to_string(repo.join(file)).unwrap(),
+        );
+    }
+    publish(&repo.join(COMMITTED), &base.join(COMMITTED)).unwrap();
+    assert_eq!(check_copies(&base), Vec::<String>::new());
+    for file in files {
+        let text = std::fs::read_to_string(base.join(file)).unwrap();
+        put(&base, file, &format!("{text} "));
+        let problems = check_copies(&base);
+        assert!(
+            problems.len() == 1 && problems[0].contains(file),
+            "{problems:?}"
+        );
+        put(&base, file, "");
+        assert_eq!(check_copies(&base).len(), 1, "{file} is empty");
+        put(&base, file, &text);
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+fn toml_of(file: &str) -> toml::Table {
+    let text = std::fs::read_to_string(repository().unwrap().join(file)).unwrap();
+    text.parse().unwrap()
+}
+
+#[test]
+fn the_policy_of_the_dashboards_crates_is_the_roots_with_one_target_and_one_exception() {
+    let (mut want, ours) = (toml_of("deny.toml"), toml_of("dashboard/deny.toml"));
+    want["graph"]["targets"]
+        .as_array_mut()
+        .unwrap()
+        .push("wasm32-unknown-unknown".into());
+    let exception: toml::Table = "exceptions = [{ allow = [\"CC0-1.0\"], crate = \"base16\" }]"
+        .parse()
+        .unwrap();
+    // Exceptions of the root would be the dashboard's as well.
+    let licenses = want["licenses"].as_table_mut().unwrap();
+    let all = licenses
+        .entry("exceptions")
+        .or_insert_with(|| toml::Value::Array(Vec::new()));
+    let more = exception["exceptions"].as_array().unwrap().clone();
+    all.as_array_mut().unwrap().extend(more);
+    assert_eq!(ours, want);
+}
+
+#[test]
+fn the_themes_script_is_the_release_the_record_names() {
+    let record = toml_of("dashboard/static/theme.toml");
+    let script = repository().unwrap().join("dashboard/static/theme-init.js");
+    assert_eq!(
+        record["sha256"]["theme-init.js"].as_str(),
+        Some(sha256(&std::fs::read(script).unwrap()).as_str())
+    );
 }

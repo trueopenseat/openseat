@@ -113,6 +113,7 @@ fn run(repo: &Path, options: Options) -> Result<String, String> {
             ));
         }
     }
+    build::forget_results(&place, options.check)?;
     let built = build::build(&place, &pins, platform)?;
     let committed = repo.join(COMMITTED);
     if options.check {
@@ -157,5 +158,6 @@ fn check(repo: &Path) -> Vec<String> {
         Ok(pins) => problems.extend(build::check_manifest(&repo.join(COMMITTED), &pins)),
         Err(problem) => problems.push(problem),
     }
+    problems.extend(build::check_copies(repo));
     problems
 }

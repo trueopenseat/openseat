@@ -312,7 +312,7 @@ pub fn unpack(place: &Place, file: &Path, archive: &Archive) -> Result<(), Strin
     std::fs::write(&checked, bytes).map_err(|e| format!("{}: {e}", checked.display()))?;
     succeed(
         command(place, "tar")
-            .arg("-xzf")
+            .args(["--no-same-owner", "-xzf"])
             .arg(&checked)
             .arg("-C")
             .arg(&new)

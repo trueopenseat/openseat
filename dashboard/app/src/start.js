@@ -17,7 +17,6 @@
     stopped("no-wasm");
     return;
   }
-  shows("loading", true);
   try {
     await __wbg_init({ module_or_path: meta.getAttribute("content") });
     start();

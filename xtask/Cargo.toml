@@ -13,5 +13,9 @@ serde_json.workspace = true
 sha2.workspace = true
 toml.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# Whose process this is (`cargo xtask dashboard`).
+rustix.workspace = true
+
 [lints]
 workspace = true

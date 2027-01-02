@@ -15,6 +15,36 @@ const FILES: &[&str] = &["app.js", "app.wasm", "index.html", "theme-init.js"];
 /// The record of a build.
 const MANIFEST: &str = "manifest.toml";
 
+/// What the files that no tool makes are copied from, in `dashboard/`.
+const COPIES: &[(&str, &str)] = &[
+    ("static/rust.html", "index.html"),
+    ("static/theme-init.js", "theme-init.js"),
+];
+
+/// The end of `app.js`, in `dashboard/`.
+const START: &str = "app/src/start.js";
+
+/// The module, as the compiler writes it.
+fn compiled(place: &Place) -> PathBuf {
+    let release = place.target().join(WASM).join("release");
+    release.join("dashboard_app.wasm")
+}
+
+/// Removes the module of an earlier build, so that a build which makes none
+/// does not pass with the old one. For `all`, everything that was compiled.
+pub fn forget_results(place: &Place, all: bool) -> Result<(), String> {
+    let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+    let (target, module) = (place.target(), compiled(place));
+    if all && target.exists() {
+        std::fs::remove_dir_all(&target).map_err(|e| failed(&target, e))?;
+    }
+    std::fs::create_dir_all(&target).map_err(|e| failed(&target, e))?;
+    match std::fs::remove_file(&module) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(failed(&module, e)),
+        _ => Ok(()),
+    }
+}
+
 /// Builds the sources of the place without the network, and returns the
 /// directory with the files.
 pub fn build(place: &Place, pins: &Pins, platform: &str) -> Result<PathBuf, String> {
@@ -46,7 +76,10 @@ pub fn build(place: &Place, pins: &Pins, platform: &str) -> Result<PathBuf, Stri
             .arg(manifest_path(place)),
         "cargo build",
     )?;
-    let compiled = place.target().join(WASM).join("release/dashboard_app.wasm");
+    let compiled = compiled(place);
+    if !compiled.is_file() {
+        return Err(format!("the compiler made no {}", compiled.display()));
+    }
     succeed(
         command(place, &bindgen.to_string_lossy())
             .args(["--target", "web", "--no-typescript", "--out-name", "app"])
@@ -75,12 +108,9 @@ pub fn build(place: &Place, pins: &Pins, platform: &str) -> Result<PathBuf, Stri
         std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
     };
     let mut glue = take_exports(&text(steps.join("app.js"))?)?;
-    glue.push_str(&text(sources.join("app/src/start.js"))?);
+    glue.push_str(&text(sources.join(START))?);
     write(&site.join("app.js"), glue.as_bytes())?;
-    for (from, name) in [
-        ("static/rust.html", "index.html"),
-        ("static/theme-init.js", "theme-init.js"),
-    ] {
+    for (from, name) in COPIES {
         write(&site.join(name), text(sources.join(from))?.as_bytes())?;
     }
     let manifest = manifest(&site, place.kind, pins, &crates(place, &bin)?)?;
@@ -246,6 +276,33 @@ pub fn check_manifest(dir: &Path, pins: &Pins) -> Vec<String> {
     problems
 }
 
+/// Whether the committed files that come from a source without a tool are that
+/// source.
+pub fn check_copies(repo: &Path) -> Vec<String> {
+    let committed = repo.join(super::COMMITTED);
+    let sources = repo.join("dashboard");
+    let mut problems = Vec::new();
+    let mut check = |from: &str, name: &str, whole: bool| {
+        let same = match (
+            std::fs::read(sources.join(from)),
+            std::fs::read(committed.join(name)),
+        ) {
+            (Ok(a), Ok(b)) => a == b || (!whole && !a.is_empty() && b.ends_with(&a)),
+            _ => false,
+        };
+        if !same {
+            problems.push(format!(
+                "{name} is not made from dashboard/{from}: run `cargo xtask dashboard`"
+            ));
+        }
+    };
+    for (from, name) in COPIES {
+        check(from, name, true);
+    }
+    check(START, "app.js", false);
+    problems
+}
+
 /// Every entry of a directory, whatever it is.
 fn names(dir: &Path) -> Result<BTreeSet<String>, String> {
     let failed = |e: std::io::Error| format!("{}: {e}", dir.display());
@@ -294,9 +351,13 @@ pub fn compare(built: &Path, committed: &Path) -> Result<(), Vec<String>> {
     }
 }
 
-/// Puts the built files in `committed`, and nothing else.
+/// Puts the built files in `committed`, and nothing else. It writes through no
+/// link.
 pub fn publish(built: &Path, committed: &Path) -> Result<(), String> {
     let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+    if committed.is_symlink() {
+        return Err(format!("{} is a link; remove it", committed.display()));
+    }
     std::fs::create_dir_all(committed).map_err(|e| failed(committed, e))?;
     let want = names(built)?;
     for name in names(committed)?.difference(&want) {
@@ -306,6 +367,9 @@ pub fn publish(built: &Path, committed: &Path) -> Result<(), String> {
     for name in &want {
         let (from, to) = (built.join(name), committed.join(name));
         let bytes = std::fs::read(&from).map_err(|e| failed(&from, e))?;
+        if to.is_symlink() {
+            std::fs::remove_file(&to).map_err(|e| failed(&to, e))?;
+        }
         write(&to, &bytes)?;
     }
     Ok(())
