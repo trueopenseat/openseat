@@ -183,18 +183,26 @@ function screensOfSpace(page) {
 
 // The control of a state that lasts (FE-43), by its legend. It is as the design
 // has it: the state `now` is chosen and is the only one named as current, and
-// Save cannot be used.
+// Save cannot be used. The page says the outcome of a change before it has drawn
+// the control again, so this waits for it, at most ten seconds.
 async function stateShown(page, legend, now) {
   const group = page.getByRole('group', { name: legend, exact: true });
-  await group.waitFor();
   const save = page.getByRole('button', { name: 'Save: ' + legend, exact: true });
-  const marked = await group.locator('label:has(.now)').evaluateAll((all) => all.map((l) => l.querySelector('.nm').firstChild.textContent));
-  const chosen = await group.locator('label:has(:checked)').evaluateAll((all) => all.map((l) => l.querySelector('.nm').firstChild.textContent));
-  const seen = JSON.stringify({ marked, chosen, save: await save.isEnabled() });
-  if (seen !== JSON.stringify({ marked: [now], chosen: [now], save: false })) {
-    throw new Error(`${legend}: expected ${now} as the state the Hub has, seen ${seen}`);
+  const wanted = JSON.stringify({ marked: [now], chosen: [now], save: false });
+  const until = Date.now() + 10000;
+  for (;;) {
+    await group.waitFor();
+    // Read in one go, for the page can draw the control again at any time.
+    const seen = JSON.stringify(await page.evaluate((name) => {
+      const sets = Array.from(document.querySelectorAll('fieldset')).filter((f) => f.querySelector('legend')?.textContent === name);
+      const named = (selector) => sets.flatMap((f) => Array.from(f.querySelectorAll(selector))).map((l) => l.querySelector('.nm').firstChild.textContent);
+      const button = Array.from(document.querySelectorAll('button')).find((b) => b.getAttribute('aria-label') === 'Save: ' + name);
+      return { marked: named('label:has(.now)'), chosen: named('label:has(:checked)'), save: button ? !button.disabled : null };
+    }, legend));
+    if (seen === wanted) return { group, save };
+    if (Date.now() > until) throw new Error(`${legend}: expected ${now} as the state the Hub has, seen ${seen}`);
+    await page.waitForTimeout(50);
   }
-  return { group, save };
 }
 
 // Chooses another state and saves it. Until then the state the Hub has keeps its
