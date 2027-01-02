@@ -4104,13 +4104,27 @@ fn check_cache(out: &mut String, config: &HubConfig) {
         return;
     }
     let strategy = config.cache.strategy.as_str();
+    let with: Vec<String> = (config.backends.iter())
+        .filter(|backend| backend.kind.caches_rust())
+        .map(|backend| format!("`{}`", backend.name))
+        .collect();
     let what = match config.cache.strategy {
         CacheStrategy::None => {
             "no build reuses what another one downloaded or compiled, only a finished environment"
+                .to_owned()
         }
-        // No Hub starts with it yet; the piece that turns it on says what it
-        // does.
-        CacheStrategy::Curated => "not in this release yet",
+        CacheStrategy::Curated if with.is_empty() => {
+            "it has no effect, because only a backend of the kind `systemd` has a cache and this \
+             Hub has none: on `process` every build runs as the Hub's own user, so what one person \
+             left could reach another"
+                .to_owned()
+        }
+        CacheStrategy::Curated => format!(
+            "Rust builds on {} use the crates that were downloaded before, and what the same \
+             person compiled before in the same space; `cache.max_size` is {}",
+            with.join(" and "),
+            config.cache.max_size
+        ),
     };
     let _ = writeln!(
         out,
@@ -4586,6 +4600,30 @@ mod tests {
         ] {
             assert!(said[0].contains(part), "{said:?}");
         }
+        // With `curated`, a Hub without the kind is told why it has none.
+        let curated = |kind: &str| {
+            let mut config = with.clone();
+            config.cache.strategy = CacheStrategy::Curated;
+            config.backends = toml::from_str::<HubConfig>(&format!(
+                "[server]\nhub_host = \"localhost\"\n[content]\nmode = \"subdomain\"\n\
+                 domain = \"apps.test\"\n[[backends]]\nname = \"main\"\nkind = \"{kind}\"\n\
+                 default = true\n"
+            ))
+            .unwrap()
+            .backends;
+            let mut out = String::new();
+            check_cache(&mut out, &config);
+            out
+        };
+        let none = curated("process");
+        assert!(none.contains("`curated`: it has no effect"), "{none}");
+        assert!(none.contains("the Hub's own user"), "{none}");
+        let has = curated("systemd");
+        assert!(
+            has.contains("Rust builds on `main` use the crates"),
+            "{has}"
+        );
+        assert!(has.contains("`cache.max_size` is 20GiB"), "{has}");
         assert!(one.contains("C library:"), "{one}");
 
         with.interpreters.rust.push(Interpreter {

@@ -344,12 +344,14 @@ pub fn asked(caller: &Caller, space: &openseat_store::model::Space) -> openseat_
         // A person by a session, or by the token of `openseat login`. A token
         // made for a program names nobody, whoever made it: what it builds is
         // not for the builds of that person (C3).
-        person: (caller.p.session.is_some()
-            || caller.p.dashboard.is_some()
-            || caller.p.signed_in_at.is_some())
-        .then(|| caller.user_id()),
+        person: person_of(&caller.p),
         clean_build: false,
     }
+}
+
+fn person_of(p: &Principal) -> Option<UserId> {
+    let in_person = p.session.is_some() || p.dashboard.is_some() || p.signed_in_at.is_some();
+    in_person.then_some(p.user.id)
 }
 
 /// Whether the credential covers `space.deploy_binary` in the space: only
@@ -969,6 +971,22 @@ mod tests {
             source_addr: None,
             roles: openseat_auth::permissions::RoleSnapshot::seeded(),
         }
+    }
+
+    /// C3: what a made token builds is for nobody's later builds.
+    #[test]
+    fn a_token_made_for_a_program_names_no_person() {
+        use openseat_store::model::ServerRole::Publisher;
+        let made = principal(Publisher, Some(Vec::new()), None);
+        assert_eq!(person_of(&made), None);
+        let mut login = made.clone();
+        login.signed_in_at = Some(1);
+        assert_eq!(person_of(&login), Some(login.user.id));
+        let mut session = made.clone();
+        session.session = Some(openseat_types::id::SessionId::new());
+        assert_eq!(person_of(&session), Some(session.user.id));
+        let dashboard = principal(Publisher, None, Some(1));
+        assert_eq!(person_of(&dashboard), Some(dashboard.user.id));
     }
 
     /// The node of a pod (`GET /spaces/{name}/instances`) is shown to what

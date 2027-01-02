@@ -852,8 +852,8 @@ impl RustConfig {
     }
 }
 
-/// What the builds of a Hub may reuse of one another (RS-22). Only Rust
-/// builds have a cache in this release.
+/// What the builds of a Hub may reuse of one another (RS-22). Only the Rust
+/// builds of a `systemd` backend have a cache in this release.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
 pub enum CacheStrategy {
@@ -888,10 +888,10 @@ impl TryFrom<String> for CacheStrategy {
             "none" => Ok(CacheStrategy::None),
             "curated" => Ok(CacheStrategy::Curated),
             "grouped" | "shared" => Err(format!(
-                "cache.strategy: `{text}` is not in this release; use `none`"
+                "cache.strategy: `{text}` is not in this release; use `none` or `curated`"
             )),
             _ => Err(format!(
-                "cache.strategy: `{text}` is not a cache strategy; use `none`"
+                "cache.strategy: `{text}` is not a cache strategy; use `none` or `curated`"
             )),
         }
     }
@@ -1361,6 +1361,19 @@ impl BackendKind {
     /// Whether the helper runs the kind's content, in units of its own:
     /// only then is the Hub's run directory the system's.
     pub const fn uses_helper(self) -> bool {
+        match self {
+            BackendKind::Systemd => true,
+            BackendKind::Process | BackendKind::Podman | BackendKind::Kubernetes => false,
+            #[cfg(any(test, feature = "test-kind"))]
+            BackendKind::Test => false,
+        }
+    }
+
+    /// Whether the kind's Rust builds can have what `[cache]` keeps. On
+    /// `process` every build runs as the Hub's own user, so nothing would keep
+    /// what one person's build left from another's; `podman` and `kubernetes`
+    /// build no Rust.
+    pub const fn caches_rust(self) -> bool {
         match self {
             BackendKind::Systemd => true,
             BackendKind::Process | BackendKind::Podman | BackendKind::Kubernetes => false,
@@ -3932,7 +3945,6 @@ impl HubConfig {
         self.validate_isolation()?;
         self.validate_limits()?;
         self.validate_builds_and_tools()?;
-        self.validate_cache()?;
         self.validate_interpreters()?;
         self.validate_rest()?;
         self.validate_auth()?;
@@ -4118,19 +4130,6 @@ impl HubConfig {
             )?;
         }
         Ok(())
-    }
-
-    fn validate_cache(&self) -> Check {
-        // Builds can use the store of crates, but no deployment asks for it
-        // yet, and no helper shows it to a build. What is missing (RS9): the
-        // helper's part (V4), the reuse of `target` (V5), and the scope of a
-        // deployment with its clearing (V6). The piece that ends V6 removes
-        // this function and its call.
-        ensure(
-            self.cache.strategy != CacheStrategy::Curated,
-            CACHE_STRATEGY,
-            "`curated` is not in this release yet; use `none`",
-        )
     }
 
     fn validate_galaxies(&self) -> Check {
@@ -8062,8 +8061,10 @@ path = "/usr/bin/python3.12"
         let written = toml::to_string(&set).unwrap();
         assert_eq!(HubConfig::parse(&written).unwrap().cache, set.cache);
 
-        // `curated` is read, and the Hub refuses it until it does something.
-        let read: CacheConfig = toml::from_str("strategy = \"curated\"").unwrap();
+        // `curated` on every kind of backend: one that has no cache builds as
+        // with `none`, and `check` says so.
+        let read = HubConfig::parse(&with("cache", "strategy = \"curated\"")).unwrap();
+        let read = read.cache;
         assert_eq!(read.strategy, CacheStrategy::Curated);
         assert_eq!(read.strategy.as_str(), "curated");
         assert!(
@@ -8071,23 +8072,17 @@ path = "/usr/bin/python3.12"
                 .unwrap()
                 .contains("strategy = \"curated\"")
         );
-        refused(
-            &with("cache", "strategy = \"curated\""),
-            "cache.strategy",
-            "`curated` is not in this release yet; use `none`",
-        );
-
         for later in ["grouped", "shared"] {
             refused(
                 &with("cache", &format!("strategy = \"{later}\"")),
                 "cache.strategy",
-                &format!("`{later}` is not in this release; use `none`"),
+                &format!("`{later}` is not in this release; use `none` or `curated`"),
             );
         }
         refused(
             &with("cache", "strategy = \"fast\""),
             "cache.strategy",
-            "`fast` is not a cache strategy; use `none`",
+            "`fast` is not a cache strategy; use `none` or `curated`",
         );
         refused(&with("cache", "size = \"1GiB\""), "size", "unknown field");
     }

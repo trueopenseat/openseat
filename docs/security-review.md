@@ -1854,8 +1854,9 @@ bundles and the kept directories and could do so without the helper.
 
 ### Which build gets which `target/`
 
-The Hub names the slot: SHA-256 over the strategy, the scope (the person), the
-generation of the space's cache, the toolchain with all that `rustc -vV` says,
+The Hub names the slot: the generation of the space's cache in 16 digits, and 48
+digits of a SHA-256 over the strategy, the scope (the person), the same
+generation, the toolchain with all that `rustc -vV` says,
 the platform with its C library, the profile, the features and the digest of the
 vendored crates. The space is the one that the build is for, and nothing of a
 bundle names it. A build of nobody in particular has no slot.
@@ -1877,7 +1878,7 @@ bundle names it. A build of nobody in particular has no slot.
     space's. So a clearing during a build wins. No answer within ten seconds, and
     nobody to ask, are "no".
 *   A clearing between that question and the move can leave a directory of an old
-    generation. No build asks for it again, and the cleaner has to remove it.
+    generation. No build asks for it again, and the hourly clean-up removes it.
 *   A build that may have failed for its cache is made once more without it. The
     reasons are the disk limit, a full disk, a failed fetch for the store, a
     taken directory that could not be given to the build, the case above, and a
@@ -1907,6 +1908,28 @@ directory of the project one time that is later than all of them and than now.
     commit, which is in the path of its files.
 *   Not covered: a build script that names a file of the host, such as a library
     in `/usr`. Cargo sees a change of it only when its time is later.
+
+### Whose builds, clearing, and what is removed
+
+*   The person is the account of a request with a session or with the token of a
+    sign-in. A token made for a program, following a Git source and a rebuild are
+    nobody, and so is `--clean-build`. A member of a space never gets what
+    another member compiled, whatever their roles, also in a galaxy.
+*   Clearing (`POST /api/v1/spaces/{name}/cache/clear`) needs `space.deploy` in the
+    space. It raises the generation first and removes the directories after that;
+    when the first fails, nothing is removed. The event `cache.cleared` has the
+    generation and the bytes, and no path.
+*   The way out of a `target/` that fails every build is the same. A build that
+    had taken one and failed says so in its log and in its error, with the two
+    commands.
+*   The hourly clean-up removes what builds left that no longer run, on any node:
+    a build is running while a note names it and the database has the note's tree
+    as claimed. Only directories that are an hour old are looked at. When such a
+    note cannot be read, no build's directory is removed in that hour. It also
+    removes what an earlier generation or a deleted space left.
+*   What is removed is renamed into a directory of its own first, so a build
+    takes a whole directory or none. Nothing that is measured or removed follows a
+    link.
 
 ### What was seen on a booted systemd
 

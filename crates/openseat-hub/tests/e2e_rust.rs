@@ -124,6 +124,43 @@ fn rust_std_is_deployed_served_and_reused() {
     assert_eq!(get(&hub, space, "/").text(), "hello again");
 }
 
+/// D27: a Hub without the kind `systemd` starts with `curated` and builds as
+/// with `none`: the environment of before is used again, so its key is the
+/// same, and nothing is kept.
+#[test]
+fn a_cache_has_no_effect_on_the_process_kind() {
+    let Some(toolchain) = toolchain_or_skip("a_cache_has_no_effect_on_the_process_kind") else {
+        return;
+    };
+    let mut hub = rust_hub(&toolchain);
+    let space = "rust-std-fixture";
+    let dir = project(&hub, "rust-std", space, "rust", "");
+    admin(&hub, Some(&dir), &["deploy"]).ok();
+
+    hub.stop();
+    let mut config = std::fs::read_to_string(hub.config_path()).unwrap();
+    config.push_str("\n[cache]\nstrategy = \"curated\"\n");
+    std::fs::write(hub.config_path(), config).unwrap();
+    hub.start();
+    let reused = "the environment exists already; nothing is built";
+    for args in [&["deploy"][..], &["deploy", "--clean-build"]] {
+        let again = admin(&hub, Some(&dir), args).ok();
+        assert!(again.all().contains(reused), "{args:?}: {}", again.all());
+    }
+    let changed = dir.join("src/main.rs");
+    let text = std::fs::read_to_string(&changed).unwrap();
+    std::fs::write(&changed, text.replace("\"hello\"", "\"hello again\"")).unwrap();
+    admin(&hub, Some(&dir), &["deploy"]).ok();
+    assert_eq!(get(&hub, space, "/").text(), "hello again");
+    assert!(!hub.dir.path().join("data/cache/cargo").exists());
+
+    // The command works all the same, and asks nothing.
+    let cleared = admin(&hub, Some(&dir), &["cache", "clear"]).ok();
+    let said = format!("The cache of `{space}` is cleared (");
+    assert!(cleared.all().contains(&said), "{}", cleared.all());
+    assert!(!cleared.all().contains("deploy again"), "{}", cleared.all());
+}
+
 #[test]
 fn script_rust_runs_on_demand_with_its_parameter() {
     let Some(toolchain) = toolchain_or_skip("script_rust_runs_on_demand_with_its_parameter") else {

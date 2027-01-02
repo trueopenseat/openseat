@@ -8,6 +8,7 @@ use openseat_types::api::auth::{
     PasswordChangeRequired, PasswordRequest, TokenRequest, TokenResponse,
 };
 use openseat_types::api::bundles::Bundle;
+use openseat_types::api::caches::CacheCleared;
 use openseat_types::api::changes::{Change, ChangeKind, ChangeState};
 use openseat_types::api::content_types::{DetectMatch, DetectRequest, DetectResponse};
 use openseat_types::api::deployments::{
@@ -2032,6 +2033,50 @@ fn succeeded() -> ResultEvent {
         state: DeploymentState::Succeeded,
         error: None,
     }
+}
+
+/// RS9: `--clean-build` beside `--keep-settings`, a field that an older server
+/// does not get, and a clearing that asks nothing and takes the space of the
+/// directory.
+#[test]
+fn the_words_of_the_command_line_for_the_cache() {
+    let mock = deploy_mock(true, succeeded(), |_, _| {
+        Reply::Sse(frames(&[DeploymentLogEvent::Result(succeeded())], false))
+    });
+    let home = Home::new();
+    let dir = fastapi_project(&home);
+    for (options, sent) in [
+        (&["--clean-build", "--keep-settings"][..], [true, true]),
+        (&["--clean-build"], [true, false]),
+        (&[], [false, false]),
+    ] {
+        let mut command = home.signed_in(&mock);
+        let command = command.arg("deploy").args(options).current_dir(&dir);
+        run(command, "").expect(0);
+        let calls = mock.calls("POST", "/api/v1/spaces/demo/deployments");
+        let body: serde_json::Value = calls.last().unwrap().json();
+        let given = ["clean_build", "keep_settings"].map(|key| body.get(key).is_some());
+        assert_eq!(given, sent, "{options:?}: {body}");
+    }
+
+    let cleared = CacheCleared {
+        generation: 3,
+        freed_bytes: 5 << 20,
+        serving_from_cache: true,
+    };
+    let answer = cleared.clone();
+    let mock = Mock::start(move |r| {
+        r.is("POST", "/api/v1/spaces/demo/cache/clear")
+            .then(|| json(200, &answer))
+            .flatten()
+    });
+    let mut command = home.signed_in(&mock);
+    let ran = run(command.args(["cache", "clear"]).current_dir(&dir), "").expect(0);
+    assert!(ran.stdout.contains("`demo` is cleared"), "{ran:#?}");
+    assert!(ran.stdout.contains("deploy again"), "{ran:#?}");
+    let named = ["cache", "clear", "--space", "demo", "--json"];
+    let ran = run(home.signed_in(&mock).args(named), "").expect(0);
+    assert_eq!(ran.parse::<CacheCleared>(), cleared);
 }
 
 #[test]

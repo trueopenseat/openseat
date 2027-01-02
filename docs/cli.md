@@ -163,6 +163,7 @@ openseat deploy --galaxy analytics
 | `--cancel <ID>` | Cancel a deployment, by its id, and return. Not with the other options. |
 | `-o`, `--output <FILE>` | Write the bundle to a file and stop. Nothing is sent. |
 | `--keep-settings` | Keep the space's settings as they are; only the version changes, and the project file's settings are not used. An owner's deployment with it approves the version only, not the settings (see [hub-socket.md](./hub-socket.md)). Not with `--from-source` or `--output`. |
+| `--clean-build` | Build without anything that earlier Rust builds of the space compiled. What they left stays for the next deployment without the option; [`openseat cache clear`](#openseat-cache) removes it. Without a cache (see [`[cache]`](./configuration.md#cache)) it changes nothing. |
 | `--galaxy <GALAXY>` | Make the space in this [galaxy](./galaxies.md) if it does not exist yet; needs `galaxy.spaces.create` there. A space that exists elsewhere is refused with exit code 2 before anything is uploaded; [`openseat spaces move`](#openseat-spaces) moves it. Not with `--from-source`, `--follow` or `--output`. |
 | `--from-source` | Deploy the space's Git source instead of the directory; see `openseat source` below and [deploy-from-git.md](./deploy-from-git.md). With `--space`, `--accept-source`, `--expect-integration`, `--expect-repository`, `--expect-ref`, `--expect-path`. |
 
@@ -562,6 +563,28 @@ openseat addresses add sales sales.apps.example.com --domain
 ### `openseat restart`
 
 Replace a space's instances. Takes `-s`, `--space` and `--no-wait`.
+
+### `openseat cache`
+
+`openseat cache clear` removes what the Rust builds of a space compiled and the
+Hub kept for later ones, of everybody who deploys there. The next build compiles
+everything again. Takes `-s`, `--space`, and asks nothing. It needs
+`space.deploy`.
+
+It stops no build and no instance. A build that runs while you clear keeps
+nothing for later ones. A version that was built with the cache goes on serving:
+the command says so, and a new deployment builds it anew. The Hub knows only that
+a Rust version *may* have been built with the cache, so it says this of every one
+while the cache is on.
+
+```bash
+openseat cache clear --space sales
+openseat deploy --clean-build
+```
+
+The downloaded crates stay, because they belong to no space and are compared with
+the lockfile's checksums. A server of a release before this one has no such
+route, and refuses `--clean-build` as a field that it does not know.
 
 ### `openseat delete`
 

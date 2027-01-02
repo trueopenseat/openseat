@@ -56,8 +56,12 @@ fn builds_on_host(test: &str) -> Option<TestToolchain> {
 }
 
 fn started(toolchain: &TestToolchain) -> Hub {
+    started_with(toolchain, "")
+}
+
+fn started_with(toolchain: &TestToolchain, more: &str) -> Hub {
     let mut hub = Hub::on_systemd(&format!(
-        "\n[[interpreters.rust]]\nversion = \"{}\"\npath = \"{}\"\n",
+        "{more}\n[[interpreters.rust]]\nversion = \"{}\"\npath = \"{}\"\n",
         toolchain.release,
         toolchain.cargo.display()
     ));
@@ -574,6 +578,63 @@ fn rust_std_runs_as_the_spaces_user_without_the_toolchain() {
             "{name} of the instance's unit names the toolchain {root}: {shown}"
         );
     }
+}
+
+/// The whole way of the cache (RS9): a second deployment of the same person
+/// takes what the first compiled, a clean one and a made token do not, and a
+/// clearing removes it.
+#[test]
+fn a_second_deployment_takes_what_the_first_compiled_until_it_is_cleared() {
+    let test = "a_second_deployment_takes_what_the_first_compiled_until_it_is_cleared";
+    let Some(toolchain) = builds_on_host(test) else {
+        return;
+    };
+    let hub = started_with(&toolchain, "\n[cache]\nstrategy = \"curated\"\n");
+    let space = "rust-cache-host";
+    let dir = project(&hub, "rust-std", space, "");
+    let main = dir.join("src/main.rs");
+    let text = std::fs::read_to_string(&main).unwrap();
+    let deploy = |says: &str, args: &[&str]| {
+        let new = text.replace("\"hello\"", &format!("\"{says}\""));
+        std::fs::write(&main, new).unwrap();
+        let args = [&["deploy"], args].concat();
+        let ran = admin(&hub, Some(&dir), &args).ok();
+        assert_eq!(get(&hub, space, "/").text(), says, "{}", ran.all());
+    };
+    let data = common::host_config().server.data_dir;
+    // The name and the inode of each kept directory. One that was taken and
+    // kept again is the same directory.
+    let kept = || {
+        let path = format!("/api/v1/spaces/{space}");
+        let shown = hub.api("GET", &path, Some(&hub.token("admin")), None);
+        let id = shown.json()["id"].as_str().unwrap().to_owned();
+        let dir = data.join("cache/cargo/targets").join(id);
+        let Ok(slots) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let slots = slots.map(|slot| {
+            let slot = slot.unwrap();
+            (slot.file_name(), slot.metadata().unwrap().ino())
+        });
+        slots.collect::<Vec<_>>()
+    };
+    deploy("one", &[]);
+    let first = kept();
+    assert_eq!(first.len(), 1, "{first:?}");
+    deploy("two", &[]);
+    assert_eq!(kept(), first, "the second did not take it");
+    deploy("three", &["--clean-build"]);
+    assert_eq!(kept(), first, "a clean build touched it");
+
+    let cleared = admin(&hub, Some(&dir), &["cache", "clear"]).ok();
+    for says in ["is cleared (", "deploy again to build it anew"] {
+        assert!(cleared.all().contains(says), "{}", cleared.all());
+    }
+    assert_eq!(kept(), []);
+    deploy("four", &[]);
+    let fourth = kept();
+    assert_eq!(fourth.len(), 1, "{fourth:?}");
+    assert_ne!(fourth[0].0, first[0].0, "the slot has the generation");
 }
 
 /// A finished program that its publisher built, dynamic and then static, is

@@ -2040,6 +2040,19 @@ fn a_source_is_set_by_a_strong_review_and_ended_by_reviews_of_the_first_strength
         let reply = w.prepare_for("nightly", change.clone());
         assert_eq!(code_of(&reply), code, "{change}: {}", reply.text());
     }
+    // The cache of Rust builds: once in a review, and nothing but it is done.
+    let twice = json!([{ "kind": "cache_clear" }, { "kind": "cache_clear" }]);
+    assert_eq!(w.prepare_for("nightly", twice).status, 400);
+    let reply = w.prepare_for("nightly", json!([{ "kind": "cache_clear" }]));
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    assert_eq!(reply.json()["strength"], "confirm");
+    let id = reply.json()["id"].as_str().unwrap().to_owned();
+    let page = w.page(&id).text();
+    assert!(page.contains("compiles everything again"), "{page}");
+    assert_eq!(agree(&w.hub, &w.alice.cookie, &id).status, 303);
+    let route = "/api/v1/spaces/nightly/cache/clear";
+    let next = w.api_of("POST", route, None).json();
+    assert_eq!(next["generation"], 2, "the review raised it once: {next}");
     // Two source changes in one review are refused.
     let reply = w.prepare_for(
         "nightly",

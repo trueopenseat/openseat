@@ -1082,7 +1082,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 148);
+        assert_eq!(ROUTES.len(), 149);
     }
 
     #[test]

@@ -1154,11 +1154,17 @@ can delete a space that has such a value, and the value goes too. Its
 refuses the database: do these two with this release.
 
 Migration 43 adds the table `cargo_cache_generations`: for each space, how
-often its cache of Rust builds was emptied. This release has no such cache yet,
-so the table stays empty. It changes no row of another table. `db copy` and a
+often its cache of Rust builds was emptied. It stays empty until somebody clears
+one. It changes no row of another table. `db copy` and a
 backup carry it, and a row goes with its space. A build without this migration
 runs beside this one and can delete a space that has a row, but its `db copy`
 refuses the database: do that with this release.
+
+The cache itself ([`[cache]`](./configuration.md#cache)) is off unless
+`strategy = "curated"` is set. Set it when every node runs this release, and on all
+of them: one of the release before refuses the value at start, and the nodes of a
+cluster must agree. In the time between, `openseat cache clear` needs a Hub of
+this release, and `openseat deploy --clean-build` is refused by an older one.
 
 A build of serial 1 can run beside this release only if it knows that a
 space may have an owner other than an account. The first builds of serial 1

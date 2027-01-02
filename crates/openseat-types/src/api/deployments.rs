@@ -495,6 +495,7 @@ mod tests {
                 wait: false,
                 foreign_bundle_id: None,
                 keep_settings: false,
+                clean_build: false,
             },
             body.clone(),
         );
@@ -506,8 +507,22 @@ mod tests {
                 wait: true,
                 foreign_bundle_id: None,
                 keep_settings: false,
+                clean_build: false,
             },
             json!({"bundle_id": BUNDLE, "wait": true}),
+        );
+        // Left out when false: a server of the release before refuses a field
+        // that it does not know.
+        round_trip(
+            &CreateDeployment {
+                bundle_id: Some(BUNDLE.parse().unwrap()),
+                from_source: None,
+                wait: false,
+                foreign_bundle_id: None,
+                keep_settings: false,
+                clean_build: true,
+            },
+            json!({"bundle_id": BUNDLE, "clean_build": true}),
         );
         assert!(serde_json::from_value::<CreateDeployment>(json!({"bundle_id": "nope"})).is_err());
     }

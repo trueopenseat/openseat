@@ -6323,7 +6323,7 @@ mod tests {
         }
     }
 
-    const ALL_KINDS: [&str; 45] = [
+    const ALL_KINDS: [&str; 46] = [
         "volume_create",
         "volume_update",
         "volume_delete",
