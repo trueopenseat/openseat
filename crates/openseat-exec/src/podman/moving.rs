@@ -1331,8 +1331,9 @@ impl PodmanBackend {
             status => Err(Error::new(
                 ErrorCode::BackendRuntimeRefused,
                 format!(
-                    "the check that the space's data directory is empty ended with status {}",
-                    status.unwrap_or(-1)
+                    "the check that the space's data directory is empty ended with status {}{}",
+                    status.unwrap_or(-1),
+                    ended.said_of_memory()
                 ),
             )),
         }

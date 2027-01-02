@@ -62,6 +62,10 @@ jobs:
           sudo --preserve-env=PATH
           env "PATH=$(dirname "$(ls -d /opt/openseat-python/cpython-3.13*/bin/python3.13 | head -1)"):$PATH"
           scripts/podman-tests.sh
+      # A container that the kernel ended for memory is named only here.
+      - name: What the kernel said
+        if: failure()
+        run: sudo journalctl -k --no-pager | tail -n 300
 
   # The host tests on a normally booted Ubuntu 24.04 on aarch64: the helper
   # and the systemd backend with every controller, and the Python types.
