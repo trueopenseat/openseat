@@ -110,7 +110,7 @@ fn stopped(text: String, problem: RwSignal<Option<String>>) -> AnyView {
     ui! {
         <h1>"OpenSeat dashboard"</h1>
         <p class="problem">{text}</p>
-        <button type="button" on:click=again>"Sign in again"</button>
+        <button type="button" on:click:capture=again>"Sign in again"</button>
     }
     .into_any()
 }

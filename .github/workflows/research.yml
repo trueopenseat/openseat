@@ -6,6 +6,10 @@ name: research
 # hand only; it gates nothing. Results are the lines of the log that the
 # script marks. The input names the experiment; runs of different
 # experiments on one branch do not cancel each other.
+#
+# `frontend` is another kind: the probe of the new dashboard
+# (tests/research/frontend/README.md). It is built on three images, not as
+# root, and its page is opened in the three engines on one of them.
 on:
   workflow_dispatch:
     inputs:
@@ -17,6 +21,7 @@ on:
           - podman-step0b.sh
           - record-podman-fixtures.sh
           - podman-43f.sh
+          - frontend
 
 permissions:
   contents: read
@@ -27,6 +32,7 @@ concurrency:
 
 jobs:
   run:
+    if: inputs.script != 'frontend'
     strategy:
       fail-fast: false
       matrix:
@@ -44,3 +50,92 @@ jobs:
           else
             echo "this branch has no tests/research/run.sh; nothing to run"
           fi
+
+  frontend:
+    if: inputs.script == 'frontend'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: tests/research/frontend
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - name: Keep the build apart from the checkout
+        run: echo "CARGO_TARGET_DIR=$RUNNER_TEMP/target" >> "$GITHUB_ENV"
+      # A line `sha <image> <step> <sha256>` for each step of the build (M11).
+      - name: Build
+        run: ./reproduce.sh build "${{ matrix.os }}" "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sha-${{ matrix.os }}
+          path: ${{ runner.temp }}/out/sha.txt
+          if-no-files-found: error
+          retention-days: 7
+      - name: Look for the builder in the output (M12)
+        run: checks/traces.sh "$RUNNER_TEMP/out"
+      - name: Check the glue (M5)
+        run: |
+          node --test checks/glue.test.mjs
+          node checks/glue.mjs "$RUNNER_TEMP/out/site/app.js"
+
+      - name: Install Playwright
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          npm install --global playwright@1.63.0
+          echo "NODE_PATH=$(npm root --global)" >> "$GITHUB_ENV"
+          sudo env "PATH=$PATH" npx playwright install-deps
+          npx playwright install chromium firefox webkit
+          # WebKit asks the system for the names under localhost.
+          echo "127.0.0.1 dash.localhost" | sudo tee -a /etc/hosts
+      - name: Build the component pages and the page that uses Reflect
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          ./build.sh --features c-for,c-show,c-suspense,c-error --out "$RUNNER_TEMP/components"
+          ./build.sh --package reflect --out "$RUNNER_TEMP/reflect"
+      # Every engine is looked at, whatever the one before it did (M2 to M4).
+      - name: The policy in three engines
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          failed=""
+          for browser in chromium firefox webkit; do
+            node checks/policy.mjs --browser "$browser" \
+              --dir "$RUNNER_TEMP/components" --reflect "$RUNNER_TEMP/reflect" || failed="$failed $browser"
+          done
+          if [ -n "$failed" ]; then
+            echo "did not pass:$failed"
+            exit 1
+          fi
+      # The plan asks for the journey in Chromium; the others are for the record.
+      # The Hub's stub speaks plain HTTP, which an engine may not take for secure.
+      - name: The exchange and the list of spaces
+        if: matrix.os == 'ubuntu-24.04' && !cancelled()
+        run: |
+          for browser in firefox webkit; do
+            node checks/journey.mjs --browser "$browser" --dir "$RUNNER_TEMP/out" \
+              || echo "for the record: the journey did not pass in $browser"
+          done
+          node checks/journey.mjs --browser chromium --dir "$RUNNER_TEMP/out"
+
+  frontend-compare:
+    needs: frontend
+    if: inputs.script == 'frontend' && !cancelled()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: sha-*
+          path: ${{ runner.temp }}/sha
+      # `equal`, or the first step at which two images differ (M11).
+      - name: Compare the builds
+        run: |
+          if [ "$(ls "$RUNNER_TEMP"/sha/*/sha.txt | wc -l)" -ne 3 ]; then
+            echo "an image gave no build"
+            exit 1
+          fi
+          tests/research/frontend/reproduce.sh compare "$RUNNER_TEMP"/sha/*/sha.txt

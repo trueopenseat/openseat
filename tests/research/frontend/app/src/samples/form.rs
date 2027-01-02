@@ -287,7 +287,7 @@ impl Form {
 }
 
 fn button(text: &'static str, label: String, act: impl Fn() + Send + 'static) -> AnyView {
-    ui! { <button type="button" aria-label=label on:click=move |_| act()>{text}</button> }
+    ui! { <button type="button" aria-label=label on:click:capture=move |_| act()>{text}</button> }
         .into_any()
 }
 
@@ -441,7 +441,7 @@ fn setting_row(form: Form, k: &'static Key, now: Option<&Value>, change: bool) -
         ));
         ui! {
             <input type="text" placeholder=k.hint aria-label=format!("New value of {}", k.key)
-                on:input=move |e| typed.set(event_target_value(&e)) />
+                on:input:capture=move |e| typed.set(event_target_value(&e)) />
         }
         .into_any()
     };
@@ -482,11 +482,11 @@ fn env_form(form: Form) -> AnyView {
             <p>"The process receives it as part of its environment. Do not put a secret here: a secret has its own part, and is never shown again. A change of the launch environment is agreed to with your password and the name of the space typed."</p>
             <div class="field"><label>"Name "
                 <input type="text" id="env-name" placeholder="REPORT_DIR" aria-label="Variable name"
-                    on:input=move |e| variable.set(event_target_value(&e)) /></label></div>
+                    on:input:capture=move |e| variable.set(event_target_value(&e)) /></label></div>
             <div class="field"><label>"Value "
                 <input type="text" id="env-value" aria-label="Variable value"
-                    on:input=move |e| value.set(event_target_value(&e)) /></label></div>
-            <p><button type="button" on:click=review>"Review the change"</button></p>
+                    on:input:capture=move |e| value.set(event_target_value(&e)) /></label></div>
+            <p><button type="button" on:click:capture=review>"Review the change"</button></p>
         </details>
     }
     .into_any()
@@ -581,11 +581,11 @@ fn secret_form(form: Form) -> AnyView {
             <div class="field"><label>"Name "
                 <input type="text" id="secret-name" autocomplete="off" data-1p-ignore="true" data-lpignore="true"
                     placeholder="DATABASE_URL" aria-label="Name of the secret"
-                    on:input=move |e| name.set(event_target_value(&e)) /></label></div>
+                    on:input:capture=move |e| name.set(event_target_value(&e)) /></label></div>
             <div class="field"><label>"Value "
                 <input type="password" id="secret-value" autocomplete="off" data-1p-ignore="true" data-lpignore="true"
                     aria-label="Value of the secret" node_ref=value /></label></div>
-            <p><button type="button" on:click=review>"Review the change"</button></p>
+            <p><button type="button" on:click:capture=review>"Review the change"</button></p>
         </details>
     }
     .into_any()

@@ -115,7 +115,11 @@ rmdir "$steps/bindgen"
 "$opt" -Oz --strip-debug --strip-producers "$steps/2-bindgen.wasm" -o "$steps/3-opt.wasm"
 
 cp "$steps/3-opt.wasm" "$site/app.wasm"
-cat "$steps/2-bindgen.js" "$here/app/start.js" > "$site/app.js"
+# The glue exports its own loader, and three classes of `wasm-streams`, which
+# Leptos links and nothing here uses. start.js is in the same file and needs no
+# export of them, so the file that is served has one export, the start.
+sed -E 's/^export class /class /; /^export \{ initSync, __wbg_init as default \};$/d' "$steps/2-bindgen.js" \
+  | cat - "$here/app/start.js" > "$site/app.js"
 cp "$here/static/index.html" "$here/static/theme-init.js" "$site/"
 cp "$root/dashboard/static/app.css" "$root/dashboard/static/tokens.css" "$site/"
 

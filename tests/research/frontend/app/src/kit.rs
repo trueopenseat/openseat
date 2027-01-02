@@ -157,7 +157,7 @@ pub fn state_control(
             ui! {
                 <label class="choice">
                     <input type="radio" name=group.to_owned() id=id checked=current
-                        on:input=move |_| wanted.set(value.clone()) />
+                        on:input:capture=move |_| wanted.set(value.clone()) />
                     <span><span class="nm">{title}{mark}</span>{help}</span>
                 </label>
             }
@@ -168,7 +168,7 @@ pub fn state_control(
         <div class="states small">
             <fieldset><legend>{legend}</legend>{rows}</fieldset>
             <button type="button" aria-label=label disabled=move || wanted.with(|w| *w == now)
-                on:click=move |_| save(wanted.get_untracked())>"Save"</button>
+                on:click:capture=move |_| save(wanted.get_untracked())>"Save"</button>
         </div>
     }
     .into_any()

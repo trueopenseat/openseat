@@ -238,7 +238,7 @@ fn opened(name: String, instance: Option<String>, rows: Vec<Instance>) -> AnyVie
     let stream_box = |id: &'static str, label: &'static str, on: RwSignal<bool>| {
         ui! {
             <label><input type="checkbox" id=id checked=true
-                on:input=move |e| on.set(event_target_checked(&e)) />" "{label}</label>
+                on:input:capture=move |e| on.set(event_target_checked(&e)) />" "{label}</label>
         }
     };
     ui! {
@@ -248,13 +248,13 @@ fn opened(name: String, instance: Option<String>, rows: Vec<Instance>) -> AnyVie
             <label class="find">{icon(FIND)}
                 <span class="visually-hidden">"Find in the lines loaded "</span>
                 <input type="text" id="search" placeholder="Text to find" aria-label="Find in the loaded lines"
-                    on:input=move |e| needle.set(event_target_value(&e)) />
+                    on:input:capture=move |e| needle.set(event_target_value(&e)) />
             </label>
             <div class="seg" role="group" aria-label="Streams to show">
                 {stream_box("stream-stdout", "Standard output", out)}" "
                 {stream_box("stream-stderr", "Standard error", err)}
             </div>
-            <button type="button" on:click=move |_| {
+            <button type="button" on:click:capture=move |_| {
                 controller.try_with_value(web_sys::AbortController::abort);
             }>"Stop following"</button>
         </div>

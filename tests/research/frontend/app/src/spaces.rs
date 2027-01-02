@@ -180,7 +180,7 @@ pub fn screen(me: Me) -> AnyView {
             let (key, choose) = (*key, choose.clone());
             ui! {
                 <button type="button" aria-current=move || (filter.get() == key).then_some("true")
-                    on:click=move |_| choose(key)>{*label}</button>
+                    on:click:capture=move |_| choose(key)>{*label}</button>
             }
         })
         .collect_view();
@@ -253,13 +253,13 @@ pub fn screen(me: Me) -> AnyView {
         <div class="bar">
             <div class="find">{icon(FIND)}
                 <input type="text" id="find" placeholder="Search spaces" aria-label="Search spaces"
-                    autocomplete="off" on:input=search />
+                    autocomplete="off" on:input:capture=search />
             </div>
             <div class="seg" role="group" aria-label="Show">{filters}</div>
         </div>
         <div>{body}</div>
         <button type="button" hidden=move || next.with(Option::is_none)
-            on:click=move |_| fetch_page()>"Load more"</button>
+            on:click:capture=move |_| fetch_page()>"Load more"</button>
     }
     .into_any()
 }

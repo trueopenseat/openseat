@@ -24,11 +24,11 @@ cron = ["types"]
 zone = ["types"]
 zone-only = ["dep:jiff"]
 # One address for each component of FE-13's list; each can be built alone.
-components = ["c-for", "c-show", "c-suspense", "c-error"]
-c-for = []
-c-show = []
-c-suspense = []
-c-error = []
+components = []
+c-for = ["components"]
+c-show = ["components"]
+c-suspense = ["components"]
+c-error = ["components"]
 
 [dependencies]
 futures = { version = "0.3", default-features = false, features = ["std"] }
