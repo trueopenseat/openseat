@@ -456,8 +456,17 @@ The `process` backend does not enforce `cpu` and `memory`.
 
 The log of a build keeps about 16 MiB of output. Of more, the first 14 MiB and the
 last 2 MiB are kept, and one line between them says that the rest is left out.
-The build goes on. Past the first 14 MiB, a person who follows the deployment
-reads the end once the build has ended. No key changes this.
+The build goes on. A Rust build that is made a second time without the cache or
+the store has this limit for each try; of a build that was cut off, the whole
+log is kept within one. The Hub looks at the size four times a second, so for a
+moment the file can be larger, by what a build writes in that time. This bounds
+what a log takes and is no limit of the disk. No key changes it.
+
+The log of a deployment, which a person who follows it reads, is another one: it
+holds 100,000 lines at most, and then a line that says it is full. It has the
+build's first 14 MiB as they come and the end once the build has ended, as far
+as there is room. The error of a failed deployment has the last lines in every
+case.
 
 On a `systemd` backend an environment of any kind may hold 2,000,000 files,
 directories and links at most, and 128 levels of directories. No key changes

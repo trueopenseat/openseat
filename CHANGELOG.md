@@ -28,25 +28,28 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 
 ### Small faults
 
-- The log of a build has a limit on every backend, about 16 MiB, so that the code
-  of a project cannot fill the disk with output. Of more, the beginning and the end
-  are kept, with a line that says so, and the build goes on. On Podman, which
-  had a limit, the end is now kept too. The error of a failed deployment shows
-  the last lines of the output also when the deployment's log was full.
+- The log of a build has a limit on every backend, about 16 MiB, where the code of
+  a project could write output until the disk was full. The Hub looks at the size
+  four times a second. Of more, the beginning and the end are kept, with a line that
+  says so, and the build goes on. On Podman, which had a limit, the end is now
+  kept too. The error of a failed deployment shows the last lines of the output also
+  when the deployment's own log, which holds 100,000 lines, was full.
 - A Git dependency in `Cargo.lock` on another port than 443 is refused at plan,
   with `restore.repository_denied`, and no longer fails in the middle of the build.
 - The message of `restore.timeout` says when the whole phase took too long, that
   the wait for a build's turn is part of it, and which keys count.
-  `openseat deploy --wait` now waits as long as the deployment before it may take
+  `openseat deploy --wait` now waits for about as long as one deployment may take
   (40 minutes with the default limits). Before, the command gave up after one
   minute, and with more than one node the Hub after 30.
 - A secret, or a value the Hub made, that does not open because its key is lost
   ends a deployment before the build, with the same error as before. It was noticed
   only after the build.
 - `openseat-hub rotate-keys` names every stored value that does not open, by its
-  kind and place and never the value, encrypts the rest again, and then ends with an
-  error. In a database that was copied without its keys it could pass over
-  values without a word, because a lost key had the same id as the new one.
+  kind, its place and its key and never the value, encrypts the rest again, and then
+  ends with an error. In a database that was copied without its keys it could pass
+  over values without a word, because a lost key had the same id as the new one. A
+  new key now never gets the number of a missing one, and running the command again
+  adds no further key while only such values are left.
 
 ### Maintenance containers on a slow disk
 

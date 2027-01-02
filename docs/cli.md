@@ -157,7 +157,7 @@ openseat deploy --galaxy analytics
 | Argument or option | Meaning |
 | --- | --- |
 | `[DIR]` | The project directory. Default `.`. |
-| `--wait` | Queue behind a deployment in progress instead of being refused with `deploy.in_progress`. The Hub waits as long as that one may take (40 minutes with the default limits, longer with a longer `builds.timeout`, `builds.rust.timeout` or `builds.elixir.timeout`), then refuses with that code. |
+| `--wait` | Queue behind a deployment in progress instead of being refused with `deploy.in_progress`. The Hub waits for about as long as one deployment may take (40 minutes with the default limits, more when the builds' time limits are longer), then refuses with that code. Without any answer the command gives up after two hours, and says how to go on. |
 | `--detach` | Start the deployment and return without following it. |
 | `--follow <ID>` | Follow a deployment that was started before, by its id. |
 | `--cancel <ID>` | Cancel a deployment, by its id, and return. Not with the other options. |
@@ -1437,19 +1437,23 @@ hooks, and the addresses and secrets of notifications. Older keys stay in
 
 A value that does not decrypt is left as it is, and the rest is encrypted
 again. The command then ends with an error that names each such value by its
-kind and its place, such as "the secret `DB_PASSWORD` of the space sales",
-never the value itself. This happens when the
-database was copied without its keys. Set a secret, a client secret, a hook or
-a notification again, or delete it; the user of a connection connects again.
-The rest of this section is about a value the Hub made.
+kind and its place, such as "the secret `DB_PASSWORD` of the space sales (key
+2)", never the value itself. The number is that of the key it was sealed under,
+in the file `secret-2.key`. This happens when the database was copied without
+its keys.
 
-If you still have the original key file,
-and `keys_dir` holds no file of that name, put it there and run the command
-again. Never replace a key file that is there: the Hub has sealed other values
-with it. Without its key the value cannot be recovered; it stays, sealed and
-unreadable, until its space is deleted.
+If you still have such a key file, and `keys_dir` holds no file of that name,
+put it there and run the command again. The command never gives a new key the
+number of a missing one. Never replace a key file that is there: the Hub has
+sealed other values with it. Without its key a value cannot be recovered. Set a
+secret, a client secret, a hook or a notification again, or delete it; the user
+of a connection connects again.
 
-The application gets out without it: the space's publisher sets a secret of the
+Run again while only such values are left, the command adds no further key, and
+says so. It adds one again once they open, are set again or are deleted.
+
+A value the Hub made cannot be set again. Without its key it stays, sealed and
+unreadable, until its space is deleted. The application gets out without it: the space's publisher sets a secret of the
 same name (`openseat secrets set SECRET_KEY_BASE`), which is used in place of
 the Hub's value from then on. On a Hub that refuses secrets a plain variable of
 that name in `[launch] env` does the same. See
