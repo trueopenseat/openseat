@@ -7,11 +7,14 @@
 //! that are there for nothing else. Every user may make that directory.
 
 mod build;
+mod glue;
 mod glue_exports;
+mod output;
 mod place;
 #[cfg(test)]
 mod tests;
 mod tools;
+mod wasm;
 
 use place::PlaceKind;
 use std::path::{Path, PathBuf};
@@ -116,6 +119,13 @@ fn run(repo: &Path, options: Options) -> Result<String, String> {
     build::forget_results(&place, options.check)?;
     let built = build::build(&place, &pins, platform)?;
     let committed = repo.join(COMMITTED);
+    let styles = committed.parent().unwrap_or(&committed);
+    let size = output::check_built(&built, styles, &allowed(repo)?).map_err(|problems| {
+        format!(
+            "the built files are refused, and were not written:\n  {}",
+            problems.join("\n  ")
+        )
+    })?;
     if options.check {
         build::compare(&built, &committed).map_err(|problems| {
             format!(
@@ -128,11 +138,19 @@ fn run(repo: &Path, options: Options) -> Result<String, String> {
     }
     build::publish(&built, &committed)?;
     Ok(match place.kind {
-        PlaceKind::One => format!("built {COMMITTED}"),
+        PlaceKind::One => {
+            format!("built {COMMITTED}; the first screen loads {size} bytes after gzip")
+        }
         PlaceKind::Elsewhere => {
             format!("built {COMMITTED} for a try: do not commit it, `check-dashboard` refuses it")
         }
     })
+}
+
+/// The list of the imports that the glue may have.
+fn allowed(repo: &Path) -> Result<String, String> {
+    std::fs::read_to_string(repo.join(output::ALLOWED))
+        .map_err(|e| format!("{}: {e}", output::ALLOWED))
 }
 
 /// `cargo xtask check-dashboard`: what can be checked of the dashboard without
@@ -154,8 +172,11 @@ pub fn check_main() -> ExitCode {
 
 fn check(repo: &Path) -> Vec<String> {
     let mut problems = Vec::new();
-    match tools::pins(repo) {
-        Ok(pins) => problems.extend(build::check_manifest(&repo.join(COMMITTED), &pins)),
+    match tools::pins(repo).and_then(|pins| Ok((pins, allowed(repo)?))) {
+        Ok((pins, allow)) => {
+            let checked = output::check_output(&repo.join(COMMITTED), &allow, &pins);
+            problems.extend(checked.err().into_iter().flatten());
+        }
         Err(problem) => problems.push(problem),
     }
     problems.extend(build::check_copies(repo));

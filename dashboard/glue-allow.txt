@@ -1,0 +1,63 @@
+# What the module may call in the page: a line for each import of the glue, its name
+# without the hash and its whole body. `cargo xtask check-dashboard` refuses an
+# import that is not here and a line that is not used. Before you add a line, read
+# what it does, and write the reason above it. What the check refuses in any case
+# is in `xtask/src/dashboard/glue.rs`.
+
+# The module's own start and memory, errors, and calls of a function that it holds.
+__wbindgen_debug_string: function(arg0, arg1) { const ret = debugString(arg1); const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc); const len1 = WASM_VECTOR_LEN; getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true); getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true); }
+__wbindgen_generic: function(arg0, arg1) { const ret = makeMutClosure(arg0, arg1, wasm_bindgen___convert__closures_____invoke___wasm_bindgen___JsValue__core___result__Result_____wasm_bindgen___JsError___true_); return ret; }
+__wbindgen_init_externref_table: function() { const table = wasm.__wbindgen_externrefs; table.set(0, undefined); table.set(1024, undefined); table.set(1025, null); table.set(1026, true); table.set(1027, false); }
+__wbindgen_throw: function(arg0, arg1) { throw new Error(getStringFromWasm0(arg0, arg1)); }
+__wbindgen_is_function: function(arg0) { const ret = typeof(arg0) === 'function'; return ret; }
+__wbindgen_is_undefined: function(arg0) { const ret = arg0 === undefined; return ret; }
+_wbg_cb_unref: function(arg0) { arg0._wbg_cb_unref(); }
+call: function() { return handleError(function (arg0, arg1, arg2) { const ret = arg0.call(arg1, arg2); return ret; }, arguments); }
+new: function(arg0, arg1) { const ret = new Error(getStringFromWasm0(arg0, arg1)); return ret; }
+
+# Work that is done later: promises, and the queue that Leptos uses.
+new_typed: function(arg0, arg1) { try { var state0 = {a: arg0, b: arg1}; var cb0 = (arg0, arg1) => { const a = state0.a; state0.a = 0; try { return wasm_bindgen___convert__closures_____invoke___js_sys___Function_fn_wasm_bindgen___JsValue_____wasm_bindgen___sys__Undefined___js_sys___Function_fn_wasm_bindgen___JsValue_____wasm_bindgen___sys__Undefined_______true_(a, state0.b, arg0, arg1); } finally { state0.a = a; } }; const ret = new Promise(cb0); return ret; } finally { state0.a = 0; } }
+queueMicrotask: function(arg0) { const ret = arg0.queueMicrotask; return ret; }
+queueMicrotask: function(arg0) { queueMicrotask(arg0); }
+resolve: function(arg0) { const ret = Promise.resolve(arg0); return ret; }
+then: function(arg0, arg1) { const ret = arg0.then(arg1); return ret; }
+
+# The page's objects. The global ones are handles only: no import reads a property
+# of them by a name given at run time.
+static_accessor_GLOBAL: function() { const ret = typeof global === 'undefined' ? undefined : global; return isLikeNone(ret) ? 0 : addToExternrefTable0(ret); }
+static_accessor_GLOBAL_THIS: function() { const ret = typeof globalThis === 'undefined' ? undefined : globalThis; return isLikeNone(ret) ? 0 : addToExternrefTable0(ret); }
+static_accessor_SELF: function() { const ret = typeof self === 'undefined' ? undefined : self; return isLikeNone(ret) ? 0 : addToExternrefTable0(ret); }
+static_accessor_WINDOW: function() { const ret = typeof window === 'undefined' ? undefined : window; return isLikeNone(ret) ? 0 : addToExternrefTable0(ret); }
+document: function(arg0) { const ret = arg0.document; return isLikeNone(ret) ? 0 : addToExternrefTable0(ret); }
+instanceof_Window: function(arg0) { let result; try { result = arg0 instanceof Window; } catch (_) { result = false; } const ret = result; return ret; }
+
+# Elements and text, as Leptos makes and removes them. The names of the elements
+# are those of the sources, which the build rule reads.
+createElement: function() { return handleError(function (arg0, arg1, arg2) { const ret = arg0.createElement(getStringFromWasm0(arg1, arg2)); return ret; }, arguments); }
+createTextNode: function(arg0, arg1, arg2) { const ret = arg0.createTextNode(getStringFromWasm0(arg1, arg2)); return ret; }
+getElementById: function(arg0, arg1, arg2) { const ret = arg0.getElementById(getStringFromWasm0(arg1, arg2)); return isLikeNone(ret) ? 0 : addToExternrefTable0(ret); }
+insertBefore: function() { return handleError(function (arg0, arg1, arg2) { const ret = arg0.insertBefore(arg1, arg2); return ret; }, arguments); }
+instanceof_Element: function(arg0) { let result; try { result = arg0 instanceof Element; } catch (_) { result = false; } const ret = result; return ret; }
+instanceof_HtmlElement: function(arg0) { let result; try { result = arg0 instanceof HTMLElement; } catch (_) { result = false; } const ret = result; return ret; }
+parentNode: function(arg0) { const ret = arg0.parentNode; return isLikeNone(ret) ? 0 : addToExternrefTable0(ret); }
+remove: function() { return handleError(function (arg0, arg1, arg2) { arg0.remove(getStringFromWasm0(arg1, arg2)); }, arguments); }
+remove: function(arg0) { arg0.remove(); }
+set_nodeValue: function(arg0, arg1, arg2) { arg0.nodeValue = arg1 === 0 ? undefined : getStringFromWasm0(arg1, arg2); }
+set_textContent: function(arg0, arg1, arg2) { arg0.textContent = arg1 === 0 ? undefined : getStringFromWasm0(arg1, arg2); }
+
+# The class that `ui!` gives each element.
+classList: function(arg0) { const ret = arg0.classList; return ret; }
+add: function() { return handleError(function (arg0, arg1, arg2) { arg0.add(getStringFromWasm0(arg1, arg2)); }, arguments); }
+
+# Streams of `wasm-streams`, which Leptos links and nothing here uses.
+buffer: function(arg0) { const ret = arg0.buffer; return ret; }
+byobRequest: function(arg0) { const ret = arg0.byobRequest; return isLikeNone(ret) ? 0 : addToExternrefTable0(ret); }
+byteLength: function(arg0) { const ret = arg0.byteLength; return ret; }
+byteOffset: function(arg0) { const ret = arg0.byteOffset; return ret; }
+close: function() { return handleError(function (arg0) { arg0.close(); }, arguments); }
+enqueue: function() { return handleError(function (arg0, arg1) { arg0.enqueue(arg1); }, arguments); }
+length: function(arg0) { const ret = arg0.length; return ret; }
+new_with_byte_offset_and_length: function(arg0, arg1, arg2) { const ret = new Uint8Array(arg0, arg1 >>> 0, arg2 >>> 0); return ret; }
+respond: function() { return handleError(function (arg0, arg1) { arg0.respond(arg1 >>> 0); }, arguments); }
+set: function(arg0, arg1, arg2) { arg0.set(getArrayU8FromWasm0(arg1, arg2)); }
+view: function(arg0) { const ret = arg0.view; return isLikeNone(ret) ? 0 : addToExternrefTable0(ret); }

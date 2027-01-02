@@ -1,9 +1,11 @@
 //! The steps of a build, and the comparison of what it made with what is
 //! committed.
 
+use super::glue::keep_imports;
 use super::glue_exports::take_exports;
 use super::place::{Place, PlaceKind, command, read, succeed};
 use super::tools::{self, Pins, sha256};
+use super::wasm::sections;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -107,7 +109,12 @@ pub fn build(place: &Place, pins: &Pins, platform: &str) -> Result<PathBuf, Stri
     let text = |path: PathBuf| {
         std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
     };
-    let mut glue = take_exports(&text(steps.join("app.js"))?)?;
+    let module = site.join("app.wasm");
+    let module = std::fs::read(&module).map_err(|e| format!("{}: {e}", module.display()))?;
+    let (imports, _) = sections(&module)?;
+    let asked = imports.iter().map(|import| import.name.as_str()).collect();
+    let glue = take_exports(&text(steps.join("app.js"))?)?;
+    let mut glue = keep_imports(&glue, &asked)?;
     glue.push_str(&text(sources.join(START))?);
     write(&site.join("app.js"), glue.as_bytes())?;
     for (from, name) in COPIES {

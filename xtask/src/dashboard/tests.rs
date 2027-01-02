@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 /// An empty directory of this test alone.
-fn empty(name: &str) -> PathBuf {
+pub fn empty(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("xtask-dashboard-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

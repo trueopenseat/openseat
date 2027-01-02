@@ -8,7 +8,7 @@ wasm-bindgen = "0.2.130"
 binaryen = "133"
 
 [files]
-"app.js" = { bytes = 25975, sha256 = "eb0c6c61acf3e54c959041e156db757ad46de58d0773464734d5ebebb2bf81c6" }
+"app.js" = { bytes = 25668, sha256 = "8c835a8a9cb92847fdfeb947bd0686918bd346a3efc9358cffce1b57beb28834" }
 "app.wasm" = { bytes = 61681, sha256 = "9e8929111bf119eafd41f82ad6d852fc0f9a718e7bb8daaef32288f6ad0cfa97" }
 "index.html" = { bytes = 1629, sha256 = "1dd9be61b59c02ac6918f9de42db660e5b1ab431bf349da658f9047f8cd68e72" }
 "theme-init.js" = { bytes = 317, sha256 = "7dd484e2f74a422d2d94922afa58bb47e01062167bec82a64e541bc3b23f02a8" }
