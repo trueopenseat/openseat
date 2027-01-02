@@ -251,7 +251,7 @@ fn not_complete(program: &Path) -> Error {
 }
 
 /// What the messages say of an Elixir build.
-const ELIXIR: Kind = Kind {
+pub(super) const ELIXIR: Kind = Kind {
     name: "Elixir",
     keys: "builds.elixir",
     less_memory: "Remove large dependencies",

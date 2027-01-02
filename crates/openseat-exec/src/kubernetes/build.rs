@@ -1104,6 +1104,9 @@ impl Ctx<'_> {
             return Ok(Heal::Busy);
         };
         self.discard(&note, finished).await?;
+        if let Ok(build) = note.build.parse() {
+            crate::logs::keep_last_of(crate::logs::build_log(self.layout, build)).await;
+        }
         Ok(Heal::Done)
     }
 

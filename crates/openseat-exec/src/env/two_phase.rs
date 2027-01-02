@@ -259,7 +259,16 @@ impl TwoPhase<'_> {
             .unwrap_or_default();
         let (since, mark) = *compile_cell.lock().unwrap_or_else(|e| e.into_inner());
         // A cut moves what lies after the log's beginning.
-        let mark = head.map_or(mark, |head| mark.min(head));
+        let mark = match head {
+            Some(head) if mark > head => {
+                let log_path = log_path.to_path_buf();
+                long(self.lease, move || {
+                    compile_after_a_cut(&log_path, head, network)
+                })
+                .await?
+            }
+            _ => mark,
+        };
         Ok(Ended {
             outcome,
             report,
@@ -492,6 +501,36 @@ pub(super) fn for_each_line(
             end(&mut line);
         }
     }
+}
+
+/// Where the compile's output begins behind the beginning of a log that was
+/// cut at `head`: after the last line `network`, which the Hub writes before
+/// it, or, when that was left out, after the line about the cut. The project's
+/// own code can write that line too, and hides only its own output with it.
+/// The end of the log if it cannot be read.
+fn compile_after_a_cut(path: &Path, head: u64, network: &str) -> u64 {
+    use std::io::{Read, Seek, SeekFrom};
+    let end = std::fs::metadata(path).map_or(head, |meta| meta.len());
+    let most = logs::BUILD_ENDS.whole - logs::BUILD_ENDS.head;
+    let mut text = Vec::new();
+    let read = std::fs::File::open(path).and_then(|mut file| {
+        file.seek(SeekFrom::Start(head))?;
+        file.take(most).read_to_end(&mut text)
+    });
+    if read.is_err() {
+        return end;
+    }
+    let (mut at, mut cut, mut begins) = (head, None, None);
+    for line in text.split_inclusive(|b| *b == b'\n') {
+        at += line.len() as u64;
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        if line == network.as_bytes() {
+            begins = Some(at);
+        } else if line == logs::LEFT_OUT.as_bytes() {
+            cut = cut.or(Some(at));
+        }
+    }
+    begins.or(cut).unwrap_or(end)
 }
 
 /// What a compile's log says.
@@ -727,6 +766,119 @@ pub(super) mod tests {
         let _held = tokio::time::timeout(Duration::from_secs(20), lock.lock())
             .await
             .expect("the lock is let go at the end of the work");
+    }
+
+    /// A runner whose fetch writes more than the log keeps.
+    struct LoudFetch {
+        /// How many lines the compile writes before it fails.
+        compile: usize,
+        /// Whether the log is cut before the compile begins.
+        cut_first: bool,
+    }
+
+    impl BuildRunner for LoudFetch {
+        async fn run(&self, _: &BuildJob) -> Result<BuildOutcome> {
+            panic!("a build in two phases calls the other method")
+        }
+
+        async fn run_two_phases(
+            &self,
+            _: Option<&BuildJob>,
+            compile: &BuildJob,
+            close: BoxFuture<'_, Result<()>>,
+        ) -> Result<BuildOutcome> {
+            let fetched = "of the fetch\n".repeat((20 << 20) / 13);
+            logs::append_line(&compile.log, &fetched).unwrap();
+            let size = || std::fs::metadata(&compile.log).unwrap().len();
+            let since = Instant::now();
+            while self.cut_first && size() > logs::BUILD_ENDS.whole {
+                assert!(since.elapsed() < Duration::from_secs(20), "no cut");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            close.await?;
+            let compiled = "of the compile\n".repeat(self.compile);
+            logs::append_line(&compile.log, &format!("{compiled}error: the last line")).unwrap();
+            Ok(BuildOutcome::Failed {
+                step: 1,
+                code: Some(1),
+            })
+        }
+    }
+
+    /// The end of the compile's output holds nothing of the fetch's, also
+    /// when the log was cut before the compile, during it or after it.
+    #[tokio::test]
+    async fn the_output_of_the_fetch_is_not_the_compiles_after_a_cut() {
+        for (compile, cut_first) in [(1, true), (1, false), (300_000, true), (300_000, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let log_path = dir.path().join("log");
+            let settings = BuildSettings::default();
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            let lease = Lease::take(&lock).await;
+            let sink = LogSink::discard();
+            let spec = EnvironmentSpec {
+                key: "a".repeat(64),
+                kind: crate::env::EnvKind::ElixirMix,
+                lockfile: dir.path().join("mix.lock"),
+                interpreter: crate::backend::Interpreter {
+                    version: String::new(),
+                    path: PathBuf::new(),
+                },
+                build_id: openseat_types::id::BuildId::new(),
+                space_id: openseat_types::id::SpaceId::new(),
+                private_space_id: None,
+                steps: Vec::new(),
+                bundle: None,
+                image: None,
+                before_replacing: None,
+                taking_up: None,
+                rust: None,
+                prebuilt: None,
+                elixir: None,
+            };
+            let phases = TwoPhase {
+                kind: &crate::env::elixir_mix::ELIXIR,
+                settings: &settings,
+                spec: &spec,
+                env_dir: dir.path(),
+                build_dir: dir.path(),
+                log_path: &log_path,
+                log_from: 0,
+                sink: &sink,
+                lease: &lease,
+            };
+            let job = BuildJob {
+                build_id: spec.build_id,
+                kind: spec.kind,
+                environment_key: spec.key.clone(),
+                interpreter: PathBuf::new(),
+                proxy_port: 0,
+                steps: Vec::new(),
+                env: Default::default(),
+                workdir: dir.path().to_path_buf(),
+                log: log_path.clone(),
+                timeout: Duration::from_secs(60),
+                extra: Vec::new(),
+                bundle: None,
+                disk_limit: None,
+                watch: None,
+                cache: None,
+                rust: None,
+                elixir: None,
+            };
+            let runner = LoudFetch { compile, cut_first };
+            let ended = phases
+                .run(&runner, None, None, job, u64::MAX, |_| {
+                    Box::pin(async { Ok("fetch    done".to_owned()) })
+                })
+                .await
+                .unwrap();
+            let tail = ended.tail(&log_path, 1 << 20);
+            let what = format!("{compile} lines, cut first: {cut_first}");
+            assert!(tail.ends_with("error: the last line\n"), "{what}");
+            assert!(!tail.contains("of the fetch"), "{what}");
+            assert!(tail.contains("of the compile"), "{what}");
+        }
     }
 
     /// A project's log may have any size and lines of any length.

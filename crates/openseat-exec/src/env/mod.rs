@@ -2089,7 +2089,7 @@ impl EnvBuilder {
             &env_dir,
             &replaced_path(&env_dir, key),
             Some(&lease),
-            |build| runner.discard(key, build),
+            |build| self.discarding(runner, key, build),
         )
         .await?;
         let doomed = removing_path(&env_dir, key);
@@ -2108,6 +2108,25 @@ impl EnvBuilder {
         off_runtime(Some(&lease), move || hub_remove(&doomed))
             .await
             .map_err(|e| io_error("cannot remove the environment", &e))
+    }
+
+    /// The runner's discard of a build that was cut off, and then, when
+    /// nothing writes to it any more, one last look at the size of its log.
+    fn discarding(
+        &self,
+        runner: &impl BuildRunner,
+        key: &str,
+        build: BuildId,
+    ) -> BoxFuture<'static, Result<()>> {
+        let (discard, log) = (
+            runner.discard(key, build),
+            logs::build_log(&self.layout, build),
+        );
+        Box::pin(async move {
+            discard.await?;
+            logs::keep_last_of(log).await;
+            Ok(())
+        })
     }
 
     /// The lock a build of `key` holds, and its putting right and removal.
@@ -2131,7 +2150,7 @@ impl EnvBuilder {
             &env_dir,
             &replaced_path(&env_dir, key),
             Some(&lease),
-            |build| runner.discard(key, build),
+            |build| self.discarding(runner, key, build),
         )
         .await
     }
@@ -2234,7 +2253,14 @@ impl EnvBuilder {
                 runner.discard(&spec.key, build)
             }
         };
-        heal_at(&spec.key, &env_dir, &aside, Some(&lease), discard).await?;
+        let discard_left = |build| {
+            if spec.kind == EnvKind::PrebuiltBinary {
+                prebuilt::nothing_to_discard()
+            } else {
+                self.discarding(runner, &spec.key, build)
+            }
+        };
+        heal_at(&spec.key, &env_dir, &aside, Some(&lease), discard_left).await?;
         // Another caller may have finished it while this one waited.
         if usable(&spec.key).await {
             return Ok(reused(&env_dir));
@@ -2294,6 +2320,7 @@ impl EnvBuilder {
             scratch: scratch.clone(),
             aside: aside.clone(),
             build: spec.build_id,
+            log: logs::build_log(&self.layout, spec.build_id),
             discard: Some(discard(spec.build_id)),
             lock: Arc::clone(&key_lock),
             hold,
@@ -2534,6 +2561,7 @@ impl EnvBuilder {
     /// it first.
     pub fn discard_resolution(&self, id: BuildId) -> Result<()> {
         files::gate().map_err(|e| io_error("what a resolution left is not removed", &e))?;
+        logs::keep_last(&logs::build_log(&self.layout, id));
         remove_tree(&self.layout.build(id))
             .and_then(|()| remove_tree(&self.layout.environment(&resolve_key(id))))
             .map_err(|e| io_error("cannot remove what a resolution left", &e))
@@ -3458,6 +3486,8 @@ struct CutOff {
     scratch: Vec<PathBuf>,
     aside: PathBuf,
     build: BuildId,
+    /// Its log, which is looked at once more when a cancel has stopped it.
+    log: PathBuf,
     /// The runner's discard of this build: it stops the build first.
     discard: Option<BoxFuture<'static, Result<()>>>,
     lock: Arc<tokio::sync::Mutex<()>>,
@@ -3641,8 +3671,10 @@ impl Drop for CutOff {
             // Under the key's lock, which this build and what it still has
             // in other threads hold until they have ended.
             let (lock, scratch) = (Arc::clone(&self.lock), std::mem::take(&mut self.scratch));
+            let log = std::mem::take(&mut self.log);
             runtime.spawn(async move {
                 let lease = Lease::take(&lock).await;
+                logs::keep_last_of(log).await;
                 remove_scratch(&scratch, &lease).await;
             });
             return;
@@ -3653,6 +3685,7 @@ impl Drop for CutOff {
             scratch: std::mem::take(&mut self.scratch),
             aside: std::mem::take(&mut self.aside),
             build: self.build,
+            log: std::mem::take(&mut self.log),
             discard: self.discard.take(),
             lock: Arc::clone(&self.lock),
             hold: self.hold.take(),
@@ -3686,6 +3719,7 @@ impl Drop for CutOff {
                 }
             }
             // Last: the runner's discard has stopped the build.
+            logs::keep_last_of(std::mem::take(&mut cut_off.log)).await;
             remove_scratch(&cut_off.scratch, &lease).await;
         });
     }
@@ -5510,6 +5544,95 @@ mod tests {
         untouched(&builder);
     }
 
+    /// What a build writes after its caller went away, until it is stopped,
+    /// is kept within the limit too: after a discard that waits, after one
+    /// that does not, by a heal after a crash, and for a resolution.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_log_of_a_build_that_was_cut_off_is_kept_small() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        let builder =
+            EnvBuilder::with_platform(layout.clone(), BuildSettings::default(), platform());
+        let long = || "still written\n".repeat((40 << 20) / 14);
+        let size = |log: &Path| std::fs::metadata(log).map_or(0, |m| m.len());
+        let kept = |log: &Path| {
+            let text = std::fs::read_to_string(log).unwrap();
+            assert!(
+                text.len() as u64 <= logs::BUILD_ENDS.whole,
+                "{}",
+                text.len()
+            );
+            assert_eq!(text.matches(logs::LEFT_OUT).count(), 1);
+            assert!(text.ends_with("the end\n"));
+        };
+
+        for waits in [true, false] {
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let reached = Arc::new(tokio::sync::Notify::new());
+            let mut spec = in_place_spec(dir.path());
+            spec.key = if waits { "a" } else { "b" }.repeat(64);
+            let log = logs::build_log(&layout, spec.build_id);
+            let unit = Unit {
+                layout: layout.clone(),
+                ends: Ends::Never,
+                plants: false,
+                discarded: Arc::new(Mutex::new(Vec::new())),
+                waits: waits.then(|| (spec.build_id, Arc::clone(&gate))),
+                reached: waits.then(|| Arc::clone(&reached)),
+                failing: None,
+            };
+            let env = layout.environment(&spec.key);
+            {
+                let mut build = std::pin::pin!(builder.prepare(spec, LogSink::discard(), &unit));
+                let begun = async {
+                    while !env.join("owned-by-the-build").exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::select! {
+                    _ = &mut build => unreachable!("the build never ends"),
+                    () = begun => {}
+                }
+                if !waits {
+                    // Right before the cut: no look at the size comes between.
+                    logs::append_line(&log, &format!("{}the end", long())).unwrap();
+                }
+            }
+            if waits {
+                reached.notified().await;
+                // Behind the look that follows a drop: only the one after
+                // the discard is left.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                logs::append_line(&log, &format!("{}the end", long())).unwrap();
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                assert!(size(&log) > 39 << 20, "nobody looks at it meanwhile");
+                gate.notify_one();
+            }
+            let since = std::time::Instant::now();
+            while size(&log) > logs::BUILD_ENDS.whole {
+                assert!(since.elapsed() < Duration::from_secs(20), "{waits}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            kept(&log);
+        }
+
+        // The Hub stopped during a build: the next heal of the key.
+        let key = "c".repeat(64);
+        let (env, crashed) = (layout.environment(&key), BuildId::new());
+        std::fs::create_dir_all(&env).unwrap();
+        write_note(&building_path(&env, &key), crashed).unwrap();
+        let log = logs::build_log(&layout, crashed);
+        logs::append_line(&log, &format!("{}the end", long())).unwrap();
+        builder.heal(&key, &LocalRunner).await.unwrap();
+        kept(&log);
+
+        let resolution = BuildId::new();
+        let log = logs::build_log(&layout, resolution);
+        logs::append_line(&log, &format!("{}the end", long())).unwrap();
+        builder.discard_resolution(resolution).unwrap();
+        kept(&log);
+    }
+
     /// A cancelled build in place whose discard has to wait, as under
     /// `systemd`, is put right from a task: the starts stay held until the
     /// earlier environment is back, not only until the cancel.
@@ -5728,6 +5851,7 @@ mod tests {
             scratch: vec![dir.path().join("scratch")],
             aside: replaced_path(&env, &key),
             build: BuildId::new(),
+            log: PathBuf::new(),
             discard: Some(Box::pin(std::future::pending())),
             lock: Arc::default(),
             hold: Some(crate::backend::EnvironmentHold::kept_by(

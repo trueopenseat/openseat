@@ -531,7 +531,7 @@ pub(crate) struct Ends {
     pub(crate) whole: u64,
     /// Of more, this much of the beginning is kept,
     pub(crate) head: u64,
-    /// and at least this much of the end.
+    /// and this much of the end, from its first whole line on.
     pub(crate) tail: u64,
 }
 
@@ -554,18 +554,36 @@ pub(crate) const LEFT_OUT: &str = "openseat: the build wrote more than its log k
 pub(crate) const LATER: &str =
     "openseat: the build has written much output; the end of it is shown once it has ended";
 
+/// Held while a log is cut, so that no two cuts of one log mix: one of these
+/// by the log's path.
+static CUTS: [Mutex<()>; 16] = [const { Mutex::new(()) }; 16];
+
 /// Keeps the output from `from` on within `ends`: above `ends.whole`, its
 /// beginning stays as it is, and after a line that says so its end follows.
-/// The build goes on, and appends to the same file. What it writes between
-/// the copy of the end and the cut is lost. Returns whether the log was cut.
-/// A link in the file's place is not followed.
+/// The build goes on, and appends to the same file. Returns whether the log
+/// was cut. A link in the file's place is not followed.
+///
+/// The end is written over what is left out, behind which the build still
+/// appends, and the file is then cut behind it: nothing newer can come
+/// before it. What the build writes in the moment between the last look and
+/// the cut is lost.
+///
+/// Blocks that the build reserved past the end of the file, without making it
+/// longer, are freed when they alone are more than `ends.whole`. File systems
+/// reserve less than that themselves for a file that grows.
 fn keep_ends(path: &Path, from: u64, ends: Ends) -> io::Result<bool> {
-    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    use std::hash::{Hash, Hasher};
+    use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+    let mut of = std::hash::DefaultHasher::new();
+    path.hash(&mut of);
+    let _cutting = CUTS[(of.finish() % CUTS.len() as u64) as usize]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let opened = open_how(
         path,
         std::fs::OpenOptions::new()
             .read(true)
-            .append(true)
+            .write(true)
             .custom_flags(
                 (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
             )
@@ -579,7 +597,16 @@ fn keep_ends(path: &Path, from: u64, ends: Ends) -> io::Result<bool> {
     let cut = (|| {
         let len = {
             let file = file.clone();
-            guarded(move || file.metadata())?.len()
+            guarded(move || {
+                let meta = file.metadata()?;
+                let len = meta.len();
+                let past = (meta.blocks() * 512).saturating_sub(len);
+                if len.saturating_sub(from) <= ends.whole && past > ends.whole {
+                    // At its own length: no byte of it goes.
+                    file.set_len(len)?;
+                }
+                Ok(len)
+            })?
         };
         if len.saturating_sub(from) <= ends.whole {
             return Ok(false);
@@ -600,37 +627,108 @@ fn keep_ends(path: &Path, from: u64, ends: Ends) -> io::Result<bool> {
             }
             tail.extend_from_slice(&part);
         }
-        // The end begins with a whole line, if it has one.
-        let first = tail.iter().position(|b| *b == b'\n').map_or(0, |at| at + 1);
-        let text = [format!("\n{LEFT_OUT}\n").as_bytes(), &tail[first..]].concat();
-        {
-            let file = file.clone();
-            guarded(move || file.set_len(from + ends.head))?;
-        }
-        for part in text.chunks(files::CHUNK) {
-            let (file, part) = (file.clone(), part.to_vec());
-            guarded(move || io::Write::write_all(&mut &*file, &part))?;
-        }
+        let (file, head) = (file.clone(), from + ends.head);
+        guarded(move || {
+            let most = ends.tail as usize;
+            let mut read_to = begins + tail.len() as u64;
+            // What the build has written since.
+            let mut more = appended(&file, &mut read_to, most)?;
+            tail.append(&mut more);
+            tail.drain(..tail.len().saturating_sub(most));
+            // The end begins with a whole line, if it has one.
+            let first = tail.iter().position(|b| *b == b'\n').map_or(0, |at| at + 1);
+            let text = [format!("\n{LEFT_OUT}\n").as_bytes(), &tail[first..]].concat();
+            file.write_all_at(&text, head)?;
+            let mut end = head + text.len() as u64;
+            // And during that write; a build that writes faster than it is
+            // read is not waited for.
+            for _ in 0..8 {
+                let more = appended(&file, &mut read_to, files::CHUNK)?;
+                if more.is_empty() {
+                    break;
+                }
+                file.write_all_at(&more, end)?;
+                end += more.len() as u64;
+            }
+            file.set_len(end)
+        })?;
         Ok(true)
     })();
     close(file);
     cut
 }
 
+/// Reads what was appended to a file behind `read_to`, at most `most` bytes:
+/// the last ones.
+fn appended(file: &std::fs::File, read_to: &mut u64, most: usize) -> io::Result<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+    let len = file.metadata()?.len();
+    let at = (*read_to).max(len.saturating_sub(most as u64));
+    let mut more = vec![0u8; usize::try_from(len.saturating_sub(at)).unwrap_or(0)];
+    let mut read = 0;
+    while read < more.len() {
+        match file.read_at(&mut more[read..], at + read as u64)? {
+            0 => break,
+            n => read += n,
+        }
+    }
+    more.truncate(read);
+    *read_to = at + read as u64;
+    Ok(more)
+}
+
+/// Keeps the whole log of a build that was cut off within one limit, once
+/// nothing writes to it any more. Blocking, in guarded calls.
+pub(crate) fn keep_last(path: &Path) {
+    if let Err(e) = keep_ends(path, 0, BUILD_ENDS) {
+        tracing::warn!("the log of a build that was cut off could not be kept small: {e}");
+    }
+}
+
+/// [`keep_last`], for a task.
+pub(crate) async fn keep_last_of(path: PathBuf) {
+    let _ = tokio::task::spawn_blocking(move || keep_last(&path)).await;
+}
+
 /// The log of a build that runs: its lines go to a sink as they come, and
 /// its size is kept within [`BUILD_ENDS`]. The build writes to the file
-/// itself. Dropped, it stops both.
+/// itself. Dropped, it stops both, and looks at the size once more a little
+/// later.
 pub(crate) struct FollowedBuild {
-    path: PathBuf,
-    from: u64,
-    ends: Ends,
     sink: LogSink,
     forwarded: Arc<AtomicU64>,
     follower: AbortOnDrop,
     keeper: AbortOnDrop,
+    last: LastLook,
+}
+
+/// The size of a build's log, looked at once more when the build is dropped.
+struct LastLook {
+    path: PathBuf,
+    from: u64,
+    ends: Ends,
     /// Whether the log was cut; held while it is looked at, so that a last
     /// look that began before the build's end is over when the next begins.
     cut: Arc<Mutex<bool>>,
+    finished: bool,
+}
+
+impl Drop for LastLook {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (path, cut) = (std::mem::take(&mut self.path), Arc::clone(&self.cut));
+        let (from, ends) = (self.from, self.ends);
+        runtime.spawn(async move {
+            // What the Hub itself copies into the log ends with the build.
+            tokio::time::sleep(ENDS_INTERVAL).await;
+            look(&path, from, ends, &cut).await;
+        });
+    }
 }
 
 impl FollowedBuild {
@@ -671,14 +769,17 @@ impl FollowedBuild {
             })
         };
         Self {
-            path: path.to_owned(),
-            from,
-            ends,
             sink: sink.clone(),
             forwarded,
             follower,
             keeper,
-            cut,
+            last: LastLook {
+                path: path.to_owned(),
+                from,
+                ends,
+                cut,
+                finished: false,
+            },
         }
     }
 
@@ -688,13 +789,15 @@ impl FollowedBuild {
     pub(crate) async fn finish(self) -> Option<u64> {
         self.keeper.stop().await;
         self.follower.stop().await;
-        look(&self.path, self.from, self.ends, &self.cut).await;
-        let mut rest = read(&self.path, self.forwarded.load(Ordering::SeqCst), false);
+        let mut last = self.last;
+        last.finished = true;
+        look(&last.path, last.from, last.ends, &last.cut).await;
+        let mut rest = read(&last.path, self.forwarded.load(Ordering::SeqCst), false);
         while let Some(line) = rest.next().await {
             self.sink.line(&line.text);
         }
-        let cut = *self.cut.lock().unwrap_or_else(|e| e.into_inner());
-        cut.then_some(self.from + self.ends.head)
+        let cut = *last.cut.lock().unwrap_or_else(|e| e.into_inner());
+        cut.then_some(last.from + last.ends.head)
     }
 }
 
@@ -862,6 +965,89 @@ mod tests {
         assert!(keep_ends(&link, 0, Ends { whole: 1, ..SMALL }).is_err());
     }
 
+    /// Blocks that a build reserves past the end of its log count as what it
+    /// wrote, and go without a byte of the log.
+    #[test]
+    fn room_reserved_past_the_end_of_a_log_is_given_back() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.log");
+        let mut out = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        out.write_all(b"one\ntwo\n").unwrap();
+        let reserve = |out: &std::fs::File| {
+            rustix::fs::fallocate(out, rustix::fs::FallocateFlags::KEEP_SIZE, 0, 64 << 20).unwrap();
+        };
+        let room = || std::fs::metadata(&path).unwrap().blocks() * 512;
+        reserve(&out);
+        assert!(room() >= 64 << 20, "{}", room());
+        assert!(!keep_ends(&path, 0, BUILD_ENDS).unwrap(), "no text goes");
+        assert!(room() < 1 << 20, "{} bytes are still reserved", room());
+        assert_eq!(std::fs::read(&path).unwrap(), b"one\ntwo\n");
+        out.write_all(b"three\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"one\ntwo\nthree\n");
+
+        // Of a log that is cut, both go.
+        out.write_all(&vec![b'x'; 18 << 20]).unwrap();
+        reserve(&out);
+        assert!(keep_ends(&path, 0, BUILD_ENDS).unwrap());
+        assert!(room() < 17 << 20, "{}", room());
+    }
+
+    /// A build that never stops writing: what is in the log stays in the
+    /// order in which it was written, however often the log is cut.
+    #[test]
+    fn what_a_build_writes_during_a_cut_stays_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.log");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (path, stop) = (path.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut out = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .unwrap();
+                let mut n = 0;
+                while !stop.load(Ordering::SeqCst) {
+                    out.write_all(format!("line {n:012}\n").as_bytes()).unwrap();
+                    n += 1;
+                }
+                n
+            })
+        };
+        let ends = Ends {
+            whole: 300_000,
+            head: 2000,
+            tail: 200_000,
+        };
+        let numbers = |text: &str| -> Vec<u64> {
+            (text.lines())
+                .filter_map(|line| line.strip_prefix("line ")?.parse().ok())
+                .collect()
+        };
+        let began = std::time::Instant::now();
+        let mut cuts = 0;
+        while cuts < 300 && began.elapsed() < Duration::from_secs(60) {
+            cuts += u32::from(keep_ends(&path, 0, ends).unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        stop.store(true, Ordering::SeqCst);
+        let written = writer.join().unwrap();
+        assert!(cuts > 20, "{cuts} cuts");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches(LEFT_OUT).count(), 1);
+        let seen = numbers(&text);
+        for pair in seen.windows(2) {
+            assert!(pair[0] < pair[1], "{} stands before {}", pair[0], pair[1]);
+        }
+        assert_eq!(seen.last(), Some(&(written - 1)));
+    }
+
     /// A build that writes more while it is followed: its sink hears the
     /// beginning once, then the end.
     #[tokio::test]
@@ -891,6 +1077,14 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         append_line(&path, "error: the last line").unwrap();
+        // The sink hears the beginning on a task of its own.
+        while lines.lock().unwrap().len() < 200 {
+            assert!(
+                began.elapsed() < Duration::from_secs(60),
+                "the beginning is not heard"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert_eq!(followed.finish().await, Some(from + 2000));
         let heard = lines.lock().unwrap().clone();
         let first: Vec<String> = (0..200).map(|n| format!("line {n:04}")).collect();

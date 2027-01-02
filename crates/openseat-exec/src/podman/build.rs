@@ -607,6 +607,9 @@ struct LogState {
     end: VecDeque<u8>,
     /// Whether anything was dropped from the front of `end`.
     left_out: bool,
+    /// The line at the end of the beginning, of which the rest comes in
+    /// `end`: the sink hears it once the build has ended.
+    divided: Vec<u8>,
     sink: LogSink,
 }
 
@@ -617,6 +620,7 @@ impl LogState {
             kept: 0,
             end: VecDeque::new(),
             left_out: false,
+            divided: Vec::new(),
             sink,
         }
     }
@@ -637,6 +641,7 @@ impl LogState {
         }
         if self.end.is_empty() {
             self.sink.line(LATER);
+            self.divided = std::mem::take(pending);
         }
         self.flush(pending);
         let most = BUILD_ENDS.tail as usize;
@@ -679,16 +684,17 @@ impl LogState {
     fn finish(&mut self) {
         use std::io::Write;
         let mut end: Vec<u8> = std::mem::take(&mut self.end).into();
+        let mut pending = std::mem::take(&mut self.divided);
         if std::mem::take(&mut self.left_out) {
             // The end begins with a whole line, if it has one.
             if let Some(at) = end.iter().position(|b| *b == b'\n') {
                 end.drain(..=at);
             }
+            self.flush(&mut pending);
             let _ = self.file.write_all(format!("\n{LEFT_OUT}\n").as_bytes());
             self.sink.line(LEFT_OUT);
         }
         let _ = self.file.write_all(&end);
-        let mut pending = Vec::new();
         for part in end.chunks(64 * 1024) {
             pending.extend_from_slice(part);
             self.pass_on(&mut pending);
@@ -764,6 +770,17 @@ impl LogServer {
             {
                 abort.abort();
             }
+        }
+        // Its drop finishes the log.
+    }
+}
+
+/// Also of a build whose caller went away: its log has the end too.
+impl Drop for LogServer {
+    fn drop(&mut self) {
+        self.accept.abort();
+        for task in lock(&self.connections).drain(..) {
+            task.abort();
         }
         lock(&self.state).finish();
     }
@@ -2080,6 +2097,60 @@ mod tests {
         assert_eq!(lines.last().unwrap(), "error: the last line");
         assert_eq!(lines.iter().filter(|l| *l == LEFT_OUT).count(), 1);
         assert!(lines.iter().all(|l| l.len() <= LOG_LINE));
+    }
+
+    /// A build whose caller went away: the log has the end of the output
+    /// too.
+    #[tokio::test]
+    async fn the_log_of_a_build_that_was_cut_off_has_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (at, path) = (dir.path().join("l"), dir.path().join("log"));
+        let listener = std::os::unix::net::UnixListener::bind(&at).unwrap();
+        let file = std::fs::File::create(&path).unwrap();
+        let server = LogServer::start(listener, file, LogSink::discard()).unwrap();
+        let mut c = tokio::net::UnixStream::connect(&at).await.unwrap();
+        use tokio::io::AsyncWriteExt;
+        let text = [vec![b'x'; 20 << 20], b"\nthe end\n".to_vec()].concat();
+        c.write_all(&text).await.unwrap();
+        let began = std::time::Instant::now();
+        while !lock(&server.state)
+            .end
+            .iter()
+            .copied()
+            .rev()
+            .take(8)
+            .eq(b"\ndne eht".iter().copied())
+        {
+            assert!(began.elapsed() < Duration::from_secs(20));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(server);
+        let kept = std::fs::read(&path).unwrap();
+        assert!(kept.ends_with(b"\nthe end\n"), "{}", kept.len());
+    }
+
+    /// The line at the end of the beginning is heard whole when nothing is
+    /// left out.
+    #[test]
+    fn a_line_over_the_end_of_the_beginning_is_not_divided() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let (sink, lines) = LogSink::collect();
+        let mut state = LogState::new(std::fs::File::create(&path).unwrap(), sink);
+        let mut pending = Vec::new();
+        let line = [vec![b'y'; 99], vec![b'\n']].concat();
+        let all = line.repeat((15 << 20) / 100);
+        for part in all.chunks(64 * 1024) {
+            state.take(part, &mut pending);
+        }
+        state.flush(&mut pending);
+        state.finish();
+        let lines = lines.lock().unwrap();
+        let odd: Vec<_> = (lines.iter())
+            .filter(|l| *l != LATER && l.len() != 99)
+            .collect();
+        assert!(odd.is_empty(), "{odd:?}");
+        assert_eq!(lines.len(), all.len() / 100 + 1);
     }
 
     /// Output a little over the beginning is kept whole.

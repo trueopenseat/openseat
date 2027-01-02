@@ -1914,7 +1914,8 @@ async fn build_once(
 
 /// Whether the log of a build says that a file could not be written (D23): the
 /// crates of the store are on a read-only file system and belong to another
-/// user. The words are those of the C library and of Rust's own errors.
+/// user. The words are those of the C library and of Rust's own errors. Yes
+/// also when the log was cut, since they can be in what was left out.
 fn says_refused(log: &Path, from: u64) -> bool {
     const WORDS: [&str; 6] = [
         "Read-only file system",
@@ -1926,7 +1927,7 @@ fn says_refused(log: &Path, from: u64) -> bool {
     ];
     let mut found = false;
     let _ = two_phase::for_each_line(log, from, |line| {
-        found |= WORDS.iter().any(|words| line.contains(words));
+        found |= line == crate::logs::LEFT_OUT || WORDS.iter().any(|words| line.contains(words));
     });
     found
 }
@@ -1967,17 +1968,22 @@ impl super::JobTarget {
     /// `target` directory: its build script may have written into its source,
     /// which the next build has anew, and Cargo does not run it again.
     ///
+    /// A log that was cut, or is cut meanwhile, does not say it: another
+    /// crate's name can be in what was left out.
+    ///
     /// Hostile code writes the log too. A line it forges costs the directory
     /// or one more build, or makes its own author's next build do the same.
     pub fn only_its_own_failed(&self, log: &Path) -> bool {
-        let (mut own, mut others) = (false, false);
+        let size = || std::fs::metadata(log).map(|meta| meta.len()).ok();
+        let (before, mut own, mut others) = (size(), false, false);
         let read = two_phase::for_each_line(log, self.log_from, |line| {
             if let Some(name) = failed_package(line) {
                 own |= self.own.contains(name);
                 others |= !self.own.contains(name);
             }
+            others |= line == crate::logs::LEFT_OUT;
         });
-        read.is_ok() && own && !others
+        read.is_ok() && own && !others && before == size()
     }
 }
 
@@ -3392,6 +3398,36 @@ mod tests {
     /// A build reaches port 443 only, so an address with another port could
     /// not be fetched from. It is said before the build; a vendored project
     /// fetches nothing and is planned.
+    /// The line that says why can be among what a cut log left out. Then the
+    /// build is made once more, and what was compiled is not kept.
+    #[test]
+    fn a_log_that_was_cut_decides_for_the_careful_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let target = super::super::JobTarget {
+            space: SpaceId::new(),
+            slot: String::new(),
+            generation: 1,
+            fixed: None,
+            own: Arc::new(BTreeSet::from(["app".to_owned()])),
+            log_from: 0,
+            taken: Flag::default(),
+            spoiled: Flag::default(),
+        };
+        let own = "error: could not compile `app` (bin \"app\")\n";
+        std::fs::write(&log, own).unwrap();
+        assert!(!says_refused(&log, 0));
+        assert!(target.only_its_own_failed(&log));
+        let cut = format!("Compiling app\n\n{}\n{own}", crate::logs::LEFT_OUT);
+        std::fs::write(&log, &cut).unwrap();
+        assert!(says_refused(&log, 0));
+        assert!(!target.only_its_own_failed(&log));
+        // A cut of an earlier try says nothing of this one.
+        let from = cut.len() as u64;
+        std::fs::write(&log, format!("{cut}{own}")).unwrap();
+        assert!(!says_refused(&log, from));
+    }
+
     #[test]
     fn a_registry_on_another_port_is_refused_at_plan_unless_vendored() {
         let tmp = tempfile::tempdir().unwrap();
