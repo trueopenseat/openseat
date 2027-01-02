@@ -1435,7 +1435,8 @@ fn the_shims_word_on_programs_is_what_the_hub_finds_itself() {
         .unwrap();
     assert!(ended.status.success(), "{ended:?}");
     let answer = std::fs::read(&out).unwrap();
-    assert!(u64::try_from(answer.len()).unwrap() < bounds(1).answer_bytes);
+    let answer = openseat_exec::podman::images::Ended { answer, status: 0 };
+    assert!(u64::try_from(answer.answer.len()).unwrap() < bounds(1).answer_bytes);
     let found = judge_programs(&answer, &"a".repeat(64), &listed, arch).unwrap();
     assert_eq!(found.toolchains[0].found, Ok(probed));
     assert_eq!(found.linker, host::find_linker());
@@ -1443,6 +1444,7 @@ fn the_shims_word_on_programs_is_what_the_hub_finds_itself() {
     assert_eq!(found.libc, libc);
     if libc.is_some() {
         assert!(found.libraries.contains("libc.so.6"), "{found:?}");
+        assert!(found.loader);
     }
     assert!(!found.libraries_cut);
 }

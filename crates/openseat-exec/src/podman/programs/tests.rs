@@ -26,14 +26,23 @@ fn good() -> Value {
         "certificates": ["/etc/ssl/cert.pem"],
         "libraries": ["libc.so.6", "libssl.so.3"],
         "libraries_cut": false,
+        "libraries_late": false,
+        "loaders": ["/lib64/ld-linux-x86-64.so.2"],
         "libc": null,
     })
+}
+
+fn ended(answer: &[u8]) -> Ended {
+    Ended {
+        answer: answer.to_vec(),
+        status: 0,
+    }
 }
 
 fn judged(answer: &Value, rest: &[u8]) -> Result<ImagePrograms, String> {
     let mut bytes = format!("{answer}\n").into_bytes();
     bytes.extend(rest);
-    judge_programs(&bytes, ID, &listed("1.97"), "x86_64")
+    judge_programs(&ended(&bytes), ID, &listed("1.97"), "x86_64")
 }
 
 #[test]
@@ -70,6 +79,10 @@ fn a_good_answer_gives_the_toolchain_the_linker_and_the_libraries() {
     }
 }
 
+fn found_loader(answer: &Value, rest: &[u8]) -> bool {
+    judged(answer, rest).unwrap().loader
+}
+
 /// The glibc is the one the bytes of the library define, and only when it is
 /// a library of the architecture.
 #[test]
@@ -94,8 +107,8 @@ fn the_glibc_of_an_image_is_read_from_its_library() {
         );
     }
     let bytes = [format!("{answer}\n").into_bytes(), library.clone()].concat();
-    let arm = judge_programs(&bytes, ID, &[], "aarch64").unwrap();
-    assert_eq!(arm.libc, None);
+    let arm = judge_programs(&ended(&bytes), ID, &[], "aarch64").unwrap();
+    assert!(arm.libc.is_none() && !arm.loader && found_loader(&answer, &library));
     // An image without one, or whose library defines no version, has none.
     assert_eq!(judged(&good(), b"").unwrap().libc, None);
     answer["libc"]["size"] = json!(4);
@@ -153,8 +166,11 @@ fn a_toolchain_that_cannot_be_used_is_said() {
         (top("toolchains", json!([])), "did not report"),
         (top("linkers", json!(["/tmp/cc"])), "no C linker"),
         (
-            top("configs", json!(["/var/.cargo/config"])),
-            "configuration of Cargo at `/var/.cargo/config`",
+            top(
+                "configs",
+                json!(["/var/.cargo/config", "/.cargo/config.toml"]),
+            ),
+            "configuration of Cargo at `/var/.cargo/config`, `/.cargo/config.toml`, which",
         ),
     ] {
         let offer = judged(&answer, b"").unwrap().offer();
@@ -229,9 +245,9 @@ fn a_hostile_answer_is_refused_or_cleaned_and_never_panics() {
         format!("{sized}\nfour").as_bytes(),
         format!("{many}\n").as_bytes(),
     ] {
-        let refused = judge_programs(bytes, ID, &listed("1.97"), "x86_64");
+        let refused = judge_programs(&ended(bytes), ID, &listed("1.97"), "x86_64");
         assert!(refused.is_err(), "{refused:?}");
-        let _ = detected(bytes);
+        assert!(detected(&ended(bytes)).is_err());
     }
     // Whatever byte is changed, the answer is judged or refused.
     let text = format!("{}\n", good()).into_bytes();
@@ -239,7 +255,7 @@ fn a_hostile_answer_is_refused_or_cleaned_and_never_panics() {
         for set in [0, b'\n', b'"', 0xff] {
             let mut copy = text.clone();
             copy[at] = set;
-            let _ = judge_programs(&copy, ID, &listed("1.97"), "x86_64");
+            let _ = judge_programs(&ended(&copy), ID, &listed("1.97"), "x86_64");
         }
     }
 }
@@ -274,7 +290,68 @@ fn detection_lists_toolchains_and_names_rustups() {
         .as_array_mut()
         .unwrap()
         .push(json!({"cargo": "/usr/local/cargo/bin/cargo", "rustup": true}));
-    let (found, rustups) = detected(format!("{answer}\n").as_bytes());
+    let (found, rustups) = detected(&ended(format!("{answer}\n").as_bytes())).unwrap();
     assert_eq!(found, [("1.97.0".to_owned(), CARGO.to_owned())]);
     assert_eq!(rustups, ["/usr/local/cargo/bin/cargo"]);
+}
+
+/// A time-out, a signal and a start that failed for want of something of the
+/// host are no facts of the image; a file that is not there, a status, a
+/// proxy and a wrong version are. Only facts are written.
+#[test]
+fn only_what_is_decided_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let says = |value: Value| {
+        let mut answer = good();
+        answer["toolchains"][0]["rustc_says"] = value;
+        answer
+    };
+    let mut proxy = good();
+    proxy["toolchains"][0]["rustup"] = json!(true);
+    let mut late = good();
+    (late["libraries_cut"], late["libraries_late"]) = (json!(true), json!(true));
+    let other = toolchain::tests::RUSTC_VV.replace("1.97.0", "1.96.0");
+    for (answer, decided) in [
+        (good(), true),
+        (proxy, true),
+        (says(json!({"ran": true, "status": 1})), true),
+        (
+            says(json!({"ran": true, "status": 0, "output": other})),
+            true,
+        ),
+        (says(json!({"ran": false, "error": "No such file"})), true),
+        (
+            says(json!({"ran": true, "status": null, "undecided": true})),
+            false,
+        ),
+        (says(json!({"ran": true, "status": null})), false),
+        (
+            says(json!({"ran": false, "error": "10 s", "undecided": true})),
+            false,
+        ),
+        (says(json!(null)), false),
+        (late, false),
+    ] {
+        let found = judged(&answer, b"").unwrap();
+        assert_eq!(found.is_decided(), decided, "{answer}");
+        assert_eq!(write_programs(dir.path(), &found).is_ok(), decided);
+        // One that is not decided is still not offered.
+        if !decided && !found.libraries_late {
+            assert!(found.offer().usable.is_empty(), "{answer}");
+        }
+    }
+}
+
+/// A line longer than an honest one can be is not read as JSON, and is not
+/// called cut short.
+#[test]
+fn a_line_without_an_end_is_not_parsed() {
+    let most = usize::try_from(line_bytes(1)).unwrap();
+    let mut long = vec![b' '; most + 1];
+    long.extend(format!("{}\n", good()).as_bytes());
+    let e = judge_programs(&ended(&long), ID, &listed("1.97"), "x86_64").unwrap_err();
+    assert!(e.contains("not the shim's"), "{e}");
+    let whole = format!("{}\n", good()).into_bytes();
+    let fits = [vec![b' '; most - whole.len()], whole].concat();
+    judge_programs(&ended(&fits), ID, &listed("1.97"), "x86_64").unwrap();
 }

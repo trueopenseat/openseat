@@ -173,6 +173,8 @@ struct Knobs {
     /// The bytes a self-test for programs writes to its `--out` (RS10);
     /// `None`: the shim does not know the question.
     programs_say: Option<Vec<u8>>,
+    /// The status such a self-test ends with when it says something.
+    programs_status: i64,
     /// A self-test container never ends (C141(6)).
     selftest_hangs: bool,
     /// The architecture the runtime's inspect of an image reports, in
@@ -312,6 +314,7 @@ impl Default for Knobs {
             appears_during_removal: None,
             selftest_says: Some("Python 3.12.3".into()),
             programs_say: None,
+            programs_status: 0,
             selftest_hangs: false,
             image_arch: runtime_arch(),
             missing_refs: Vec::new(),
@@ -1668,8 +1671,12 @@ impl Fake {
                                                 } else {
                                                     "exited".into()
                                                 };
-                                                c2.exit_code = if knobs_now.selftest_says.is_some()
-                                                {
+                                                c2.exit_code = if programs {
+                                                    match knobs_now.programs_say {
+                                                        Some(_) => knobs_now.programs_status,
+                                                        None => 2,
+                                                    }
+                                                } else if knobs_now.selftest_says.is_some() {
                                                     0
                                                 } else {
                                                     127
@@ -11405,6 +11412,19 @@ async fn detection_says_which_bound_it_met() {
     let name = place.settings.images[0].name.clone();
     let (_, found) = backend.detect_in_image(&name).await.unwrap();
     assert!(!found.python.is_empty(), "{found:?}");
+    // What is not known of the toolchains is said, not left out.
+    let unknown = |found: &openseat_exec::podman::images::Detected| {
+        found.rust_unknown.clone().unwrap_or_default()
+    };
+    assert!(unknown(&found).contains("shim installed on this host"));
+    place.fake.set(|k| k.programs_say = Some(b"{}\n".to_vec()));
+    let (_, found) = backend.detect_in_image(&name).await.unwrap();
+    assert!(unknown(&found).contains("not the shim's"), "{found:?}");
+    let answer = programs_answer("1.97.0");
+    place.fake.set(|k| k.programs_say = Some(answer));
+    let (_, found) = backend.detect_in_image(&name).await.unwrap();
+    assert_eq!(found.rust, [("1.97.0".to_owned(), CARGO.to_owned())]);
+    assert_eq!(found.rust_unknown, None);
     let e = backend
         .detect_in_image_within(
             &name,
@@ -11469,6 +11489,7 @@ fn programs_answer(release: &str) -> Vec<u8> {
         }],
         "linkers": ["/usr/bin/cc"], "configs": [],
         "certificates": ["/etc/ssl/certs/ca-certificates.crt"],
+        "loaders": [], "libraries_late": false,
         "libraries": ["libc.so.6"], "libraries_cut": false, "libc": null,
     });
     format!("{answer}\n").into_bytes()
@@ -11556,8 +11577,9 @@ async fn rust_added_to_a_recorded_image_is_examined_and_offered() {
     // A listing starts no container.
     let listed = backend.images_listed().await.unwrap();
     assert!(versions(&listed[0]).is_empty() && listed[0].problems.is_empty());
+    assert!(listed[0].notes[0].contains("not used yet"), "{listed:?}");
     assert!(
-        listed[0].notes[0].contains("not examined yet"),
+        listed[0].notes[1].contains("not examined yet"),
         "{listed:?}"
     );
     assert_eq!(tests_of(&place), (1, 0));
@@ -11618,8 +11640,8 @@ async fn a_broken_toolchain_is_a_problem_and_the_image_stays_usable() {
 }
 
 /// A shim of an earlier release ends without an answer, and something in the
-/// image may write another: only Rust is refused, nothing is kept, and the
-/// next look asks again.
+/// image may write another: only Rust is refused, nothing is kept, and a Hub
+/// that starts again asks again.
 #[tokio::test]
 async fn a_shim_that_does_not_know_the_question_refuses_only_rust() {
     if as_root() {
@@ -11627,14 +11649,23 @@ async fn a_shim_that_does_not_know_the_question_refuses_only_rust() {
     }
     let mut place = Place::new();
     with_rust_image(&mut place);
-    let backend = established(&place).await;
     let large = vec![b'x'; 48 << 20];
-    for (say, why) in [
-        (None, "gave no answer"),
-        (Some(b"{}\n".to_vec()), "not the shim's"),
-        (Some(large), "larger than its bound"),
+    let whole = programs_answer("1.97.0");
+    let cut = whole[..whole.len() / 2].to_vec();
+    for (say, status, why) in [
+        (None, 0, "shim installed on this host does not know"),
+        (Some(b"{}\n".to_vec()), 0, "not the shim's"),
+        (Some(large), 0, "larger than its bound"),
+        (Some(cut), 0, "cut short: the disk"),
+        (Some(whole.clone()), 1, "could not write the answer"),
+        (Some(whole.clone()), 137, "was killed"),
+        (Some(whole), 139, "the signal 11"),
     ] {
-        place.fake.set(|k| k.programs_say = say.clone());
+        place.fake.set(|k| {
+            k.programs_say = say.clone();
+            k.programs_status = status;
+        });
+        let backend = established(&place).await;
         let found = backend.images().await.unwrap().remove(0);
         assert_eq!(
             found.state,
@@ -11644,10 +11675,89 @@ async fn a_shim_that_does_not_know_the_question_refuses_only_rust() {
         assert!(versions(&found).is_empty());
         assert!(found.problems[0].contains(why), "{found:?}");
     }
+    place.fake.set(|k| {
+        k.programs_say = Some(programs_answer("1.97.0"));
+        k.programs_status = 0;
+    });
+    let backend = established(&place).await;
+    assert_eq!(versions(&backend.images().await.unwrap()[0]), ["1.97"]);
+}
+
+/// A compiler that did not answer in time on a busy host says nothing of the
+/// image: it is not written down. This process says it again for some
+/// minutes, so that no deployment waits for another container; a Hub that
+/// starts, and `check --again`, ask again.
+#[tokio::test]
+async fn a_toolchain_that_was_slow_once_is_not_held_against_the_image() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_rust_image(&mut place);
+    let said = String::from_utf8(programs_answer("1.97.0")).unwrap();
+    let mut slow: Value = serde_json::from_str(said.trim()).unwrap();
+    slow["toolchains"][0]["rustc_says"] =
+        json!({"ran": false, "error": "did not answer within 10 s", "undecided": true});
+    let slow = format!("{slow}\n").into_bytes();
+    place.fake.set(|k| k.programs_say = Some(slow.clone()));
+    let backend = established(&place).await;
+    for _ in 0..3 {
+        let found = backend.images().await.unwrap().remove(0);
+        assert!(versions(&found).is_empty());
+        assert!(
+            found.problems[0].contains("cannot be used now"),
+            "{found:?}"
+        );
+        assert_eq!(tests_of(&place), (1, 1));
+    }
+    // A listing says it too, and a question about the image is not another
+    // container.
+    let listed = backend.images_listed().await.unwrap();
+    assert!(listed[0].problems[0].contains("10 s"), "{listed:?}");
+    let id = listed[0].id.clone().unwrap();
+    backend.programs_of(&id).await.unwrap();
+    assert_eq!(tests_of(&place), (1, 1));
+    let dir = place.root.path().join("hub-data/podman-images");
+    assert!(!dir.join(format!("{id}.programs.json")).exists());
     place
         .fake
         .set(|k| k.programs_say = Some(programs_answer("1.97.0")));
+    assert!(versions(&backend.images().await.unwrap()[0]).is_empty());
+    let mut observing = place.settings.clone();
+    observing.observe = true;
+    let check = PodmanBackend::new(observing, place.host.clone(), place.records.clone());
+    assert!(check.establish_needed(None).await);
+    check.establish().await.unwrap();
+    assert_eq!(versions(&check.images().await.unwrap()[0]), ["1.97"]);
+    assert_eq!(tests_of(&place), (2, 2));
+    let backend = established(&place).await;
     assert_eq!(versions(&backend.images().await.unwrap()[0]), ["1.97"]);
+}
+
+/// The toolchains of an image that no entry refers to any more are in its
+/// file alone. When that cannot be read, they are not known, and the image is
+/// not taken for one without any.
+#[tokio::test]
+async fn a_file_that_cannot_be_read_is_not_an_image_without_toolchains() {
+    if as_root() {
+        return;
+    }
+    let mut place = Place::new();
+    with_rust_image(&mut place);
+    let backend = established(&place).await;
+    let id = backend.images().await.unwrap()[0].id.clone().unwrap();
+    drop(backend);
+    place.settings.images[0].reference = "localhost/another:1".into();
+    place.settings.images[0].rust.clear();
+    let backend = established(&place).await;
+    let kept = backend.programs_of(&id).await.unwrap();
+    assert_eq!(kept.toolchains.len(), 1);
+    let dir = place.root.path().join("hub-data/podman-images");
+    std::fs::write(dir.join(format!("{id}.programs.json")), b"{").unwrap();
+    let e = backend.programs_of(&id).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::BackendRuntimeRefused, "{e}");
+    assert!(e.message.contains("cannot be read"), "{e}");
+    assert_eq!(tests_of(&place), (1, 1));
 }
 
 /// An uploaded program needs no toolchain: the image that lists none is

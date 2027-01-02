@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The limits of a self-test container: an interpreter's `--version`
 /// needs more than a probe.
@@ -122,6 +122,69 @@ impl Verdict {
             Verdict::Usable { platform } => Ok(platform.clone()),
             Verdict::Unusable { reason } => Err(reason.clone()),
         }
+    }
+}
+
+/// Why something of an image cannot be used.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failure {
+    pub why: String,
+    /// Whether this is no fact of the image: a program did not answer in
+    /// time, was ended by a signal or could not be started for want of
+    /// something of the host. It may be otherwise the next time, and is
+    /// never written down.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undecided: bool,
+}
+
+impl Failure {
+    pub fn undecided(why: impl Into<String>) -> Failure {
+        Failure {
+            why: why.into(),
+            undecided: true,
+        }
+    }
+}
+
+/// What is the image's own.
+impl From<String> for Failure {
+    fn from(why: String) -> Failure {
+        Failure {
+            why,
+            undecided: false,
+        }
+    }
+}
+
+/// How long an examination that decided nothing is remembered. A self-test
+/// takes minutes when a program of the image hangs, and the deployments of a
+/// backend wait for one another meanwhile.
+pub const REMEMBERED_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// What examinations that decided nothing said, by the image's id and the
+/// inputs. It is in this process alone: a restart asks again.
+#[derive(Debug)]
+pub struct Remembered<T>(BTreeMap<(String, String), (Instant, T)>);
+
+impl<T> Default for Remembered<T> {
+    fn default() -> Self {
+        Remembered(BTreeMap::new())
+    }
+}
+
+impl<T: Clone> Remembered<T> {
+    /// What was said at most [`REMEMBERED_FOR`] before `now`.
+    pub fn get(&mut self, id: &str, inputs: &str, now: Instant) -> Option<T> {
+        self.0
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) < REMEMBERED_FOR);
+        self.0
+            .get(&(id.to_owned(), inputs.to_owned()))
+            .map(|(_, said)| said.clone())
+    }
+
+    pub fn put(&mut self, id: &str, inputs: &str, now: Instant, said: T) {
+        self.0
+            .insert((id.to_owned(), inputs.to_owned()), (now, said));
     }
 }
 
@@ -830,8 +893,8 @@ impl SelfTest<'_> {
     ) -> Result<Bounded<Option<Value>>, Undecided> {
         let found = self.run_raw(image_id, image_env, args, bounds).await?;
         Ok(match found {
-            Bounded::Answer(bytes) => Bounded::Answer(
-                String::from_utf8_lossy(&bytes)
+            Bounded::Answer(ended) => Bounded::Answer(
+                String::from_utf8_lossy(&ended.answer)
                     .lines()
                     .filter_map(|l| serde_json::from_str::<Value>(l).ok())
                     .find(|v| v.get("arch").is_some()),
@@ -841,14 +904,15 @@ impl SelfTest<'_> {
         })
     }
 
-    /// [`Self::run_bounded`], giving the bytes of the answer as they are.
+    /// [`Self::run_bounded`], giving the bytes of the answer as they are and
+    /// the status the container ended with.
     pub async fn run_raw(
         &self,
         image_id: &str,
         image_env: ImageEnv,
         args: impl FnOnce(&str) -> Vec<String>,
         bounds: Bounds,
-    ) -> Result<Bounded<Vec<u8>>, Undecided> {
+    ) -> Result<Bounded<Ended>, Undecided> {
         let host =
             crate::podman::ids::host_id(&self.info.host.id_mappings.uidmap, self.probe_id)
                 .ok_or_else(|| Undecided::Failed("the probe's id is outside the mapping".into()))?;
@@ -880,9 +944,9 @@ impl SelfTest<'_> {
             bounds.wait,
         )
         .await?;
-        if status.is_none() {
+        let Some(status) = status else {
             return Ok(Bounded::WaitEnded);
-        }
+        };
         // Read with a bound: the image is the operator's, still its
         // answer is never read whole (C138(1)). One byte more than the
         // bound says whether it was met.
@@ -894,7 +958,10 @@ impl SelfTest<'_> {
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > bounds.answer_bytes {
             return Ok(Bounded::TooLarge);
         }
-        Ok(Bounded::Answer(bytes))
+        Ok(Bounded::Answer(Ended {
+            answer: bytes,
+            status,
+        }))
     }
 }
 
@@ -904,6 +971,13 @@ impl SelfTest<'_> {
 pub struct Bounds {
     pub wait: Duration,
     pub answer_bytes: u64,
+}
+
+/// A self-test container that ended: what it wrote, and its status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ended {
+    pub answer: Vec<u8>,
+    pub status: i32,
 }
 
 /// What a self-test container within [`Bounds`] gave.
@@ -988,6 +1062,21 @@ mod tests {
                 "/opt/uv/uv"
             ]
         );
+    }
+
+    /// What decided nothing is said again for some minutes, for the same id
+    /// and the same inputs alone.
+    #[test]
+    fn what_was_not_decided_is_remembered_for_some_minutes() {
+        let mut said = Remembered::default();
+        let start = Instant::now();
+        said.put("a", "1", start, "slow");
+        let almost = start + REMEMBERED_FOR - Duration::from_secs(1);
+        assert_eq!(said.get("a", "1", almost), Some("slow"));
+        assert_eq!(said.get("a", "2", almost), None);
+        assert_eq!(said.get("b", "1", almost), None);
+        assert_eq!(said.get("a", "1", start + REMEMBERED_FOR), None);
+        assert!(said.0.is_empty());
     }
 
     const HOST: (&str, &str) = ("x86_64", "linux");

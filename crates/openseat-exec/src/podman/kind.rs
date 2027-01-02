@@ -85,7 +85,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The keep tag of one image id (C148(3)).
 #[derive(Default)]
@@ -367,6 +367,10 @@ pub fn installation_label(data_dir: &Path, make: bool) -> std::result::Result<St
     }
 }
 
+/// An examination of an image for programs that is not kept: what it found
+/// all the same, or why it found nothing.
+type UndecidedPrograms = std::result::Result<super::programs::ImagePrograms, (ErrorCode, String)>;
+
 /// What the kind holds once established.
 #[derive(Debug)]
 struct Live {
@@ -573,6 +577,8 @@ pub struct PodmanBackend {
     volumes: volumes::State,
     /// `check --again` (C138(6)): every image id is examined again.
     examine_again: std::sync::atomic::AtomicBool,
+    /// What examinations of images for programs said that decided nothing.
+    undecided_programs: Mutex<images::Remembered<UndecidedPrograms>>,
     /// The ids whose configuration now differs from their record, said
     /// once in this process (C138(4)).
     said: Mutex<BTreeSet<String>>,
@@ -722,6 +728,7 @@ impl PodmanBackend {
             builds: Arc::new(build::Builds::default()),
             volumes: volumes::State::default(),
             examine_again: std::sync::atomic::AtomicBool::new(false),
+            undecided_programs: Mutex::default(),
             said: Mutex::new(BTreeSet::new()),
             run_logs: Mutex::new(HashMap::new()),
             settings,
@@ -1049,12 +1056,10 @@ impl PodmanBackend {
             )
             .await
         {
-            Ok(img::Bounded::Answer(answer)) if !answer.is_empty() => {
-                (detected.rust, detected.rustups) = super::programs::detected(&answer);
-            }
-            Ok(img::Bounded::Answer(_)) => {
-                detected.rust_unknown = Some("the container gave no answer".to_owned());
-            }
+            Ok(img::Bounded::Answer(ended)) => match super::programs::detected(&ended) {
+                Ok(found) => (detected.rust, detected.rustups) = found,
+                Err(why) => detected.rust_unknown = Some(why),
+            },
             Ok(img::Bounded::TooLarge) => {
                 detected.rust_unknown = Some("the container's answer is too large".to_owned());
             }
@@ -4552,6 +4557,13 @@ impl PodmanBackend {
                 }
             };
             reported.notes = notes;
+            if !image.rust.is_empty() {
+                // Until the kind builds Rust, as `kubernetes` says it.
+                reported.notes.push(
+                    "its `rust` is not used yet: a `podman` backend builds no Rust in this release"
+                        .to_owned(),
+                );
+            }
             if reported.state == ImageState::Usable && !image.rust.is_empty() {
                 // The toolchains are those the entry lists now: each is asked
                 // in the image, and its answer has a file of its own (RS10).
@@ -4635,14 +4647,24 @@ impl PodmanBackend {
         }
         let rust = match rust {
             Some(rust) => rust,
+            // Which they were is in the file alone: one that cannot be read
+            // is never taken for an image without toolchains.
             None => {
                 let dir = self.settings.layout.data_dir().join(images::IMAGES_DIR);
                 let id = found.id.clone();
                 maint::blocking(move || super::programs::read_programs(&dir, &id))
                     .await
-                    .ok()
-                    .and_then(std::result::Result::ok)
-                    .flatten()
+                    .map_err(|e| self.maint_error("what is kept of an image", e))?
+                    .map_err(|why| {
+                        Error::new(
+                            ErrorCode::BackendRuntimeRefused,
+                            format!(
+                                "{why}. No `[[images]]` entry refers to the image now, so its \
+                                 toolchains are not known either. Deploy again so that another \
+                                 image is chosen, or name this one in an entry"
+                            ),
+                        )
+                    })?
                     .map(|kept| kept.toolchains.into_iter().map(|t| t.listed).collect())
                     .unwrap_or_default()
             }
@@ -4659,8 +4681,10 @@ impl PodmanBackend {
 
     /// What is kept of the image `found` with the toolchains `rust`, or what
     /// a self-test finds now. `None` when there is nothing kept and `examine`
-    /// is false. Only an answer that was judged is kept, and `check` keeps
-    /// none: a runtime that cannot answer says nothing about the image.
+    /// is false. Only what is decided is kept, and `check` keeps nothing. An
+    /// examination that decided nothing is remembered for some minutes
+    /// ([`images::Remembered`]); a runtime that could not run it is asked
+    /// again at once.
     async fn look_for_programs(
         &self,
         live: &Live,
@@ -4689,12 +4713,21 @@ impl PodmanBackend {
                 tracing::warn!(backend = %self.settings.name, "{why}; examined again");
             }
         }
+        let inputs = programs::inputs(rust, arch);
+        let said = lock(&self.undecided_programs).get(&found.id, &inputs, Instant::now());
+        if let Some(said) = said.filter(|_| !again) {
+            return said.map(Some).map_err(|(code, why)| Error::new(code, why));
+        }
         if !examine {
             return Ok(None);
         }
         let bounds = programs::bounds(rust.len());
         let refused = |why: String| Error::new(ErrorCode::BackendRuntimeRefused, why);
-        let answer = match self
+        let undecided = |said: UndecidedPrograms| {
+            lock(&self.undecided_programs).put(&found.id, &inputs, Instant::now(), said.clone());
+            said.map(Some).map_err(|(code, why)| Error::new(code, why))
+        };
+        let ended = match self
             .self_test(live)
             .run_raw(
                 &found.id,
@@ -4707,21 +4740,24 @@ impl PodmanBackend {
             )
             .await
         {
-            Ok(images::Bounded::Answer(answer)) => answer,
+            Ok(images::Bounded::Answer(ended)) => ended,
             Ok(images::Bounded::WaitEnded) => {
-                return Err(Error::new(
+                return undecided(Err((
                     ErrorCode::BackendRuntimeUnavailable,
                     format!(
                         "the self-test for programs did not end within its wait of {} s",
                         bounds.wait.as_secs()
                     ),
-                ));
+                )));
             }
             Ok(images::Bounded::TooLarge) => {
-                return Err(refused(format!(
-                    "the answer of the self-test for programs is larger than its bound of {} \
-                     bytes",
-                    bounds.answer_bytes
+                return undecided(Err((
+                    ErrorCode::BackendRuntimeRefused,
+                    format!(
+                        "the answer of the self-test for programs is larger than its bound of \
+                         {} bytes",
+                        bounds.answer_bytes
+                    ),
                 )));
             }
             Err(Undecided::Unavailable(why)) => {
@@ -4735,9 +4771,9 @@ impl PodmanBackend {
         };
         let (id, rust) = (found.id.clone(), rust.to_vec());
         let observe = self.settings.observe;
-        maint::blocking(move || {
-            let programs = programs::judge_programs(&answer, &id, &rust, arch)?;
-            let written = if observe {
+        let judged = maint::blocking(move || {
+            let programs = programs::judge_programs(&ended, &id, &rust, arch)?;
+            let written = if observe || !programs.is_decided() {
                 Ok(())
             } else {
                 programs::write_programs(&dir, &programs)
@@ -4745,18 +4781,22 @@ impl PodmanBackend {
             Ok::<_, String>((programs, written))
         })
         .await
-        .map_err(|e| self.maint_error("the self-test for programs", e))?
-        .map(|(programs, written)| {
-            if let Err(e) = written {
-                tracing::warn!(
-                    backend = %self.settings.name,
-                    "what was found in the image {} for programs cannot be written: {e}",
-                    programs.id
-                );
-            }
-            Some(programs)
-        })
-        .map_err(refused)
+        .map_err(|e| self.maint_error("the self-test for programs", e))?;
+        let (programs, written) = match judged {
+            Ok(judged) => judged,
+            Err(why) => return undecided(Err((ErrorCode::BackendRuntimeRefused, why))),
+        };
+        if !programs.is_decided() {
+            return undecided(Ok(programs));
+        }
+        if let Err(e) = written {
+            tracing::warn!(
+                backend = %self.settings.name,
+                "what was found in the image {} for programs cannot be written: {e}",
+                programs.id
+            );
+        }
+        Ok(Some(programs))
     }
 
     /// What a self-test container needs of this backend.

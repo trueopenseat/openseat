@@ -16,10 +16,15 @@
 //! An image may be made to mislead. Every byte of its answer is taken as
 //! such: the answer is bounded, what it names counts only where the Hub
 //! asked for it, and no text of it is kept or shown that is not plain.
+//!
+//! Only what is decided is kept ([`Failure`]): a toolchain that did not
+//! answer in time says something of the host's load, not of the image.
 
 use crate::env::toolchain::{self, LINKERS, Toolchain};
 use crate::env::{Libc, elf};
-use crate::podman::images::{Bounds, MAX_ANSWER_BYTES, clean_word, cut, is_image_id};
+use crate::podman::images::{
+    Bounds, Ended, Failure, MAX_ANSWER_BYTES, clean_word, cut, is_image_id,
+};
 use crate::podman::spec::DATA_ROOT;
 use openseat_types::config::Interpreter;
 use serde::{Deserialize, Serialize};
@@ -69,6 +74,12 @@ pub struct ImagePrograms {
     pub libraries: BTreeSet<String>,
     /// The image has more libraries than are kept.
     pub libraries_cut: bool,
+    /// The time to look for them ended, so that they are not known.
+    #[serde(skip)]
+    pub libraries_late: bool,
+    /// Whether the loader of glibc is where a program of the architecture
+    /// names it.
+    pub loader: bool,
     /// Files of Cargo's configuration that a build would read.
     pub cargo_config: Vec<PathBuf>,
     /// Whether it has certificates to trust a package host by.
@@ -79,7 +90,7 @@ pub struct ImagePrograms {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FoundToolchain {
     pub listed: Interpreter,
-    pub found: Result<Toolchain, String>,
+    pub found: Result<Toolchain, Failure>,
 }
 
 /// What of the list of toolchains can be used.
@@ -93,6 +104,15 @@ pub struct Offer {
 }
 
 impl ImagePrograms {
+    /// Whether everything here is a fact of the image, to be kept.
+    pub fn is_decided(&self) -> bool {
+        !self.libraries_late
+            && !self
+                .toolchains
+                .iter()
+                .any(|t| t.found.as_ref().is_err_and(|failure| failure.undecided))
+    }
+
     pub fn offer(&self) -> Offer {
         let mut offer = Offer::default();
         if self.toolchains.is_empty() {
@@ -105,11 +125,16 @@ impl ImagePrograms {
                 LINKERS.join(", ")
             ));
         }
-        if let Some(file) = self.cargo_config.first() {
+        if !self.cargo_config.is_empty() {
+            let files: Vec<String> = self
+                .cargo_config
+                .iter()
+                .map(|file| format!("`{}`", file.display()))
+                .collect();
             offer.problems.push(format!(
-                "the image has a configuration of Cargo at `{}`, which would change every Rust \
+                "the image has a configuration of Cargo at {}, which would change every Rust \
                  build. Remove it from the image",
-                file.display()
+                files.join(", ")
             ));
         }
         let builds = offer.problems.is_empty();
@@ -117,9 +142,11 @@ impl ImagePrograms {
             match &toolchain.found {
                 Ok(_) if builds => offer.usable.push(toolchain.listed.clone()),
                 Ok(_) => {}
-                Err(why) => offer.problems.push(format!(
-                    "the Rust toolchain `{}` cannot be used: {why}",
-                    toolchain.listed.version
+                Err(failure) => offer.problems.push(format!(
+                    "the Rust toolchain `{}` cannot be used{}: {}",
+                    toolchain.listed.version,
+                    if failure.undecided { " now" } else { "" },
+                    failure.why
                 )),
             }
         }
@@ -167,6 +194,9 @@ pub fn args(out_in: &str, cargos: &[&Path], arch: &str) -> Vec<String> {
     for linker in LINKERS {
         add("--linker", linker.to_owned());
     }
+    if let Some(loader) = elf::glibc_loader(arch) {
+        add("--loader", loader.to_owned());
+    }
     for file in cargo_configs() {
         add("--config", file.to_string_lossy().into_owned());
     }
@@ -180,19 +210,30 @@ pub fn args(out_in: &str, cargos: &[&Path], arch: &str) -> Vec<String> {
 /// take its whole time and print its whole output, the names of the
 /// libraries all be there, and the C library be as large as can be.
 pub fn bounds(toolchains: usize) -> Bounds {
-    let programs = 2 * u64::try_from(toolchains).unwrap_or(u64::MAX / 2);
-    let names = (MAX_LIBRARIES * (MAX_NAME + 3)) as u64;
     Bounds {
         wait: Duration::from_secs(
-            programs
+            programs(toolchains)
                 .saturating_mul(super::images::VERSION_SECONDS)
                 .saturating_add(60),
         ),
-        // 64 KiB of output, each byte escaped as at most six.
-        answer_bytes: programs
-            .saturating_mul(6 * 64 * 1024 + 1024)
-            .saturating_add(names + MAX_LIBC + MAX_ANSWER_BYTES),
+        answer_bytes: line_bytes(toolchains).saturating_add(MAX_LIBC),
     }
+}
+
+fn programs(toolchains: usize) -> u64 {
+    u64::try_from(toolchains)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(2)
+}
+
+/// The most the line of an answer can be: for each program 64 KiB of output,
+/// each byte escaped as at most six, the names of the libraries, and some
+/// more.
+fn line_bytes(toolchains: usize) -> u64 {
+    let names = (MAX_LIBRARIES * (MAX_NAME + 3)) as u64;
+    programs(toolchains)
+        .saturating_mul(6 * 64 * 1024 + 1024)
+        .saturating_add(names + MAX_ANSWER_BYTES)
 }
 
 /// The line of the shim's answer. What the Hub does not know is left out.
@@ -204,6 +245,8 @@ struct Answer {
     certificates: Vec<String>,
     libraries: Vec<String>,
     libraries_cut: bool,
+    libraries_late: bool,
+    loaders: Vec<String>,
     libc: Option<AnsweredLibc>,
 }
 
@@ -221,6 +264,8 @@ struct Said {
     status: Option<i32>,
     output: Option<String>,
     error: Option<String>,
+    #[serde(default)]
+    undecided: bool,
 }
 
 #[derive(Deserialize)]
@@ -228,33 +273,78 @@ struct AnsweredLibc {
     size: u64,
 }
 
-/// What the answer `answer` says of the image `id` with the toolchains
-/// `rust`, for the architecture `arch`. An error: it is no answer to what
+const NOT_THE_SHIMS: &str = "its self-test for programs gave an answer that is not the shim's: \
+     something in the image wrote it";
+
+const CUT_SHORT: &str = "the answer of its self-test for programs is cut short: the disk of the \
+     backend's data directory may be full, or a program of the image wrote into the answer";
+
+/// Why a self-test that did not end well has no answer. The shim is the
+/// host's, mounted into the image.
+fn no_answer(status: i32) -> String {
+    match status {
+        2 => "the shim installed on this host does not know the self-test for programs, so it is \
+              not of the Hub's release. Install the package of this release again"
+            .to_owned(),
+        1 => "the shim could not write the answer of its self-test for programs: the disk of the \
+              backend's data directory may be full, or a program of the image wrote too much into \
+              the answer"
+            .to_owned(),
+        137 => "its self-test for programs was killed before it answered, perhaps because it \
+                needed more than its 256 MiB of memory"
+            .to_owned(),
+        129..=192 => format!(
+            "its self-test for programs was ended by the signal {} before it answered",
+            status - 128
+        ),
+        _ => format!(
+            "the shim of this host ended the self-test for programs with the status {status} and \
+             without an answer. Install the package of this release again if it goes on"
+        ),
+    }
+}
+
+/// The line of the answer of a self-test with `toolchains`, and what follows
+/// it. An error: there is no answer, or none of the shim's.
+fn read_answer(ended: &Ended, toolchains: usize) -> Result<(Answer, &[u8]), String> {
+    if ended.status != 0 {
+        return Err(no_answer(ended.status));
+    }
+    let answer = &ended.answer;
+    // Looked for no further than the line can be long, so that what is read
+    // as JSON is bounded too.
+    let most = usize::try_from(line_bytes(toolchains)).unwrap_or(usize::MAX);
+    let Some(end) = answer.iter().take(most).position(|b| *b == b'\n') else {
+        let why = if answer.len() < most {
+            CUT_SHORT
+        } else {
+            NOT_THE_SHIMS
+        };
+        return Err(why.to_owned());
+    };
+    let (line, rest) = (&answer[..end], &answer[end + 1..]);
+    let said: Answer = serde_json::from_slice(line).map_err(|_| NOT_THE_SHIMS.to_owned())?;
+    let size = said.libc.as_ref().map_or(0, |libc| libc.size);
+    let follows = u64::try_from(rest.len()).unwrap_or(u64::MAX);
+    if size > MAX_LIBC || follows > size || said.libraries.len() > MAX_LIBRARIES {
+        return Err(NOT_THE_SHIMS.to_owned());
+    }
+    if follows < size {
+        return Err(CUT_SHORT.to_owned());
+    }
+    Ok((said, rest))
+}
+
+/// What a self-test that ended says of the image `id` with the toolchains
+/// `rust`, for the architecture `arch`. An error: it gave no answer to what
 /// was asked, and nothing is known.
 pub fn judge_programs(
-    answer: &[u8],
+    ended: &Ended,
     id: &str,
     rust: &[Interpreter],
     arch: &str,
 ) -> Result<ImagePrograms, String> {
-    let end = answer.iter().position(|b| *b == b'\n').ok_or(
-        "its self-test for programs gave no answer: the shim in the image is not the Hub's of \
-         this release, or something in the image ended it",
-    )?;
-    let (line, rest) = (&answer[..end], &answer[end + 1..]);
-    let broken = || {
-        "its self-test for programs gave an answer that is not the shim's: something in the \
-         image wrote it"
-            .to_owned()
-    };
-    let said: Answer = serde_json::from_slice(line).map_err(|_| broken())?;
-    let size = said.libc.as_ref().map_or(0, |libc| libc.size);
-    if u64::try_from(rest.len()) != Ok(size)
-        || size > MAX_LIBC
-        || said.libraries.len() > MAX_LIBRARIES
-    {
-        return Err(broken());
-    }
+    let (said, rest) = read_answer(ended, rust.len())?;
     let libraries: BTreeSet<String> = said
         .libraries
         .iter()
@@ -295,6 +385,8 @@ pub fn judge_programs(
         libc,
         libraries,
         libraries_cut: said.libraries_cut,
+        libraries_late: said.libraries_late,
+        loader: elf::glibc_loader(arch).is_some_and(|path| named(&said.loaders, Path::new(path))),
         cargo_config: cargo_configs()
             .into_iter()
             .filter(|path| named(&said.configs, path))
@@ -310,21 +402,23 @@ fn judge_toolchain(
     said: &[Answered],
     listed: &Interpreter,
     arch: &str,
-) -> Result<Toolchain, String> {
+) -> Result<Toolchain, Failure> {
     let found = of_answer(said, &listed.path)?;
     if !toolchain::is_listed_release(&listed.version, &found.release) {
         return Err(format!(
             "its rustc reports {}, which is not this version; correct `version` or `path` in \
              `[[images]] rust`, or the image",
             found.release
-        ));
+        )
+        .into());
     }
     if !builds_for(&found.host, arch) {
         return Err(format!(
             "it builds for `{}`, and this host is `{arch}`; name a toolchain of the host's \
              architecture",
             found.host
-        ));
+        )
+        .into());
     }
     Ok(Toolchain {
         listed: listed.version.clone(),
@@ -334,14 +428,13 @@ fn judge_toolchain(
 
 /// The toolchain at `cargo` as the answer describes it, each text of it
 /// plain.
-fn of_answer(said: &[Answered], cargo: &Path) -> Result<Toolchain, String> {
-    let shown = cargo.display();
+fn of_answer(said: &[Answered], cargo: &Path) -> Result<Toolchain, Failure> {
     let said = said
         .iter()
         .find(|t| Path::new(&t.cargo) == cargo)
-        .ok_or_else(|| format!("the self-test did not report `{shown}`"))?;
+        .ok_or_else(|| not_reported(cargo))?;
     if said.rustup {
-        return Err(toolchain::proxy_refused(cargo));
+        return Err(toolchain::proxy_refused(cargo).into());
     }
     let rustc = cargo.with_file_name("rustc");
     let cargo_says = output(said.cargo_says.as_ref(), cargo)?;
@@ -356,29 +449,40 @@ fn of_answer(said: &[Answered], cargo: &Path) -> Result<Toolchain, String> {
         || words.iter().any(|word| clean_word(word) != **word)
         || !(found.commit.is_empty() || clean_word(&found.commit) == found.commit)
     {
-        return Err(format!(
-            "`{} -vV` does not answer as a rustc does",
-            rustc.display()
-        ));
+        return Err(format!("`{} -vV` does not answer as a rustc does", rustc.display()).into());
     }
     Ok(found)
 }
 
+/// The shim reports all it is asked about.
+fn not_reported(program: &Path) -> Failure {
+    Failure::undecided(format!(
+        "the self-test did not report `{}`",
+        program.display()
+    ))
+}
+
 /// What a program printed, when it ran and ended well.
-fn output<'a>(said: Option<&'a Said>, program: &Path) -> Result<&'a str, String> {
+fn output<'a>(said: Option<&'a Said>, program: &Path) -> Result<&'a str, Failure> {
     let shown = program.display();
-    let said = said.ok_or_else(|| format!("the self-test did not report `{shown}`"))?;
-    if !said.ran {
-        return Err(format!(
+    let said = said.ok_or_else(|| not_reported(program))?;
+    let why = match (said.ran, said.status) {
+        (true, Some(0)) => return Ok(said.output.as_deref().unwrap_or_default()),
+        (true, Some(status)) => format!("`{shown}` ended with the status {status}"),
+        (true, None) => {
+            return Err(Failure::undecided(format!(
+                "`{shown}` was ended by a signal, perhaps for want of memory"
+            )));
+        }
+        (false, _) => format!(
             "`{shown}` does not run in the image ({})",
             cut(said.error.as_deref().unwrap_or("no reason given"), 200)
-        ));
-    }
-    match said.status {
-        Some(0) => Ok(said.output.as_deref().unwrap_or_default()),
-        Some(status) => Err(format!("`{shown}` ended with the status {status}")),
-        None => Err(format!("`{shown}` was ended by a signal")),
-    }
+        ),
+    };
+    Err(Failure {
+        why,
+        undecided: said.undecided,
+    })
 }
 
 /// Whether a rustc whose `host:` is `host` builds for Linux on `arch`.
@@ -403,14 +507,14 @@ pub const DETECT_CARGOS: [&str; 4] = [
     "/usr/local/cargo/bin/cargo",
 ];
 
-/// The toolchains an answer to [`DETECT_CARGOS`] shows, as `(version, path)`,
-/// one for each version, and the paths that are rustup's.
-pub fn detected(answer: &[u8]) -> (Vec<(String, String)>, Vec<String>) {
-    let line = answer.split(|b| *b == b'\n').next().unwrap_or_default();
+/// Toolchains as `(version, path)`, and the paths that are rustup's.
+pub type DetectedRust = (Vec<(String, String)>, Vec<String>);
+
+/// The toolchains an answer to [`DETECT_CARGOS`] shows, one for each
+/// version. An error: why there is no answer.
+pub fn detected(ended: &Ended) -> Result<DetectedRust, String> {
+    let (said, _) = read_answer(ended, DETECT_CARGOS.len())?;
     let (mut found, mut rustups) = (Vec::<(String, String)>::new(), Vec::new());
-    let Ok(said) = serde_json::from_slice::<Answer>(line) else {
-        return (found, rustups);
-    };
     for cargo in DETECT_CARGOS {
         if said.toolchains.iter().any(|t| t.cargo == cargo && t.rustup) {
             rustups.push(cargo.to_owned());
@@ -422,7 +526,7 @@ pub fn detected(answer: &[u8]) -> (Vec<(String, String)>, Vec<String>) {
             found.push((toolchain.release, cargo.to_owned()));
         }
     }
-    (found, rustups)
+    Ok((found, rustups))
 }
 
 fn path_of(dir: &Path, id: &str) -> PathBuf {
@@ -454,8 +558,11 @@ pub fn read_programs(dir: &Path, id: &str) -> Result<Option<ImagePrograms>, Stri
     Ok(Some(programs))
 }
 
-/// Writes the file whole, and to the disk.
+/// Writes the file whole, and to the disk. What is not decided is refused.
 pub fn write_programs(dir: &Path, programs: &ImagePrograms) -> std::io::Result<()> {
+    if !programs.is_decided() {
+        return Err(std::io::Error::other("not all of it is decided"));
+    }
     if !is_image_id(&programs.id) {
         return Err(std::io::Error::other("not an image id"));
     }
