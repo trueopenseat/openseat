@@ -1105,7 +1105,7 @@ impl Ctx<'_> {
         };
         self.discard(&note, finished).await?;
         if let Ok(build) = note.build.parse() {
-            crate::logs::keep_last_of(crate::logs::build_log(self.layout, build)).await;
+            crate::logs::keep_last(crate::logs::build_log(self.layout, build)).await;
         }
         Ok(Heal::Done)
     }

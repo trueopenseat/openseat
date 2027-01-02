@@ -168,7 +168,7 @@ impl ProcessBackend {
 
     /// Removes what a resolution of this id left.
     pub async fn discard_resolution(&self, id: openseat_types::id::BuildId) -> Result<()> {
-        self.builder.discard_resolution(id)
+        self.builder.discard_resolution(id).await
     }
 
     pub fn layout(&self) -> &Layout {

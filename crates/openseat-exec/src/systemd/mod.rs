@@ -325,7 +325,7 @@ impl SystemdBackend {
     /// Succeeds when there is nothing.
     pub async fn discard_resolution(&self, id: openseat_types::id::BuildId) -> Result<()> {
         let removed = discard_build(&self.client, id, crate::env::resolve_key(id)).await;
-        let owned = self.builder.discard_resolution(id);
+        let owned = self.builder.discard_resolution(id).await;
         removed.and(owned)
     }
 

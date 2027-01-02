@@ -2256,7 +2256,7 @@ impl Environments for EnvBuilder {
     }
 
     fn discard_resolution(&self, id: BuildId) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move { EnvBuilder::discard_resolution(self, id) })
+        Box::pin(EnvBuilder::discard_resolution(self, id))
     }
 
     fn plan(

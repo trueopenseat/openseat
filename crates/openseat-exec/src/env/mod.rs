@@ -2124,7 +2124,7 @@ impl EnvBuilder {
         );
         Box::pin(async move {
             discard.await?;
-            logs::keep_last_of(log).await;
+            logs::keep_last(log).await;
             Ok(())
         })
     }
@@ -2559,9 +2559,9 @@ impl EnvBuilder {
     /// Removes what a resolution of this id left, after a crash. The
     /// `process` backend's own files only; a backend with a helper asks
     /// it first.
-    pub fn discard_resolution(&self, id: BuildId) -> Result<()> {
+    pub async fn discard_resolution(&self, id: BuildId) -> Result<()> {
         files::gate().map_err(|e| io_error("what a resolution left is not removed", &e))?;
-        logs::keep_last(&logs::build_log(&self.layout, id));
+        logs::keep_last(logs::build_log(&self.layout, id)).await;
         remove_tree(&self.layout.build(id))
             .and_then(|()| remove_tree(&self.layout.environment(&resolve_key(id))))
             .map_err(|e| io_error("cannot remove what a resolution left", &e))
@@ -3674,7 +3674,7 @@ impl Drop for CutOff {
             let log = std::mem::take(&mut self.log);
             runtime.spawn(async move {
                 let lease = Lease::take(&lock).await;
-                logs::keep_last_of(log).await;
+                logs::keep_last(log).await;
                 remove_scratch(&scratch, &lease).await;
             });
             return;
@@ -3719,7 +3719,7 @@ impl Drop for CutOff {
                 }
             }
             // Last: the runner's discard has stopped the build.
-            logs::keep_last_of(std::mem::take(&mut cut_off.log)).await;
+            logs::keep_last(std::mem::take(&mut cut_off.log)).await;
             remove_scratch(&cut_off.scratch, &lease).await;
         });
     }
@@ -5294,11 +5294,11 @@ mod tests {
             layout.build(request.id).exists(),
             "left by the dropped call"
         );
-        builder.discard_resolution(request.id).unwrap();
+        builder.discard_resolution(request.id).await.unwrap();
         assert!(!layout.build(request.id).exists());
         assert!(!layout.environment(&resolve_key(request.id)).exists());
         // Again, with nothing left: it is idempotent.
-        builder.discard_resolution(request.id).unwrap();
+        builder.discard_resolution(request.id).await.unwrap();
     }
 
     #[tokio::test]
@@ -5629,7 +5629,7 @@ mod tests {
         let resolution = BuildId::new();
         let log = logs::build_log(&layout, resolution);
         logs::append_line(&log, &format!("{}the end", long())).unwrap();
-        builder.discard_resolution(resolution).unwrap();
+        builder.discard_resolution(resolution).await.unwrap();
         kept(&log);
     }
 
