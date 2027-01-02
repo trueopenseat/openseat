@@ -1433,13 +1433,17 @@ Run while the Hub is stopped. Adds a secret-encryption key and encrypts every
 stored secret value again under it: space secrets, the values the Hub made for
 spaces, integrations' client secrets, connections' tokens, the secrets of push
 hooks, and the addresses and secrets of notifications. Older keys stay in
-`keys_dir`, so that a backup made before can still be opened. A connection
-whose tokens do not decrypt is left as it is and counted; its user connects
-again.
+`keys_dir`, so that a backup made before can still be opened.
 
-A value the Hub made that does not decrypt is left as it is too, and the
-output names it and its space, never the value itself. This happens when the
-database was copied without its keys. If you still have the original key file,
+A value that does not decrypt is left as it is, and the rest is encrypted
+again. The command then ends with an error that names each such value by its
+kind and its place, such as "the secret `DB_PASSWORD` of the space sales",
+never the value itself. This happens when the
+database was copied without its keys. Set a secret, a client secret, a hook or
+a notification again, or delete it; the user of a connection connects again.
+The rest of this section is about a value the Hub made.
+
+If you still have the original key file,
 and `keys_dir` holds no file of that name, put it there and run the command
 again. Never replace a key file that is there: the Hub has sealed other values
 with it. Without its key the value cannot be recovered; it stays, sealed and

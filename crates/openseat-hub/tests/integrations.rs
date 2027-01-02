@@ -386,10 +386,24 @@ async fn a_ciphertext_copied_to_another_row_does_not_open_and_rotated_keys_do() 
     let keys = openseat_secrets::Keys::load_or_create(&f.dir.path().join("keys")).unwrap();
     let settings = i.settings().clone();
     let rotated = Integrations::new(f.app.store.clone(), keys.sealer(), settings).unwrap();
-    let (count, skipped) = rotated.reseal_all().await.unwrap();
+    let done = rotated.reseal_all().await.unwrap();
     // The integration's secret and the other user's tokens; the forged
     // row does not open and is left for its user to connect again.
-    assert_eq!((count, skipped), (2, 1));
+    assert_eq!(done.count, 2);
+    let admin = openseat_store::repo::UserRepo::user(&f.app.store, f.admin)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        done.left,
+        [format!(
+            "the tokens of the connection of the user {} to the integration {}",
+            admin.name, f.o2.name
+        )]
+    );
+    // Rows that say they are sealed under the newest key are looked at too.
+    let again = rotated.reseal_all().await.unwrap();
+    assert_eq!((again.count, again.left), (0, done.left));
     for c in f.app.store.list_connections().await.unwrap() {
         let want = if c.user_id == f.other { "2" } else { "1" };
         assert_eq!(c.tokens.key_id, want);

@@ -141,8 +141,9 @@ every publisher gets every external token. Every start logs a warning.
 `openseat-hub rotate-keys`, run while the Hub is stopped, adds a secret key
 and encrypts every stored secret and every value the Hub made for a space again
 under it. The secrets are space secrets, client secrets, connection tokens, and
-those of push hooks and notifications. Tokens that do not decrypt are left as
-they are and reported; their users connect again.
+those of push hooks and notifications. What does not decrypt is left as it is
+and named, and the command then ends with an error; the users of such tokens
+connect again.
 
 ## The Hub's calls to services
 

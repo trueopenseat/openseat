@@ -43,6 +43,10 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
 - A secret, or a value the Hub made, that does not open because its key is lost
   ends a deployment before the build, with the same error as before. It was noticed
   only after the build.
+- `openseat-hub rotate-keys` names every stored value that does not open, by its
+  kind and place and never the value, encrypts the rest again, and then ends with an
+  error. In a database that was copied without its keys it could pass over
+  values without a word, because a lost key had the same id as the new one.
 
 ### Maintenance containers on a slow disk
 

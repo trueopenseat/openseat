@@ -16,7 +16,7 @@ use http::{DownloadError, Outbound, OutboundConfig};
 use oauth::{Account, Granted, TokenError};
 use openseat_secrets::{Sealer, row_binding};
 use openseat_store::model::{Connection, Integration, Millis, SealedTokens};
-use openseat_store::repo::IntegrationRepo;
+use openseat_store::repo::{IntegrationRepo, UserRepo};
 use openseat_types::api::integrations::{ConnectionState, IntegrationKind, Sensitive, Template};
 use openseat_types::event::{Event, EventSink};
 use openseat_types::id::{ConnectionId, IntegrationId, UserId};
@@ -283,7 +283,7 @@ fn cut(text: &str, len: usize) -> String {
     text.chars().take(len).collect()
 }
 
-impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
+impl<S: IntegrationRepo + UserRepo + Clone + Send + Sync + 'static> Integrations<S> {
     pub fn new(store: S, sealer: Sealer, settings: Settings) -> std::result::Result<Self, String> {
         Ok(Integrations {
             out: Outbound::new(&settings.outbound)?,
@@ -1308,19 +1308,28 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
     }
 
     /// Seals every integration's client secret and connection's tokens
-    /// again under the newest key. Returns how many rows were sealed again,
-    /// and how many connections were left as they were because their
-    /// tokens do not open (copied from another row, or damaged): those
-    /// users connect again.
-    pub async fn reseal_all(&self) -> Result<(usize, usize)> {
+    /// again under the newest key. What does not open (sealed with a key that
+    /// is not here, copied from another row, or damaged) is left as it is and
+    /// named, also when it says it is sealed under the newest key. A client
+    /// secret is then set again, and a connection's user connects again.
+    pub async fn reseal_all(&self) -> Result<Resealed> {
         let current = self.sealer.current_key_id();
         let mut count = 0;
+        let mut left = Vec::new();
+        let mut names = HashMap::new();
         for mut integration in self.store.list_integrations().await? {
+            names.insert(integration.id, integration.name.clone());
+            let Ok(secret) = self.client_secret(&integration) else {
+                left.push(format!(
+                    "the client secret of the integration {}",
+                    integration.name
+                ));
+                continue;
+            };
             if integration.client_secret_key_id == current {
                 continue;
             }
             let old = integration.client_secret_key_id.clone();
-            let secret = self.client_secret(&integration)?;
             self.seal_client_secret(&mut integration, &secret)?;
             if self
                 .store
@@ -1335,22 +1344,28 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
                 count += 1;
             }
         }
-        let mut skipped = 0;
         for connection in self.store.list_connections().await? {
-            if connection.tokens.key_id == current {
-                continue;
-            }
             let (Ok(access), Ok(refresh)) = (
                 self.open_token(&connection, false),
                 self.open_token(&connection, true),
             ) else {
-                tracing::warn!(
-                    connection = %connection.id,
-                    "a connection's tokens do not open and are left as they are; its user must connect again"
+                let user = self.store.user(connection.user_id).await?.map_or_else(
+                    || connection.user_id.to_string(),
+                    |user| user.name.to_string(),
                 );
-                skipped += 1;
+                let integration = names
+                    .get(&connection.integration_id)
+                    .cloned()
+                    .unwrap_or_else(|| connection.integration_id.to_string());
+                left.push(format!(
+                    "the tokens of the connection of the user {user} to the integration \
+                     {integration}"
+                ));
                 continue;
             };
+            if connection.tokens.key_id == current {
+                continue;
+            }
             let access = access.unwrap_or_default();
             let id = connection.id.to_string();
             let (key_id, access_ciphertext) = self
@@ -1380,8 +1395,17 @@ impl<S: IntegrationRepo + Clone + Send + Sync + 'static> Integrations<S> {
                 count += 1;
             }
         }
-        Ok((count, skipped))
+        Ok(Resealed { count, left })
     }
+}
+
+/// What [`Integrations::reseal_all`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resealed {
+    /// How many rows were sealed again.
+    pub count: usize,
+    /// What does not open, by kind and place.
+    pub left: Vec<String>,
 }
 
 fn now_millis() -> Millis {
